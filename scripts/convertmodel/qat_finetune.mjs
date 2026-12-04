@@ -413,7 +413,7 @@ export function copyPlan(built) {
 //
 // `rowFeeds` are the calibration rows (buildCalibrationRows); `blockInput` /
 // `blockOutput` name the block, `options` is the QatOptions object the binding
-// takes ({ learnScales, learnActivationScales, fakeQuant, preserveSparsity,
+// takes ({ learnScales, learnActivationScales, fakeQuant, preserveSparsity, rfsAmplitude,
 // batchSize, batchSeed, shuffle }), and `rates` the scalar schedule
 // (stepScalars' options).
 //
