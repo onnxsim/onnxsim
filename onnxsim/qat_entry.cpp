@@ -1108,8 +1108,8 @@ constexpr double kRfsPi = 3.14159265358979323846;
 // surrogate's minimum reaches zero; above it the gradient flips sign.
 double RfsMaxAmplitude() { return 1.0 / (std::sqrt(2.0) * kRfsPi); }
 
-// rfs.check_amplitude: returns `amplitude` if it lies in [0, RfsMaxAmplitude()),
-// and throws otherwise.
+// rfs.check_amplitude: returns `amplitude` if it lies in [0,
+// RfsMaxAmplitude()), and throws otherwise.
 double CheckRfsAmplitude(double amplitude) {
   if (!(amplitude >= 0.0 && amplitude < RfsMaxAmplitude())) {
     throw std::invalid_argument(
@@ -1167,8 +1167,7 @@ std::string EmitNormalizedRfsGradient(GraphBuilder& b, const std::string& x,
   keepdims.set_name("keepdims");
   keepdims.set_type(onnx::AttributeProto::INT);
   keepdims.set_i(1);
-  const std::string mean =
-      b.Op("ReduceMean", {g}, {keepdims}, "rfs_mean");
+  const std::string mean = b.Op("ReduceMean", {g}, {keepdims}, "rfs_mean");
   return b.Div(g, mean);
 }
 
@@ -1625,9 +1624,8 @@ QatStepPlan BuildQatStepGraph(const onnx::ModelProto& float_model,
                                     Quoted(node.input(0)) +
                                     " whose quantizer is being trained");
       }
-      const ActivationFakeQuant emitted =
-          EmitActivationFakeQuant(b, *layer, shape_it->second,
-                                  options.rfs_amplitude);
+      const ActivationFakeQuant emitted = EmitActivationFakeQuant(
+          b, *layer, shape_it->second, options.rfs_amplitude);
       forward.insert(forward.end(), emitted.all_nodes.begin(),
                      emitted.all_nodes.end());
       differentiated.insert(differentiated.end(),

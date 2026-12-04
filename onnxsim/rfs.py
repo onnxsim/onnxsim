@@ -97,7 +97,9 @@ def amplitude_for_condition_number(kappa: float) -> float:
     if not kappa >= 1.0:
         raise ValueError(f"kappa must be >= 1, got {kappa!r}")
     if math.isinf(kappa):
-        raise ValueError("kappa must be finite: kappa = inf is A = MAX_AMPLITUDE, excluded")
+        raise ValueError(
+            "kappa must be finite: kappa = inf is A = MAX_AMPLITUDE, excluded"
+        )
     return MAX_AMPLITUDE * (kappa - 1.0) / (kappa + 1.0)
 
 
@@ -127,11 +129,15 @@ def rfs_gradient(x: np.ndarray, x_q: np.ndarray, amplitude: float) -> np.ndarray
     :func:`emit_rfs_gradient`.
     """
     c = math.sqrt(2.0) * math.pi * check_amplitude(amplitude)
-    cos = np.cos(np.pi * (np.asarray(x, dtype=np.float64) + np.asarray(x_q, dtype=np.float64)))
+    cos = np.cos(
+        np.pi * (np.asarray(x, dtype=np.float64) + np.asarray(x_q, dtype=np.float64))
+    )
     return (1.0 - c * cos) / (1.0 + c * cos)
 
 
-def normalized_rfs_gradient(x: np.ndarray, x_q: np.ndarray, amplitude: float) -> np.ndarray:
+def normalized_rfs_gradient(
+    x: np.ndarray, x_q: np.ndarray, amplitude: float
+) -> np.ndarray:
     """Equation 10 of the paper: :func:`rfs_gradient` divided by its mean
     over all elements. This is the activation variant."""
     g = rfs_gradient(x, x_q, amplitude)

@@ -396,9 +396,16 @@ def test_the_whole_model_walk_forwards_the_amplitude(monkeypatch):
 def test_rfs_without_a_quantizer_is_refused():
     model = _relu_block_model(seed=0)
     data = [{"X": _correlated_calibration(rank=2, num_samples=8)}]
-    with pytest.raises(ValueError, match="rfs_amplitude cannot be used with fake_quant=False"):
+    with pytest.raises(
+        ValueError, match="rfs_amplitude cannot be used with fake_quant=False"
+    ):
         onnxsim.apply_qat(
-            model, model, "X", "Yout", calibration_data=data, fake_quant=False,
+            model,
+            model,
+            "X",
+            "Yout",
+            calibration_data=data,
+            fake_quant=False,
             rfs_amplitude=A,
         )
     quant = _quantize_chain_int4(model, {"W1", "W2"})
