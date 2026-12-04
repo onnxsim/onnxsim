@@ -658,7 +658,9 @@ conditioning target into an amplitude. Amplitudes at or above
 negative there. The step graph computes `g` with no `Cos` node: since `x_q` is
 an integer, `cos(pi (x + x_q)) = cos(pi (x - x_q))`, which is evaluated as a
 polynomial on `[-pi/2, pi/2]`. This keeps the graph inside `EP_FRIENDLY_OPS`.
-The C++ step-graph port (`qat_entry.cpp`) does not take the option yet.
+The C++ step-graph port (`qat_entry.cpp`, `QatOptions::rfs_amplitude`) emits
+the same surrogate, node for node: `planner_rfs` in
+`onnxsim/qat_parity_fixtures.txt` pins it against the Python emitter.
 
 There is no numpy alternative there -- the step graph *is* the
 implementation -- so `step_providers=None` simply means CPU. Anything between

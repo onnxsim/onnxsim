@@ -97,6 +97,12 @@ struct QatOptions {
   // gradient of 0 every step Adam's m and v stay 0 and its step is
   // lr * 0 / (sqrt(0) + eps), which is 0.
   bool preserve_sparsity = false;
+  // The Rotated Fourier Surrogate's amplitude A (arXiv:2612.00568; qat.py's
+  // rfs_amplitude). 0 is the straight-through estimator and emits nothing
+  // extra. Must be in [0, 1/(sqrt(2) pi)). Weights and LSQ scales use the
+  // per-element surrogate; activation quantizers the batch-normalized one.
+  // Refused with fake_quant=false, where there is no rounding to replace.
+  double rfs_amplitude = 0.0;
   // Rows per optimizer step. 0 means full batch, which is the default and the
   // only mode with no per-step input beyond the scalars.
   int64_t batch_size = 0;

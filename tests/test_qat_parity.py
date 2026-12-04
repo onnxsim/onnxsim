@@ -190,13 +190,15 @@ def test_no_case_emits_an_operator_outside_the_allowlist(committed):
         for node in case.get("nodes", [])
     }
     assert not (emitted - set(EP_FRIENDLY_OPS))
-    # ...and the exemption is narrow: exactly one case claims it.
+    # ...and the exemption is narrow: exactly the two whole-step-graph cases
+    # claim it -- the default planner and its RFS variant, which plans the same
+    # block with the surrogate switched on. No other case contains block ops.
     exempt = [
         name
         for name, case in committed["cases"].items()
         if case.get("contains_block_nodes")
     ]
-    assert exempt == ["planner"]
+    assert exempt == ["planner", "planner_rfs"]
 
 
 def test_the_rounding_case_contains_no_round_node(committed):

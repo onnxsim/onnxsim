@@ -1095,6 +1095,83 @@ struct FakeQuant {
   std::string active;
 };
 
+// ---------------------------------------------------------------------------
+// The Rotated Fourier Surrogate -- onnxsim/rfs.py's emit_rfs_gradient and
+// emit_normalized_rfs_gradient (arXiv:2612.00568). The same nodes, in the same
+// order, under the same names as the Python emitter: the parity fixture pins
+// all three.
+// ---------------------------------------------------------------------------
+
+constexpr double kRfsPi = 3.14159265358979323846;
+
+// 1 / (sqrt(2) * pi): the open upper bound on the amplitude. At it the
+// surrogate's minimum reaches zero; above it the gradient flips sign.
+double RfsMaxAmplitude() { return 1.0 / (std::sqrt(2.0) * kRfsPi); }
+
+// rfs.check_amplitude: returns `amplitude` if it lies in [0, RfsMaxAmplitude()),
+// and throws otherwise.
+double CheckRfsAmplitude(double amplitude) {
+  if (!(amplitude >= 0.0 && amplitude < RfsMaxAmplitude())) {
+    throw std::invalid_argument(
+        "rfs_amplitude must be in [0, " + std::to_string(RfsMaxAmplitude()) +
+        ") (0 is the plain straight-through estimator), got " +
+        std::to_string(amplitude));
+  }
+  return amplitude;
+}
+
+// rfs.py's _COS_COEFFS: (-1)^k / (2k)! for k = 6 .. 0, highest power first.
+std::vector<double> RfsCosCoeffs() {
+  std::vector<double> coeffs;
+  for (int k = 6; k >= 0; --k) {
+    double fact = 1.0;
+    for (int i = 2; i <= 2 * k; ++i) fact *= static_cast<double>(i);
+    const double sign = (k % 2 == 0) ? 1.0 : -1.0;
+    coeffs.push_back(sign / fact);
+  }
+  return coeffs;
+}
+
+// g = (1 - c cos(pi (x + x_q))) / (1 + c cos(pi (x + x_q))), c = sqrt(2) pi A,
+// with cos(pi (x + x_q)) = cos(pi (x - x_q)) for integer x_q and the cosine
+// evaluated as a polynomial in u^2 on [-pi/2, pi/2] -- so no Cos node.
+std::string EmitRfsGradient(GraphBuilder& b, const std::string& x,
+                            const std::string& x_q, double amplitude) {
+  const double c = std::sqrt(2.0) * kRfsPi * CheckRfsAmplitude(amplitude);
+  const std::string d = b.Clip(b.Sub(x, x_q), -0.5f, 0.5f);
+  const std::string pi = b.SharedConst(static_cast<float>(kRfsPi), "pi");
+  const std::string u = b.Mul(d, pi);
+  const std::string u2 = b.Mul(u, u);
+  const std::vector<double> coeffs = RfsCosCoeffs();
+  std::string acc = b.SharedConst(static_cast<float>(coeffs[0]), "cos_c");
+  for (size_t i = 1; i < coeffs.size(); ++i) {
+    const std::string scaled = b.Mul(acc, u2);
+    const std::string k = b.SharedConst(static_cast<float>(coeffs[i]), "cos_c");
+    acc = b.Add(scaled, k);
+  }
+  const std::string c_cos =
+      b.Mul(acc, b.SharedConst(static_cast<float>(c), "rfs_c"));
+  const std::string one = b.SharedConst(1.0f, "one");
+  const std::string num = b.Sub(one, c_cos);
+  const std::string den = b.Add(one, c_cos);
+  return b.Div(num, den);
+}
+
+// Equation 10: the surrogate divided by its mean over every element -- the
+// activation variant. ReduceMean with keepdims=1 broadcasts back.
+std::string EmitNormalizedRfsGradient(GraphBuilder& b, const std::string& x,
+                                      const std::string& x_q,
+                                      double amplitude) {
+  const std::string g = EmitRfsGradient(b, x, x_q, amplitude);
+  onnx::AttributeProto keepdims;
+  keepdims.set_name("keepdims");
+  keepdims.set_type(onnx::AttributeProto::INT);
+  keepdims.set_i(1);
+  const std::string mean =
+      b.Op("ReduceMean", {g}, {keepdims}, "rfs_mean");
+  return b.Div(g, mean);
+}
+
 // w_hat = clip(round(w / s), n_min, n_max) * s, written into `out_name`.
 // Clipping happens before rounding: the two commute because the bounds are
 // integers, and this order leaves RoundToNearest an argument already bounded
@@ -1140,7 +1217,8 @@ struct ActivationFakeQuant {
 // the whole incoming gradient -- which is exactly what "the derivative of
 // round is 1" means.
 ActivationFakeQuant EmitActivationFakeQuant(GraphBuilder& b, const Trained& t,
-                                            const Shape& x_shape) {
+                                            const Shape& x_shape,
+                                            double rfs_amplitude) {
   ActivationFakeQuant out;
   const std::string log_scale = t.log_scale_input;
   const std::string zp = t.zp_input;
@@ -1157,13 +1235,31 @@ ActivationFakeQuant EmitActivationFakeQuant(GraphBuilder& b, const Trained& t,
   // The stop-gradient half: these nodes are in the graph but not in the
   // differentiated list, which is what makes the rounding straight-through.
   start = b.nodes().size();
-  const std::string rounded_ratio = b.RoundToNearest(ratio);
-  const std::string residual = b.Sub(rounded_ratio, ratio);
+  const std::string code = b.RoundToNearest(ratio);
+  // With RFS, `round`'s derivative is the normalized surrogate: the residual
+  // absorbs `ratio * g` so the forward value stays round(ratio), and the
+  // differentiated `ratio * g` below carries the surrogate into the chain.
+  std::string surrogate;
+  std::string residual;
+  if (rfs_amplitude != 0.0) {
+    surrogate = EmitNormalizedRfsGradient(b, ratio, code, rfs_amplitude);
+    out.shapes[surrogate] = x_shape;
+    residual = b.Sub(code, b.Mul(ratio, surrogate));
+  } else {
+    residual = b.Sub(code, ratio);
+  }
   std::vector<onnx::NodeProto> rounding = TakeNodes(b, start);
   out.shapes[residual] = x_shape;
 
   start = b.nodes().size();
-  const std::string rounded = b.Add(ratio, residual);
+  std::string rounded;
+  if (surrogate.empty()) {
+    rounded = b.Add(ratio, residual);
+  } else {
+    const std::string scaled = b.Mul(ratio, surrogate);
+    out.shapes[scaled] = x_shape;
+    rounded = b.Add(scaled, residual);
+  }
   const std::string raw = b.Add(rounded, zp);
   const std::string clipped = b.Clip(raw, kActNMin, kActNMax);
   const std::string centred = b.Sub(clipped, zp);
@@ -1240,20 +1336,25 @@ std::string NoLayersMessage(const onnx::ModelProto& float_model,
 // model whose scales are exactly as they were has no way to tell that from a
 // run in which learning them did not help.
 void RefuseQuantizerFlagsWithoutFakeQuant(bool fake_quant, bool learn_scales,
-                                          bool learn_activation_scales) {
+                                          bool learn_activation_scales,
+                                          double rfs_amplitude) {
   if (fake_quant) return;
-  std::string asked;
-  if (learn_scales) asked = "learn_scales";
-  if (learn_activation_scales) {
-    if (!asked.empty()) asked += " and ";
-    asked += "learn_activation_scales";
-  }
+  std::vector<std::string> asked;
+  if (learn_scales) asked.push_back("learn_scales");
+  if (learn_activation_scales) asked.push_back("learn_activation_scales");
+  if (rfs_amplitude != 0.0) asked.push_back("rfs_amplitude");
   if (asked.empty()) return;
+  std::string joined;
+  for (size_t i = 0; i < asked.size(); ++i) {
+    if (i > 0) joined += " and ";
+    joined += asked[i];
+  }
   throw std::invalid_argument(
-      asked +
-      " cannot be used with fake_quant=False: both train a quantizer's "
-      "parameters, and fake_quant=False is the mode with no quantizer in it. "
-      "Fine-tuning trains the weights themselves.");
+      joined +
+      " cannot be used with fake_quant=False: each acts on a quantizer (its "
+      "parameters, or the gradient through its rounding), and fake_quant=False "
+      "is the mode with no quantizer in it. Fine-tuning trains the weights "
+      "themselves.");
 }
 
 }  // namespace
@@ -1269,9 +1370,11 @@ QatStepPlan BuildQatStepGraph(const onnx::ModelProto& float_model,
                               const std::string& block_output_name,
                               int64_t num_rows, const QatOptions& options) {
   RefuseQuantizerFlagsWithoutFakeQuant(options.fake_quant, options.learn_scales,
-                                       options.learn_activation_scales);
+                                       options.learn_activation_scales,
+                                       options.rfs_amplitude);
   const Optimizer optimizer =
       ParseOptimizer(options.optimizer, "BuildQatStepGraph");
+  CheckRfsAmplitude(options.rfs_amplitude);
   if (num_rows < 1) {
     throw std::invalid_argument("num_rows must be at least 1, got " +
                                 std::to_string(num_rows));
@@ -1523,7 +1626,8 @@ QatStepPlan BuildQatStepGraph(const onnx::ModelProto& float_model,
                                     " whose quantizer is being trained");
       }
       const ActivationFakeQuant emitted =
-          EmitActivationFakeQuant(b, *layer, shape_it->second);
+          EmitActivationFakeQuant(b, *layer, shape_it->second,
+                                  options.rfs_amplitude);
       forward.insert(forward.end(), emitted.all_nodes.begin(),
                      emitted.all_nodes.end());
       differentiated.insert(differentiated.end(),
@@ -1594,7 +1698,15 @@ QatStepPlan BuildQatStepGraph(const onnx::ModelProto& float_model,
     // weight gradient is just the masked output gradient, with no scale factor
     // anywhere. Without a fake-quant there is no clipping range and no
     // estimator: `g` is already dL/dw.
-    std::string masked = layer.fake_quant ? b.Mul(g, layer.fq.active) : g;
+    // With RFS the mask carries the per-element surrogate, and the LSQ scale
+    // gradient below sees the same factor: d(w_hat)/ds = code - pass * w/s.
+    std::string pass_mask = layer.fake_quant ? layer.fq.active : std::string();
+    if (layer.fake_quant && options.rfs_amplitude != 0.0) {
+      const std::string surrogate = EmitRfsGradient(
+          b, layer.fq.ratio, layer.fq.code, options.rfs_amplitude);
+      pass_mask = b.Mul(layer.fq.active, surrogate);
+    }
+    std::string masked = layer.fake_quant ? b.Mul(g, pass_mask) : g;
     if (options.preserve_sparsity) {
       // The zeros the optimizer *started* from, held there. The constant is
       // built and then multiplied, in that order, because qat.py evaluates
@@ -1625,7 +1737,7 @@ QatStepPlan BuildQatStepGraph(const onnx::ModelProto& float_model,
       // LSQ's scale gradient, the same one onnxsim.autoround derives:
       // d(w_hat)/d(s) = code - w/s where the element is inside the clipping
       // range, and just `code` where it saturates.
-      const std::string inside = b.Mul(layer.fq.active, layer.fq.ratio);
+      const std::string inside = b.Mul(pass_mask, layer.fq.ratio);
       const std::string dwhat_ds = b.Sub(layer.fq.code, inside);
       const std::string weighted = b.Mul(g, dwhat_ds);
       const std::string g_scale =

@@ -324,6 +324,18 @@ onnx::TensorProto PlannerWeight(const std::string& name) {
   return t;
 }
 
+std::vector<std::string> CasePlannerWith(const QatOptions& options);
+
+std::vector<std::string> CasePlanner() { return CasePlannerWith(QatOptions{}); }
+
+// The same case with the Rotated Fourier Surrogate on, at the paper's default
+// amplitude, DEFAULT_AMPLITUDE in onnxsim/rfs.py = 1/(sqrt(2) pi) * 9/11.
+std::vector<std::string> CasePlannerRfs() {
+  QatOptions options;
+  options.rfs_amplitude = 0.18415561012304443;
+  return CasePlannerWith(options);
+}
+
 // A whole step graph, built the way the browser will build it.
 //
 // Every other case pins one emitter primitive; this one pins the composition
@@ -332,7 +344,7 @@ onnx::TensorProto PlannerWeight(const std::string& name) {
 // Adam. It is the case that actually holds qat_entry.cpp to qat.py, and the
 // one most likely to catch a reordering, since even this small model's step
 // graph is dozens of nodes deep.
-std::vector<std::string> CasePlanner() {
+std::vector<std::string> CasePlannerWith(const QatOptions& options) {
   onnx::ModelProto float_model;
   onnx::OnnxParser parser(g_planner_model_text.c_str());
   auto status = parser.Parse(float_model);
@@ -347,7 +359,7 @@ std::vector<std::string> CasePlanner() {
 
   const onnx::ModelProto quantized = QuantizeWeightOnlyInt4(float_model);
   const QatStepPlan plan =
-      BuildQatStepGraph(float_model, quantized, "X", "Y", 4, QatOptions{});
+      BuildQatStepGraph(float_model, quantized, "X", "Y", 4, options);
   const onnx::GraphProto& graph = plan.step_graph.graph();
 
   std::vector<std::string> lines;
@@ -468,6 +480,7 @@ Cases() {
           {"gather_rows", CaseGatherRows},
           {"masks_and_clip", CaseMasksAndClip},
           {"planner", CasePlanner},
+          {"planner_rfs", CasePlannerRfs},
           {"round_to_nearest", CaseRoundToNearest},
           {"sgd_momentum_update", CaseSgdMomentumUpdate},
           {"step_graph", CaseStepGraph},
