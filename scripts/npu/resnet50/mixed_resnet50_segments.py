@@ -9,7 +9,9 @@ Usage:
   python mixed_resnet50_segments.py [--group N] [--model PATH] [--prec FP32|FP16] [--repeat R]
 
   --group N   N consecutive residual blocks per segment (default 1; 16 gives two device calls)
-  --prec      I/O precision of the segment blobs (FP32 measured faster than FP16 on the test machine)
+  --prec      I/O precision of the segment blobs. FP32 measured faster than FP16 on the test machine; the timed walk
+              includes the host-side numpy conversion between segments, which was not timed separately
+  --repeat    timed walks (default 200; with only 10 the median came out well above the long-run value)
 
 The segment compile is OpenVINO's work; this module only chooses the cut points and runs the blobs in order.
 Requires OPENVINO_COMPILE_TOOL (or compile_tool on PATH), the OpenVINO Python package, and LD_LIBRARY_PATH for the
@@ -95,7 +97,7 @@ def run(segs, x, prec="FP32"):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--group", type=int, default=1)
-    ap.add_argument("--repeat", type=int, default=10)
+    ap.add_argument("--repeat", type=int, default=200)
     ap.add_argument("--model", default=DEFAULT_MODEL)
     ap.add_argument("--prec", default="FP32", choices=["FP32", "FP16"])
     args = ap.parse_args()
