@@ -386,6 +386,19 @@ def _describe_graph(graph) -> Dict[str, Any]:
 
 
 def _case_planner() -> Dict[str, Any]:
+    return _planner_case(rfs_amplitude=0.0)
+
+
+def _case_planner_rfs() -> Dict[str, Any]:
+    """The planner case with the Rotated Fourier Surrogate on, at the paper's
+    default amplitude (kappa = 10). Pins qat_entry.cpp's RFS emission against
+    onnxsim/rfs.py node for node."""
+    from onnxsim import rfs
+
+    return _planner_case(rfs_amplitude=rfs.DEFAULT_AMPLITUDE)
+
+
+def _planner_case(rfs_amplitude: float) -> Dict[str, Any]:
     """A whole step graph, built the way the browser will build it.
 
     Everything above this case tests one emitter primitive. This one tests the
@@ -422,6 +435,7 @@ def _case_planner() -> Dict[str, Any]:
         # function's own module docstring and _build_step_graph's own note
         # on this parameter.
         simplify=False,
+        rfs_amplitude=rfs_amplitude,
     )
     graph = step.model.graph
     out = _describe_graph(graph)
@@ -524,6 +538,7 @@ CASES = {
     "sgd_momentum_update": _case_sgd_momentum_update,
     "step_graph": _case_step_graph,
     "planner": _case_planner,
+    "planner_rfs": _case_planner_rfs,
     "backward_reduce_extremes": _case_backward_reduce_extremes,
     "backward_logsoftmax_cast": _case_backward_logsoftmax_cast,
 }

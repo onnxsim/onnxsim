@@ -631,6 +631,37 @@ tuned = onnxsim.apply_qat(
 )
 ```
 
+Either scheme can swap the straight-through estimator for the **Rotated
+Fourier Surrogate** (RFS, arXiv:2612.00568; `onnxsim/rfs.py`). The forward
+pass keeps the hard `round`. Only `round`'s derivative changes, from 1 to
+
+    g(x, x_q) = (1 - c cos(pi (x + x_q))) / (1 + c cos(pi (x + x_q))),  c = sqrt(2) pi A
+
+That value is small on a grid point, where `round` is flat, and 1 halfway
+between two grid points, where it jumps. Weights are scaled per element,
+inside the LSQ scale gradient too. Activation quantizers use the batch-mean
+normalized `g` (the paper's Equation 10):
+
+```python
+tuned = onnxsim.apply_qat(
+    float_model, quantized_model, "hidden", "block_out",
+    calibration_data=batches,
+    learn_scales=True,
+    rfs_amplitude=onnxsim.rfs.DEFAULT_AMPLITUDE,  # ~0.184, condition number 10
+)
+```
+
+`rfs_amplitude=0` (the default) is exactly the STE and emits a byte-identical
+step graph. `rfs.amplitude_for_condition_number(kappa)` converts the paper's
+conditioning target into an amplitude. Amplitudes at or above
+`1/(sqrt(2) pi)` (about 0.2251) are refused, because the surrogate turns
+negative there. The step graph computes `g` with no `Cos` node: since `x_q` is
+an integer, `cos(pi (x + x_q)) = cos(pi (x - x_q))`, which is evaluated as a
+polynomial on `[-pi/2, pi/2]`. This keeps the graph inside `EP_FRIENDLY_OPS`.
+The C++ step-graph port (`qat_entry.cpp`, `QatOptions::rfs_amplitude`) emits
+the same surrogate, node for node: `planner_rfs` in
+`onnxsim/qat_parity_fixtures.txt` pins it against the Python emitter.
+
 There is no numpy alternative there -- the step graph *is* the
 implementation -- so `step_providers=None` simply means CPU. Anything between
 the two named tensors that `graph_grad` can differentiate is fair game; an op

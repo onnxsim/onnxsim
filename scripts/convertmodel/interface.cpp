@@ -1243,7 +1243,7 @@ em::val onnxsim_apply_bias_corrections(const std::string &data,
 // QatOptions as a plain JS object with named fields:
 //
 //   { optimizer, learnScales, learnActivationScales, fakeQuant,
-//     preserveSparsity, batchSize, batchSeed, shuffle }
+//     preserveSparsity, rfsAmplitude, batchSize, batchSeed, shuffle }
 //
 // Named fields rather than eight positional arguments because they are
 // independent knobs that each already have a default: an absent (or
@@ -1293,6 +1293,15 @@ QatOptions QatOptionsFromVal(em::val options) {
   read_bool("learnActivationScales", out.learn_activation_scales);
   read_bool("fakeQuant", out.fake_quant);
   read_bool("preserveSparsity", out.preserve_sparsity);
+  // The Rotated Fourier Surrogate's amplitude (QatOptions::rfs_amplitude).
+  // 0, the default, is the straight-through estimator. Out-of-range values
+  // are refused by BuildQatStepGraph, not clamped here.
+  auto read_double = [&options](const char *key, double &dst) {
+    em::val v = options[key];
+    if (!v.isUndefined() && !v.isNull())
+      dst = v.as<double>();
+  };
+  read_double("rfsAmplitude", out.rfs_amplitude);
   read_int("batchSize", out.batch_size);
   read_int("batchSeed", out.batch_seed);
   read_bool("shuffle", out.shuffle);

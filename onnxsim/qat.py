@@ -225,7 +225,7 @@ import onnx
 import onnx.numpy_helper
 import onnx.shape_inference
 
-from onnxsim import backend, graph_grad, qat_graph
+from onnxsim import backend, graph_grad, qat_graph, rfs
 from onnxsim.adaquant import _find_static_qdq_candidates
 from onnxsim.adaround import _find_int4_matmul_candidates, _pack_int4
 from onnxsim.bias_correction import _add_probe_outputs
@@ -794,7 +794,10 @@ def _take_nodes(b: qat_graph.GraphBuilder, start: int) -> List[onnx.NodeProto]:
 
 
 def _emit_activation_fake_quant(
-    b: qat_graph.GraphBuilder, t: _Trained, x_shape: Sequence[int]
+    b: qat_graph.GraphBuilder,
+    t: _Trained,
+    x_shape: Sequence[int],
+    rfs_amplitude: float = 0.0,
 ) -> Tuple[List[onnx.NodeProto], List[onnx.NodeProto], Dict[str, Sequence[int]], str]:
     """One layer's uint8 affine quantize-dequantize, with a learnable scale
     and zero-point, as nodes.
@@ -836,6 +839,17 @@ def _emit_activation_fake_quant(
     The scale is read as ``exp(log_scale)`` inside the differentiated chain,
     so the log-space chain rule is the ``Exp`` rule and not a hand-applied
     factor.
+
+    **With** ``rfs_amplitude > 0`` (:mod:`onnxsim.rfs`), the derivative of
+    the round is the paper's normalized Rotated Fourier Surrogate ``g``
+    rather than 1, using the same trick one step further: ``round(r)`` is
+    emitted as ``r * g + residual`` with ``residual = round(r) - r * g``.
+    ``g`` and ``residual`` are both computed outside the differentiated list,
+    so both are leaves. The forward value is still exactly ``round(r)``, and
+    the ``Mul`` rule hands ``r`` the incoming gradient times ``g``. The
+    scale's, the zero-point's and the input's gradients all pick that up
+    through the ordinary chain rule. That is Equation 9 of the paper, plus the
+    same substitution in the input's own straight-through path.
     """
     act = t.act
     assert act is not None  # only called for a layer with a trained quantizer
@@ -854,12 +868,24 @@ def _emit_activation_fake_quant(
     # differentiated list, which is what makes the rounding a straight-through
     # estimator. See this function's docstring.
     start = len(b.nodes)
-    residual = b.sub(b.round_to_nearest(ratio), ratio)
+    code = b.round_to_nearest(ratio)
+    surrogate: Optional[str] = None
+    if rfs_amplitude:
+        surrogate = rfs.emit_normalized_rfs_gradient(b, ratio, code, rfs_amplitude)
+        residual = b.sub(code, b.mul(ratio, surrogate))
+        shapes[surrogate] = list(x_shape)
+    else:
+        residual = b.sub(code, ratio)
     rounding = _take_nodes(b, start)
     shapes[residual] = list(x_shape)
 
     start = len(b.nodes)
-    rounded = b.add(ratio, residual)
+    if surrogate is None:
+        rounded = b.add(ratio, residual)
+    else:
+        scaled = b.mul(ratio, surrogate)
+        shapes[scaled] = list(x_shape)
+        rounded = b.add(scaled, residual)
     raw = b.add(rounded, zp)
     clipped = b.clip(raw, _ACT_N_MIN, _ACT_N_MAX)
     centred = b.sub(clipped, zp)
@@ -1229,6 +1255,7 @@ def _build_step_graph(
     preserve_sparsity: bool = False,
     optimizer: str = "adam",
     simplify: bool = True,
+    rfs_amplitude: float = 0.0,
 ) -> qat_graph.StepGraph:
     """The whole loop as one graph: fake-quant forward, block forward,
     reconstruction loss, backward, optimizer.
@@ -1272,6 +1299,14 @@ def _build_step_graph(
     ``lr * 0 / (sqrt(0) + eps)`` -- exactly 0 -- and the parameter never moves.
     No clean-up pass at the end, and no drift in between.
 
+    ``rfs_amplitude`` replaces the straight-through estimator's derivative
+    of ``round`` with the Rotated Fourier Surrogate (:mod:`onnxsim.rfs`).
+    For weights it is the per-element surrogate, applied to both the weight's
+    gradient and the LSQ scale gradient. For activation quantizers it is the
+    batch-normalized surrogate. ``0`` (the default) emits nothing extra: the
+    graph is byte-identical to what it was before this parameter existed,
+    which is what keeps ``qat_entry.cpp``'s parity fixtures valid.
+
     ``simplify`` is forwarded to :func:`qat_graph.make_step_graph` unchanged
     -- see that function's own docstring. The one caller in this repo that
     needs ``False`` is ``scripts/make_qat_parity_fixtures.py``'s
@@ -1289,6 +1324,7 @@ def _build_step_graph(
     is in.
     """
     _refuse_unknown_optimizer(optimizer)
+    rfs_amplitude = rfs.check_amplitude(rfs_amplitude)
     b = qat_graph.GraphBuilder(_PREFIX)
     b.initializer.extend(block_initializers)
 
@@ -1406,7 +1442,7 @@ def _build_step_graph(
             rewritten.CopyFrom(node)
             if layer is not None:
                 emitted, diff_nodes, extra, xdq = _emit_activation_fake_quant(
-                    b, layer, shapes[node.input[0]]
+                    b, layer, shapes[node.input[0]], rfs_amplitude
                 )
                 forward.extend(emitted)
                 differentiated.extend(diff_nodes)
@@ -1464,7 +1500,19 @@ def _build_step_graph(
         # straight-through weight gradient is just the masked output
         # gradient, with no scale factor anywhere. Without a fake-quant there
         # is no clipping range and no estimator: ``g`` is already dL/dw.
-        w_grad = g if ste_mask is None else b.mul(g, ste_mask)
+        #
+        # With RFS, round's derivative is the surrogate rather than 1, so the
+        # mask carries it, and the scale gradient below sees the same factor
+        # (d(w_hat)/ds = code - round'(w/s) * w/s). The surrogate is evaluated
+        # on every element, then masked: emit_rfs_gradient clips its argument,
+        # so a saturated element's value is finite before the mask zeroes it.
+        pass_mask = ste_mask
+        if ste_mask is not None and rfs_amplitude:
+            surrogate = rfs.emit_rfs_gradient(
+                b, str(quant_ratio), str(quant_code), rfs_amplitude
+            )
+            pass_mask = b.mul(ste_mask, surrogate)
+        w_grad = g if pass_mask is None else b.mul(g, pass_mask)
         if preserve_sparsity:
             # The zeros the optimizer *started* from, held there. Emitted per
             # layer rather than hoisted, so the mask sits next to the gradient
@@ -1495,7 +1543,7 @@ def _build_step_graph(
             # d(w_hat)/d(s) = code - w/s where the element is inside the
             # clipping range (the gap between the integer it rounds to and the
             # exact ratio) and just `code` where it saturates.
-            dwhat_ds = b.sub(str(quant_code), b.mul(str(ste_mask), str(quant_ratio)))
+            dwhat_ds = b.sub(str(quant_code), b.mul(str(pass_mask), str(quant_ratio)))
             g_scale = _sum_over_blocks(
                 b,
                 b.mul(g, dwhat_ds),
@@ -1811,6 +1859,7 @@ def _train_block(
     fake_quant: bool = True,
     preserve_sparsity: bool = False,
     optimizer: str = "adam",
+    rfs_amplitude: float = 0.0,
 ) -> onnx.ModelProto:
     """Runs the whole optimization for one already-planned, already-captured
     block and returns ``quantized_model`` with that block's initializers
@@ -1873,6 +1922,7 @@ def _train_block(
         fake_quant,
         preserve_sparsity,
         optimizer=optimizer,
+        rfs_amplitude=rfs_amplitude,
     )
 
     # The whole set is the constant either way; with a minibatch it is bound
@@ -2061,7 +2111,10 @@ def _refuse_unknown_optimizer(optimizer: str) -> None:
 
 
 def _refuse_quantizer_flags_without_fake_quant(
-    fake_quant: bool, learn_scales: bool, learn_activation_scales: bool
+    fake_quant: bool,
+    learn_scales: bool,
+    learn_activation_scales: bool,
+    rfs_amplitude: float = 0.0,
 ) -> None:
     """``fake_quant=False`` and the two scale flags are a contradiction, not a
     combination.
@@ -2080,15 +2133,16 @@ def _refuse_quantizer_flags_without_fake_quant(
         for name, on in (
             ("learn_scales", learn_scales),
             ("learn_activation_scales", learn_activation_scales),
+            ("rfs_amplitude", bool(rfs_amplitude)),
         )
         if on
     ]
     if asked:
         raise ValueError(
             f"{' and '.join(asked)} cannot be used with fake_quant=False: "
-            "both train a quantizer's parameters, and fake_quant=False is "
-            "the mode with no quantizer in it. Fine-tuning trains the "
-            "weights themselves."
+            "each acts on a quantizer (its parameters, or the gradient "
+            "through its rounding), and fake_quant=False is the mode with no "
+            "quantizer in it. Fine-tuning trains the weights themselves."
         )
 
 
@@ -2117,6 +2171,7 @@ def apply_qat(
     preserve_sparsity: bool = False,
     optimizer: str = "adam",
     teacher_forced_inputs: bool = True,
+    rfs_amplitude: float = 0.0,
 ) -> onnx.ModelProto:
     """Fine-tunes one block's quantized weights (and, opted in, its activation
     quantizers) against the float model's own
@@ -2379,6 +2434,19 @@ def apply_qat(
             models differ enough for there to be something to learn.
             Incompatible with ``learn_scales`` and
             ``learn_activation_scales``, which have no scales to learn.
+    :param rfs_amplitude: the Fourier amplitude ``A`` of the Rotated Fourier
+            Surrogate (arXiv:2612.00568; :mod:`onnxsim.rfs`), which replaces
+            the straight-through estimator's ``d round(x)/dx = 1`` in the
+            backward pass. The forward pass is unchanged. ``0`` (the default)
+            is the plain STE. :data:`onnxsim.rfs.DEFAULT_AMPLITUDE` (about
+            0.184, condition number 10) is the paper's recommended setting.
+            Values must be in ``[0, 1/(sqrt(2) pi))``, about ``[0, 0.2251)``.
+            Each weight element's gradient, and its share of the LSQ scale
+            gradient under ``learn_scales``, is scaled by its own surrogate
+            value. Under ``learn_activation_scales``, the activation
+            quantizer uses the batch-mean-normalized surrogate (the paper's
+            Equation 10). Raises :class:`ValueError` with
+            ``fake_quant=False``, where there is no ``round`` to stand in for.
     :param optimizer: which optimizer trains the block's own weight --
             ``"adam"`` (the default) or ``"sgd_momentum"`` (classic
             heavy-ball momentum SGD, :func:`onnxsim.qat_graph.sgd_momentum_update`).
@@ -2442,9 +2510,10 @@ def apply_qat(
             has no gradient rule
     """
     _refuse_quantizer_flags_without_fake_quant(
-        fake_quant, learn_scales, learn_activation_scales
+        fake_quant, learn_scales, learn_activation_scales, rfs_amplitude
     )
     _refuse_unknown_optimizer(optimizer)
+    rfs_amplitude = rfs.check_amplitude(rfs_amplitude)
     if isinstance(float_model, str):
         float_model = onnx.load(float_model, load_external_data=False)
     if isinstance(quantized_model, str):
@@ -2501,6 +2570,7 @@ def apply_qat(
         fake_quant=fake_quant,
         preserve_sparsity=preserve_sparsity,
         optimizer=optimizer,
+        rfs_amplitude=rfs_amplitude,
     )
 
 
@@ -2877,6 +2947,7 @@ def apply_qat_all_blocks(
     fake_quant: bool = True,
     preserve_sparsity: bool = False,
     optimizer: str = "adam",
+    rfs_amplitude: float = 0.0,
 ) -> Tuple[onnx.ModelProto, List[QATBlockResult]]:
     """Trains every block :func:`discover_qat_blocks` finds, in graph order --
     :func:`apply_qat` lifted from one caller-named block to the whole model.
@@ -2986,6 +3057,8 @@ def apply_qat_all_blocks(
     :param step_providers: execution providers for the optimization itself,
             as an ONNX step graph -- the path to CUDA/ROCm (including
             MIGraphX), an NPU EP or WebGPU
+    :param rfs_amplitude: as :func:`apply_qat`'s, applied identically to
+            every block in the walk.
     :param optimizer: which optimizer trains each block's own weight --
             ``"adam"`` (the default) or ``"sgd_momentum"``, applied
             identically to every block in the walk. Scoped to the weight
@@ -3002,9 +3075,10 @@ def apply_qat_all_blocks(
             block trained it is an unmodified copy.
     """
     _refuse_quantizer_flags_without_fake_quant(
-        fake_quant, learn_scales, learn_activation_scales
+        fake_quant, learn_scales, learn_activation_scales, rfs_amplitude
     )
     _refuse_unknown_optimizer(optimizer)
+    rfs_amplitude = rfs.check_amplitude(rfs_amplitude)
     if isinstance(float_model, str):
         float_model = onnx.load(float_model, load_external_data=False)
     if isinstance(quantized_model, str):
@@ -3105,6 +3179,7 @@ def apply_qat_all_blocks(
                 fake_quant=fake_quant,
                 preserve_sparsity=preserve_sparsity,
                 optimizer=optimizer,
+                rfs_amplitude=rfs_amplitude,
             )
         except (ValueError, graph_grad.UnsupportedOpError) as error:
             # A step graph that was half-built cannot have touched ``tuned``

@@ -83,8 +83,17 @@ function readOptions(el) {
     const value = parseInt((input && input.value) || "", 10);
     return Number.isFinite(value) ? value : fallback;
   };
+  // The Rotated Fourier Surrogate's amplitude (arXiv:2612.00568). A float, so
+  // parseFloat -- `number` above would truncate 0.184 to 0. 0 is the plain
+  // straight-through estimator.
+  const decimal = (id, fallback) => {
+    const input = el(id);
+    const value = parseFloat((input && input.value) || "");
+    return Number.isFinite(value) ? value : fallback;
+  };
   const fakeQuant = !checked("qat-finetune-only");
-  if (!fakeQuant && (checked("qat-learn-scales") || checked("qat-learn-act-scales"))) {
+  const rfsAmplitude = decimal("qat-rfs-amplitude", 0);
+  if (!fakeQuant && (checked("qat-learn-scales") || checked("qat-learn-act-scales") || rfsAmplitude !== 0)) {
     // Both flags name a parameter of a quantizer, and fake-quant off is the
     // mode with no quantizer in it. BuildQatStepGraph refuses that pairing
     // rather than ignoring it, and the panel says why rather than quietly
@@ -93,7 +102,8 @@ function readOptions(el) {
     // them did not help.
     throw new Error(
       "'fine-tune only' takes the quantizer out of the middle, so there are no weight or " +
-        "activation scales left to learn -- untick one of the three.",
+        "activation scales, and no rounding to replace, left -- untick the scale boxes or " +
+        "set the RFS amplitude to 0.",
     );
   }
   // Which optimizer trains the block's own weight -- BuildQatStepGraph's
@@ -110,6 +120,7 @@ function readOptions(el) {
     learnScales: checked("qat-learn-scales"),
     learnActivationScales: checked("qat-learn-act-scales"),
     preserveSparsity: checked("qat-preserve-sparsity"),
+    rfsAmplitude,
     batchSize: number("qat-batch-size", 0),
     batchSeed: number("qat-batch-seed", 0),
     shuffle: true,
