@@ -178,6 +178,7 @@ Most items below now have a register name (above); the behaviour behind them is 
 - `cap_verify.py`: single convs using more than 1 MB of on-chip memory.
 - `int8_pad.py`: int8 convs on 14x14, 7x7 and similar inputs, by padding on the host.
 - `nchain_retarget.py`, `nchain_verify.py`, `nchain_speed.py`: chains of several int8 convs in one blob.
+- `int8_group.py`: int8 convs as several output-channel blobs (used by `int8_resnet_cover.py`).
 
 All scripts assume the test machine layout: OpenVINO's `compile_tool` under `~/openvino_git/bin/intel64/Release`, the level-zero loader under `~/ze-loader/lib`, and `reloc.py` in the home directory. The device runs were done one at a time, because the NPU is shared.
 
@@ -610,3 +611,31 @@ compiler's fused blob. The residual add of the block is not in the blob.
 Limits: int8 only; a compiler-made template with the same channels, kernels and number of first-task parts; templates with
 more than one DMA for the input, the output or a weight block are refused; no add, pooling or branch; chains were not tried
 on 14x14 or 7x7 inputs (host padding is not exact inside a chain once a conv has a bias).
+
+## Output-channel groups, and ResNet50 coverage (`int8_group.py`, `int8_resnet_cover.py`)
+
+Where no single blob can be made (the compiler split the template itself, or the conv does not fit on chip), the output
+channels are split into equal groups, one retargeted blob each, and the host concatenates. In int8 every output channel is
+computed and requantized on its own, so this is the same conv.
+
+**All 52 ResNet50 convs other than the stem (3 input channels) run:** 29 in one blob, 23 in 2 to 8 blobs; 22 distinct
+shapes, random int8 quantization (not the model's), each conv on its own with random input, all within one step of numpy.
+Output equal to the compiler's blob: 20 of 22 shapes (below).
+
+| summed launch medians | ours, two runs | compiler, two runs |
+|---|---|---|
+| 29 one-blob convs | 5.21-5.24 ms | 5.83-5.89 ms |
+| 23 grouped convs | 14.86-17.44 ms | 3.78-3.84 ms |
+| all 52 | 20.09-22.66 ms | 9.67-9.68 ms |
+
+Grouping gives coverage, not speed. Single entries moved a lot between runs (a grouped 8-blob conv at 1.3 and 7.3 ms, another
+at 4.5 and 0.95 ms; the compiler's 1024-256 14x14 at 0.19 to 0.34 ms across sessions), so the one-blob sums do not show
+that either side is faster. An unrelated job was using a CPU core of the test machine; whether that is the cause is not known.
+
+**The two unequal shapes are 1x1 convs with stride 2** (256-512 at 56x56, 1024-2048 at 14x14): 2 of 401408 and 1 of 100352
+outputs differed by one step, each within 5e-6 of a rounding tie, where the compiler's value equals the double-precision
+numpy one. For a 1x1 stride-2 conv the compiler builds another program (extra per-channel records, one per input channel), and
+about a quarter of its multipliers differ from `channel_records()` by one unit in the last place. At stride 1, and for 3x3 at
+stride 2, every channel's multiplier is in the compiler's blob (checked on up to 2048 channels). Five other rounding orders
+did not reproduce the stride-2 1x1 constants. So for such convs bit equality with the compiler is not to be expected; earlier
+equal results on them met no tie. Our blob computes the stride-2 conv directly.

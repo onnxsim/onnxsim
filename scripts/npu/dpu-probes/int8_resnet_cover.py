@@ -1,14 +1,13 @@
-"""Count which ResNet50 convs fit int8_retarget.py; for each distinct fitting shape retarget with random int8 quantization
-(not the model's weights), check it on the NPU against numpy and the compiler's blob, and time both. Shapes whose height
-times width is not a multiple of 16 are padded on the host (int8_pad.py) and our times include that. The timing runs under
-`flock ~/cache/npu.lock` (the script re-runs itself with --time).
+"""Count which ResNet50 convs run on blobs made by int8_retarget.py, with host padding (int8_pad.py) and output-channel
+groups (int8_group.py) where needed. For each distinct shape: random int8 quantization (not the model's weights), checked on
+the NPU against numpy and bit for bit against the compiler's blob, and timed. The timing runs under `flock ~/cache/npu.lock`
+(the script re-runs itself with --time); our times include the host's padding, cropping and concatenation.
 
 Usage: NPU_COMPILER_SRC=... LD_LIBRARY_PATH=<level-zero loader>:<openvino bin> python int8_resnet_cover.py
 Reads ~/models/resnet50_opset17.onnx.
 """
-
-import json
 import os
+import pickle
 import subprocess
 import sys
 import tempfile
@@ -17,16 +16,11 @@ import time
 import numpy as np
 
 
-def build(work):
-    import decode_dpu as D
-    import int8_common as Q
-    import int8_pad as P
-    import int8_retarget as R
+def resnet_convs():
+    """[(cin, cout, kernel, height, width, stride, pad)] of every conv."""
     import onnx
-    import retarget_conv as T
     from onnx import shape_inference
 
-    layouts = D.load_layouts(os.environ["NPU_COMPILER_SRC"])
     m = shape_inference.infer_shapes(onnx.load(os.path.expanduser("~/models/resnet50_opset17.onnx")))
     inits = {i.name: tuple(i.dims) for i in m.graph.initializer}
     shapes = {v.name: [d.dim_value for d in v.type.tensor_type.shape.dim] for v in list(m.graph.value_info) + list(m.graph.input)}
@@ -38,93 +32,89 @@ def build(work):
         a = {x.name: list(x.ints) for x in n.attribute}
         _, _, h, w = shapes[n.input[0]]
         convs.append((cin, cout, k, h, w, a["strides"][0], a["pads"][0]))
+    return convs
+
+
+def build(work):
+    import decode_dpu as D
+    import int8_common as Q
+    import int8_group as G
+
+    layouts = D.load_layouts(os.environ["NPU_COMPILER_SRC"])
+    convs = resnet_convs()
     jobs, why, seen = [], {}, {}
     for c in convs:
         cin, cout, k, h, w, s, pad = c
-        r = None
-        if cin % 16 or cout % 16:
-            r = "channels not a multiple of 16"
-        elif pad != k // 2:
-            r = "padding"
-        ph, pw = (h, w) if h * w % 16 == 0 else P.padded_shape(h, w, s)  # others are padded on the host (int8_pad.py)
-        if r is None and R.placement(cin, cout, k, ph, pw, s)["end"] > T.MAX_END:
-            r = "past the on-chip bound"
-        if r is None and c not in seen:
-            q = Q.quant_params(np.random.default_rng(len(seen)), cin, cout, k)
-            try:
-                ph, pw = (h, w) if h * w % 16 == 0 else P.padded_shape(h, w, s)
-                t = Q.compile_qconv(work, "t%d" % len(seen), cin, cout, *P.TEMPLATE_SIZE[len(R.first_task(ph, pw)[1])], k, q)
-                blob = R.retarget(t, ph, pw, layouts, s, None, False)
-                job = dict(
-                    c=c,
-                    at=[ph, pw],
-                    zp=q["x_zp"],
-                    ours=os.path.join(work, "o%d.blob" % len(seen)),
-                    ref=Q.compile_qconv(work, "r%d" % len(seen), cin, cout, h, w, k, q, s),
-                )
-                open(job["ours"], "wb").write(blob)
-                x = np.random.default_rng(1).integers(0, 256, (1, cin, h, w)).astype(np.uint8)
-                got, theirs = Q.infer(work, blob, P.pad(x, ph, pw, q["x_zp"])), Q.infer(work, open(job["ref"], "rb").read(), x)
-                if got is None or theirs is None:
-                    sys.exit("DEVICE ERROR")
-                got = P.crop(got.reshape(1, cout, ph // s, pw // s), h, w, s).ravel()
-                steps, frac = Q.errors(got, Q.numpy_qconv(x[0], q, s))
-                job.update(ok=bool(steps <= 1 and frac > 0.999), equal=bool(np.array_equal(got, theirs)))
-                jobs.append(job)
-                seen[c] = None
-            except ValueError as e:
-                seen[c] = "retargeter refused: %s" % e
-        if r is None:
-            r = seen[c]
-        why[r or "fits"] = why.get(r or "fits", 0) + 1
+        if c not in seen:
+            r = None
+            if cin % 16 or cout % 16:
+                r = "channels not a multiple of 16"
+            elif pad != k // 2:
+                r = "padding"
+            else:
+                q = Q.quant_params(np.random.default_rng(len(seen)), cin, cout, k)
+                try:
+                    conv = G.Conv(work, "t%d" % len(seen), layouts, cin, cout, k, h, w, s, q)
+                    ref = Q.compile_qconv(work, "r%d" % len(seen), cin, cout, h, w, k, q, s)
+                    x = np.random.default_rng(1).integers(0, 256, (1, cin, h, w)).astype(np.uint8)
+                    outputs = [Q.infer(work, b, x if conv.at == (h, w) else G.P.pad(x, *conv.at, conv.zp)) for b in conv.blobs]
+                    theirs = Q.infer(work, open(ref, "rb").read(), x)
+                    if theirs is None or any(o is None for o in outputs):
+                        sys.exit("DEVICE ERROR")
+                    got = conv.run(lambda g, feed: outputs[g], x).ravel()
+                    steps, frac = Q.errors(got, Q.numpy_qconv(x[0], q, s))
+                    jobs.append(dict(c=c, conv=conv, ref=ref, ok=bool(steps <= 1 and frac > 0.999),
+                                     equal=bool(np.array_equal(got, theirs))))
+                    r = "runs, %s" % ("one blob" if conv.groups == 1 else "output channel groups")
+                except ValueError as e:
+                    r = "refused: %s" % e
+            seen[c] = r
+        why[seen[c]] = why.get(seen[c], 0) + 1
     print("ResNet50 convs: %d; %s" % (len(convs), why))
-    print(
-        "distinct fitting shapes: %d; within 1 step of numpy: %d; equal to the compiler blob's output: %d"
-        % (len(jobs), sum(j["ok"] for j in jobs), sum(j["equal"] for j in jobs))
-    )
-    return jobs, [c for c in convs]
+    print("distinct shapes run: %d; within 1 step of numpy: %d; equal to the compiler blob's output: %d" % (
+        len(jobs), sum(j["ok"] for j in jobs), sum(j["equal"] for j in jobs)), flush=True)
+    return jobs, convs
 
 
 def timed(path):
-    import int8_pad as P
     import openvino as ov
 
     core = ov.Core()
-    jobs, convs = json.load(open(path))
+    jobs, convs = pickle.load(open(path, "rb"))
     count = {}
     for c in convs:
-        count[tuple(c)] = count.get(tuple(c), 0) + 1
-    total = [0.0, 0.0]
+        count[c] = count.get(c, 0) + 1
+    total, whole = {}, [0.0, 0.0]
     for j in jobs:
         cin, cout, k, h, w, s, _ = j["c"]
-        reqs = [core.import_model(open(j[n], "rb").read(), "NPU").create_infer_request() for n in ("ours", "ref")]
+        conv = j["conv"]
+        requests = [core.import_model(b, "NPU").create_infer_request() for b in conv.blobs]
+        reference = core.import_model(open(j["ref"], "rb").read(), "NPU").create_infer_request()
         x = np.random.default_rng(1).integers(0, 256, (1, cin, h, w)).astype(np.uint8)
-        ph, pw = j["at"]
 
-        def ours():  # with the host's pad and crop where the shape needs them
-            if (ph, pw) == (h, w):
-                return reqs[0].infer({0: x}, share_inputs=True, share_outputs=True)[0]
-            y = reqs[0].infer({0: P.pad(x, ph, pw, j["zp"])}, share_inputs=True, share_outputs=True)[0]
-            return np.ascontiguousarray(P.crop(y, h, w, s))
+        def ours():
+            return conv.run(lambda g, feed: requests[g].infer({0: feed}, share_inputs=True, share_outputs=True)[0], x)
 
-        walks = (ours, lambda: reqs[1].infer({0: x}, share_inputs=True, share_outputs=True)[0])
+        walks = (ours, lambda: reference.infer({0: x}, share_inputs=True, share_outputs=True)[0])
         same = np.array_equal(np.array(walks[0]()), np.array(walks[1]()))
         ts = [[], []]
         for r in range(7):
             for i in (0, 1) if r % 2 else (1, 0):
-                for _ in range(50):
+                for _ in range(30):
                     t = time.perf_counter()
                     walks[i]()
                     if r:
                         ts[i].append(time.perf_counter() - t)
         med = [1e3 * float(np.median(v)) for v in ts]
-        total = [total[i] + med[i] * count[tuple(j["c"])] for i in (0, 1)]
-        print(
-            "cin %4d cout %4d k %d %dx%d (as %dx%d) s%d x%d: ours %.3f ms, compiler %.3f ms, same output in process: %s"
-            % (cin, cout, k, h, w, ph, pw, s, count[tuple(j["c"])], *med, same),
-            flush=True,
-        )
-    print("sum over the fitting convs: ours %.2f ms, compiler %.2f ms" % tuple(total))
+        kind = "one blob" if conv.groups == 1 else "grouped"
+        total.setdefault(kind, [0, 0.0, 0.0])
+        total[kind] = [total[kind][0] + count[j["c"]]] + [total[kind][i + 1] + med[i] * count[j["c"]] for i in (0, 1)]
+        whole = [whole[i] + med[i] * count[j["c"]] for i in (0, 1)]
+        print("cin %4d cout %4d k %d %dx%d (as %dx%d) s%d x%d, %2d blobs: ours %.3f ms, compiler %.3f ms, same output: %s" % (
+            cin, cout, k, h, w, *conv.at, s, count[j["c"]], conv.groups, *med, same), flush=True)
+    for kind, (n, a, b) in total.items():
+        print("%s: %d convs, ours %.2f ms, compiler %.2f ms" % (kind, n, a, b))
+    print("all that run: ours %.2f ms, compiler %.2f ms" % tuple(whole))
 
 
 if __name__ == "__main__":
@@ -132,19 +122,8 @@ if __name__ == "__main__":
         timed(sys.argv[2])
     else:
         work = tempfile.mkdtemp(prefix="rcov_")
-        path = os.path.join(work, "jobs.json")
-        json.dump(build(work), open(path, "w"))
+        path = os.path.join(work, "jobs.pickle")  # written and read by this script only
+        pickle.dump(build(work), open(path, "wb"))
         sys.stdout.flush()
-        subprocess.run(
-            [
-                "flock",
-                os.path.expanduser("~/cache/npu.lock"),
-                "timeout",
-                "300",
-                sys.executable,
-                os.path.abspath(__file__),
-                "--time",
-                path,
-            ],
-            check=True,
-        )
+        subprocess.run(["flock", os.path.expanduser("~/cache/npu.lock"), "timeout", "300", sys.executable,
+                        os.path.abspath(__file__), "--time", path], check=True)
