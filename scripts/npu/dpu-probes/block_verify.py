@@ -45,32 +45,43 @@ def quantization(c, seed, bias=False):
 
 
 def compile_block(work, name, c, h, w, qs, out_scale):
+    return compile_blocks(work, name, c, h, w, [(qs, out_scale)])
+
+
+def compile_blocks(work, name, c, h, w, quants):
+    """Compile the graph of the blocks given as [(three conv quantization dicts, output scale)], one after another."""
     inits, nodes = [], []
 
     def const(n, a):
         inits.append(numpy_helper.from_array(np.asarray(a), n))
         return n
 
-    xs, xz = const("s", np.float32(qs[0]["x_scale"])), const("z", np.uint8(0))
-    nodes.append(helper.make_node("DequantizeLinear", ["x", xs, xz], ["x0"]))
-    t = "x0"
-    for i, q in enumerate(qs):
-        nodes.append(helper.make_node("DequantizeLinear", [
-            const("W%d" % i, q["weights"]), const("ws%d" % i, q["w_scale"].astype(np.float32)),
-            const("wz%d" % i, np.zeros(c[i + 1], np.int8))], ["Wf%d" % i], axis=0))
-        inputs = [t, "Wf%d" % i]
-        if q["bias"] is not None:
+    source, scale = "x", const("s", np.float32(quants[0][0][0]["x_scale"]))
+    zero = const("z", np.uint8(0))
+    for j, (qs, out_scale) in enumerate(quants):
+        tag = "_%d" % j
+        nodes.append(helper.make_node("DequantizeLinear", [source, scale, zero], ["x0" + tag]))
+        t = "x0" + tag
+        for i, q in enumerate(qs):
+            n = "%d%s" % (i, tag)
             nodes.append(helper.make_node("DequantizeLinear", [
-                const("B%d" % i, q["bias"].astype(np.int32)), const("bs%d" % i, (q["x_scale"] * q["w_scale"]).astype(np.float32)),
-                const("bz%d" % i, np.zeros(c[i + 1], np.int32))], ["Bf%d" % i], axis=0))
-            inputs.append("Bf%d" % i)
-        nodes.append(helper.make_node("Conv", inputs, ["c%d" % i], pads=[KERNELS[i] // 2] * 4))
-        ys, yz = const("ys%d" % i, np.float32(q["y_scale"])), const("yz%d" % i, np.uint8(q["y_zp"]))
-        nodes.append(helper.make_node("QuantizeLinear", ["c%d" % i, ys, yz], ["q%d" % i]))
-        nodes.append(helper.make_node("DequantizeLinear", ["q%d" % i, ys, yz], ["d%d" % i]))
-        t = "d%d" % i
-    nodes.append(helper.make_node("Add", [t, "x0"], ["a"]))
-    nodes.append(helper.make_node("QuantizeLinear", ["a", const("os", np.float32(out_scale)), const("oz", np.uint8(0))], ["y"]))
+                const("W" + n, q["weights"]), const("ws" + n, q["w_scale"].astype(np.float32)),
+                const("wz" + n, np.zeros(c[i + 1], np.int8))], ["Wf" + n], axis=0))
+            inputs = [t, "Wf" + n]
+            if q["bias"] is not None:
+                nodes.append(helper.make_node("DequantizeLinear", [
+                    const("B" + n, q["bias"].astype(np.int32)),
+                    const("bs" + n, (q["x_scale"] * q["w_scale"]).astype(np.float32)),
+                    const("bz" + n, np.zeros(c[i + 1], np.int32))], ["Bf" + n], axis=0))
+                inputs.append("Bf" + n)
+            nodes.append(helper.make_node("Conv", inputs, ["c" + n], pads=[KERNELS[i] // 2] * 4))
+            ys, yz = const("ys" + n, np.float32(q["y_scale"])), const("yz" + n, np.uint8(q["y_zp"]))
+            nodes.append(helper.make_node("QuantizeLinear", ["c" + n, ys, yz], ["q" + n]))
+            nodes.append(helper.make_node("DequantizeLinear", ["q" + n, ys, yz], ["d" + n]))
+            t = "d" + n
+        nodes.append(helper.make_node("Add", [t, "x0" + tag], ["a" + tag]))
+        source, scale = "y" if j == len(quants) - 1 else "y" + tag, const("os" + tag, np.float32(out_scale))
+        nodes.append(helper.make_node("QuantizeLinear", ["a" + tag, scale, zero], [source]))
     graph = helper.make_graph(nodes, "g", [helper.make_tensor_value_info("x", TensorProto.UINT8, [1, c[0], h, w])],
                               [helper.make_tensor_value_info("y", TensorProto.UINT8, [1, c[3], h, w])], inits)
     model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 17)])
