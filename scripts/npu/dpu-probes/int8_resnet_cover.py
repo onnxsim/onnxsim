@@ -21,6 +21,7 @@ def build(work):
     import int8_common as Q
     import int8_retarget as R
     import onnx
+    import retarget_conv as T
     from onnx import shape_inference
 
     layouts = D.load_layouts(os.environ["NPU_COMPILER_SRC"])
@@ -45,7 +46,7 @@ def build(work):
             r = "padding"
         elif h * w % 16:
             r = "height x width not a multiple of 16"
-        elif R.placement(cin, cout, k, h, w, s)["end"] > 0x100000:
+        elif R.placement(cin, cout, k, h, w, s)["end"] > T.MAX_END:
             r = "past the on-chip bound"
         if r is None and c not in seen:
             q = Q.quant_params(np.random.default_rng(len(seen)), cin, cout, k)

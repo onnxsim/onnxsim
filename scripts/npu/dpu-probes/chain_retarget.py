@@ -32,7 +32,8 @@ import decode_dpu as D
 import numpy as np
 import retarget_conv as T
 
-CMX, HEAP, MAX_END, DMA = T.CMX, T.HEAP, T.MAX_END, T.DMA_BYTES
+CMX, HEAP, DMA = T.CMX, T.HEAP, T.DMA_BYTES
+MAX_END = 0x100000  # chains were not run with placements past this; single convs go higher (retarget_conv.MAX_END)
 B2 = 2
 # the two forms the compiler produced: the second weight DMA on the first DMA engine after the input, or on the second
 # engine after the first weights. {descriptors per DMA section: (section, index) of the second weight DMA}

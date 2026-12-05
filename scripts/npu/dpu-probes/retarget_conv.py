@@ -26,7 +26,9 @@ import numpy as np
 
 CMX = 0x40200000  # device address of on-chip memory, as DMA descriptors and weight records see it
 HEAP = 0x18000  # first on-chip offset the compiler allocates from
-MAX_END = 0x100000  # conservative bound on on-chip use; the compiler itself splits the work long before this
+# bound on on-chip use. NPU 5020 has 2 MB, of which the compiler's workspace ends 1 KB short; this is the highest end the
+# device runs here have reached (cap_verify.py, add_verify.py)
+MAX_END = 0x1FC000
 DMA_BYTES = 224
 # byte offsets in MetadataSection, found by comparing compiled blobs of different sizes
 META_IN, META_OUT = (632, 1464), (1048, 1880)

@@ -175,6 +175,7 @@ Most items below now have a register name (above); the behaviour behind them is 
 - `int8_common.py`, `int8_retarget.py`, `int8_verify.py`, `int8_speed.py`: int8 conv retargeting.
 - `int8_chain_retarget.py`, `int8_chain_verify.py`, `int8_chain_speed.py`: two int8 convs in one blob.
 - `int8_width_verify.py`, `int8_resnet_cover.py`: int8 convs at other widths, and the ResNet50 shapes among them.
+- `cap_verify.py`: single convs using more than 1 MB of on-chip memory.
 
 All scripts assume the test machine layout: OpenVINO's `compile_tool` under `~/openvino_git/bin/intel64/Release`, the level-zero loader under `~/ze-loader/lib`, and `reloc.py` in the home directory. The device runs were done one at a time, because the NPU is shared.
 
@@ -491,3 +492,36 @@ compiler had split some of the templates themselves (two refusals in the held-ou
 quantization rather than the model's, were within one step of numpy and equal to the compiler blob's output. Summed over the
 15 convs the launch medians were 2.43 and 2.01 ms for ours in two sessions, against 2.39 and 1.97 ms for the compiler's: the
 same speed, with large movement between sessions.
+
+## On-chip memory bound (`retarget_conv.MAX_END`)
+
+NPU 5020 has 2 MB of on-chip memory; the compiler's source gives its workspace as 2048 KB less 1 KB. The retargeters had
+bounded themselves to 0x100000. The bound for single convs (fp16, int8) and for host splitting is now 0x1FC000, which
+`add_verify.py` had already reached. Two-conv chains stay at 0x100000: they were not run higher. The tables above that
+count refusals "past the cap" were taken with the old bound.
+
+`cap_verify.py`: in every large case that could be retargeted the compiler's blob has other sections (for the int8
+convs seen, extra DMA descriptors), so no blob is byte-identical and the check is the device run.
+
+| set | retargeted and run | correct against numpy | output equal to the compiler blob's | highest end | not retargeted |
+|---|---|---|---|---|---|
+| default | 10 | 10 | 10 | 0x1e1400 | 8 |
+| `--held-out` | 9 | 9 | 9 | 0x1b1200 | 5 |
+
+Not retargeted: sizes past 0x1FC000, fp16 cases whose height is not a multiple of 16 (my case list, outside that
+retargeter's scope), and templates the compiler had itself split.
+
+Rerun with the new bound (controls passed before, between and after):
+
+- `verify_retarget.py`, five sets: every case now retargets; identical 35 of 49, 13 of 36, 40 of 49, 15 of 36, 27 of 30,
+  the rest with other sections; all 200 device runs within 2e-3 of numpy.
+- `int8_verify.py` (first, options, held-out), `int8_width_verify.py` (default, held-out options),
+  `int8_chain_verify.py --options` and `chain_verify.py --options`: same counts as before, all device runs correct.
+- `split_verify.py`: all correct and bit-equal where compared. Sum of median ms, ours / compiler: `--shapes` 19.6 / 9.2,
+  `--held-out` 18.4 / 6.1, `--resnet` 49.9 / 14.9. Still slower than the compiler's own split.
+- `int8_resnet_cover.py`: **24 of the 53 ResNet50 convs fit** (was 15), 11 distinct shapes, all within one step of numpy
+  and equal to the compiler blob's output. Summed launch medians over the 24: ours 3.79 ms, compiler 3.77 ms. Per shape,
+  ours was up to 7 % slower where the compiler moves the output with two DMA engines, and faster on 256-512 56x56 stride 2
+  (0.219 against 0.337 ms), where the compiler splits the conv.
+- Still refused: 256-256 3x3 28x28 stride 2 and 512-1024 1x1 28x28 stride 2. The compiler splits their conv at all seven
+  template sizes tried (3 or more DPU variants), so there is no one-task template to start from.
