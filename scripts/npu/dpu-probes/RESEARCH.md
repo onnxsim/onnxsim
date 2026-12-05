@@ -177,6 +177,7 @@ Most items below now have a register name (above); the behaviour behind them is 
 - `int8_width_verify.py`, `int8_resnet_cover.py`: int8 convs at other widths, and the ResNet50 shapes among them.
 - `cap_verify.py`: single convs using more than 1 MB of on-chip memory.
 - `int8_pad.py`: int8 convs on 14x14, 7x7 and similar inputs, by padding on the host.
+- `nchain_retarget.py`, `nchain_verify.py`, `nchain_speed.py`: chains of several int8 convs in one blob.
 
 All scripts assume the test machine layout: OpenVINO's `compile_tool` under `~/openvino_git/bin/intel64/Release`, the level-zero loader under `~/ze-loader/lib`, and `reloc.py` in the home directory. The device runs were done one at a time, because the NPU is shared.
 
@@ -564,3 +565,48 @@ bottleneck blocks with random quantization, one launch per blob, two runs agreei
 
 The fused three convs gave the same output as the three launches and took 1.6 to 1.7 times less time. We have not generated
 such a blob ourselves.
+
+## Chains of three and more int8 convs (`nchain_retarget.py`)
+
+The compiler's blob for a chain of N convs is the element-wise first task and N conv tasks, each waiting for the barrier the
+one before posts; the input, each weight block and the output have their own DMA (at small sizes). So no task, barrier or
+work item has to be generated: the retargeter rewrites a compiler-made template of the same channels and kernels.
+
+- **DMAs** are found by on-chip address and length; the compiler reuses addresses, so a weight DMA must also have a relocated
+  source and post a barrier its conv waits for.
+- **Placement is ours:** an activation only has to miss the buffer its writer reads, and every weight block has memory of
+  its own, above the activations. So no barrier edge is needed that the template may lack. No blob can then be byte-identical
+  to the compiler's.
+- `odu_cfg.mode` ("superdense") is set only on the chain's last conv, whatever the intermediate widths are. The first
+  compile-only run had it on intermediate convs too.
+- `odu_cfg.nthw` / `offset_addr.nthw_ntk` of the last conv differ from the compiler's at some widths that are not multiples
+  of 16 with many output channels. Single convs with the same difference gave bit-identical outputs on the NPU
+  (64-256 1x1 at 56x56 and 16x24), so ours are kept.
+
+`nchain_verify.py` compares every other DPU field with the compiler's blob and does not run a blob where one differs.
+
+| set (three and four convs) | cases | refused | not run | NPU output equals the compiler blob's | within 1 step and over 99.9 % equal to numpy |
+|---|---|---|---|---|---|
+| default | 24 | 0 | 0 | 24 of 24 | 24 of 24 |
+| `--held-out` | 24 | 6 | 0 | 18 of 18 | 18 of 18 |
+| `--options` | 24 | 0 | 1 (compiler has another task count) | 23 of 23 | 22 of 23 |
+| `--held-out --options` | 24 | 6 | 0 | 18 of 18 | 17 of 18 |
+
+The two outside the numpy criterion were within one step, with 99.65 % and 99.85 % equal; the compiler's blob gave the same
+bytes. Controls passed before and after. Refused: a first task with another number of parts, and one size past the bound.
+
+**ResNet50 bottleneck convs** (`nchain_speed.py`, random int8 quantization, kernels 1-3-1, two runs):
+
+| channels, size | ours, one blob | compiler, one blob | three single-conv launches |
+|---|---|---|---|
+| 64-64-64-256, 56x56 | 0.236-0.237 ms | 0.225-0.226 ms | 0.406-0.408 ms |
+| 256-64-64-256, 56x56 | 0.308-0.309 ms | 0.290 ms | 0.470-0.474 ms |
+| 256-128-128-512, 56x56, middle stride 2 | 0.252-0.253 ms | 0.238-0.239 ms | 0.441-0.445 ms |
+| 512-128-128-512, 28x28 | 0.199 ms | 0.194 ms | 0.337 ms |
+
+Ours gave the same output as both others, is 1.5 to 1.75 times faster than three launches and 3 to 6 % slower than the
+compiler's fused blob. The residual add of the block is not in the blob.
+
+Limits: int8 only; a compiler-made template with the same channels, kernels and number of first-task parts; templates with
+more than one DMA for the input, the output or a weight block are refused; no add, pooling or branch; chains were not tried
+on 14x14 or 7x7 inputs (host padding is not exact inside a chain once a conv has a bias).
