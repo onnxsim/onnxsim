@@ -6,10 +6,17 @@ Works on the float model (cuts at Relu(Add) outputs) and on the QDQ int8 model f
 the residual Add, so the cuts are the float Add outputs).
 
 Usage:
-  python mixed_resnet50_segments.py [--group N] [--model PATH] [--prec FP32|FP16] [--repeat R]
+  python mixed_resnet50_segments.py [--group N] [--model PATH] [--prec FP32|FP16] [--repeat R] [--turbo]
 
-  --group N   N consecutive residual blocks per segment (default 1; 16 gives two device calls)
-  --prec      I/O precision of the segment blobs (FP32 measured faster than FP16 on the test machine)
+  --group N   N consecutive residual blocks per segment (default 1; 16 gives two device calls; 0 compiles the whole
+              graph into one blob, which has the least overhead)
+  --prec      I/O precision of the segment blobs. FP32 measured faster than FP16 on the test machine; the timed walk
+              includes the host-side numpy conversion between segments, which was not timed separately
+  --repeat    timed walks (default 200; with only 10 the median came out well above the long-run value)
+
+  --turbo     set NPU_TURBO when loading the blobs (may raise power draw)
+
+Host tensors are shared with the device runtime instead of copied.
 
 The segment compile is OpenVINO's work; this module only chooses the cut points and runs the blobs in order.
 Requires OPENVINO_COMPILE_TOOL (or compile_tool on PATH), the OpenVINO Python package, and LD_LIBRARY_PATH for the
@@ -53,7 +60,7 @@ def block_cuts(model):
     return cuts
 
 
-def compile_segment(inf, name, inp, out, model_key, prec):
+def compile_segment(inf, name, inp, out, model_key, prec, turbo=False):
     """Extract the nodes between inp and out and compile them to one NPU blob. Returns an infer request."""
     os.makedirs(_WORK, exist_ok=True)
     tag = hashlib.sha1(("%s|%s|%s|%s|%s" % (model_key, prec, name, inp, out)).encode()).hexdigest()[:16]
@@ -67,12 +74,16 @@ def compile_segment(inf, name, inp, out, model_key, prec):
         r = subprocess.run([tool, "-m", path, "-d", "NPU", "-o", blob, "-ip", prec, "-op", prec], capture_output=True, text=True)
         if r.returncode != 0:
             raise RuntimeError("compile failed for %s: %s" % (name, r.stderr[-300:]))
-    return _core().import_model(open(blob, "rb").read(), "NPU").create_infer_request()
+    cfg = {"NPU_TURBO": "YES"} if turbo else {}
+    return _core().import_model(open(blob, "rb").read(), "NPU", cfg).create_infer_request()
 
 
-def build_segments(model, group, model_key=DEFAULT_MODEL, prec="FP32"):
-    """Return a list of (name, input tensor, output tensor, infer request), cut every `group` blocks."""
+def build_segments(model, group, model_key=DEFAULT_MODEL, prec="FP32", turbo=False):
+    """Return a list of (name, input tensor, output tensor, infer request), cut every `group` blocks; group 0 means no cuts."""
     inf = shape_inference.infer_shapes(model)
+    if group == 0:
+        a, b = model.graph.input[0].name, model.graph.output[0].name
+        return [("whole", a, b, compile_segment(inf, "whole", a, b, model_key, prec, turbo))]
     cuts = block_cuts(model)
     bounds = [model.graph.input[0].name] + cuts[group - 1::group]
     if bounds[-1] != cuts[-1]:
@@ -81,27 +92,30 @@ def build_segments(model, group, model_key=DEFAULT_MODEL, prec="FP32"):
     for i in range(len(bounds) - 1):
         segs.append(("seg%02d" % i, bounds[i], bounds[i + 1]))
     segs.append(("tail", bounds[-1], model.graph.output[0].name))
-    return [(n, a, b, compile_segment(inf, n, a, b, model_key, prec)) for n, a, b in segs]
+    return [(n, a, b, compile_segment(inf, n, a, b, model_key, prec, turbo)) for n, a, b in segs]
 
 
 def run(segs, x, prec="FP32"):
     dt = np.float16 if prec == "FP16" else np.float32
     feed = x
     for _, _, _, req in segs:
-        feed = np.asarray(next(iter(req.infer({0: np.ascontiguousarray(feed, dt)}).values())), np.float32)
-    return feed
+        # share_inputs/share_outputs avoid a host copy per call; each output is a view of that request's own buffer
+        out = req.infer({0: np.ascontiguousarray(feed, dt)}, share_inputs=True, share_outputs=True)[0]
+        feed = np.asarray(out, np.float32)
+    return np.array(feed)  # copy: the view is overwritten by the next walk
 
 
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--group", type=int, default=1)
-    ap.add_argument("--repeat", type=int, default=10)
+    ap.add_argument("--repeat", type=int, default=200)
     ap.add_argument("--model", default=DEFAULT_MODEL)
     ap.add_argument("--prec", default="FP32", choices=["FP32", "FP16"])
+    ap.add_argument("--turbo", action="store_true")
     args = ap.parse_args()
     model = onnx.load(args.model)
     t = time.time()
-    segs = build_segments(model, args.group, args.model, args.prec)
+    segs = build_segments(model, args.group, args.model, args.prec, args.turbo)
     t_build = time.time() - t
     x = np.random.default_rng(0).standard_normal((1, 3, 224, 224), dtype=np.float32)
     ref = ort.InferenceSession(DEFAULT_MODEL, providers=["CPUExecutionProvider"]).run(None, {model.graph.input[0].name: x})[0]
@@ -109,8 +123,8 @@ def main():
     ts = []
     for _ in range(args.repeat):
         t = time.time(); run(segs, x, args.prec); ts.append(time.time() - t)
-    print("model=%s prec=%s group=%d | device calls %d | build %.1fs | warm median %.4fs | max diff %.4g (ref max %.3g) | top-1 %d vs %d" % (
-        os.path.basename(args.model), args.prec, args.group, len(segs), t_build, float(np.median(ts)), np.abs(got - ref).max(),
+    print("model=%s prec=%s group=%d turbo=%d | device calls %d | build %.1fs | warm median %.4fs | max diff %.4g (ref max %.3g) | top-1 %d vs %d" % (
+        os.path.basename(args.model), args.prec, args.group, args.turbo, len(segs), t_build, float(np.median(ts)), np.abs(got - ref).max(),
         np.abs(ref).max(), int(got.argmax()), int(ref.argmax())), flush=True)
 
 
