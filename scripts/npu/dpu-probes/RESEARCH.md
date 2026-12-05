@@ -181,6 +181,7 @@ Most items below now have a register name (above); the behaviour behind them is 
 - `int8_group.py`: int8 convs as several output-channel blobs (used by `int8_resnet_cover.py`).
 - `block_retarget.py`, `block_verify.py`, `block_speed.py`: int8 identity blocks (three convs and the add) in one blob.
 - `e2e_resnet50.py`: quantized ResNet50 end to end on real images.
+- `launch_slowdown.py`: NPU launch time against what the host did before it, with and without `NPU_TURBO`.
 
 All scripts assume the test machine layout: OpenVINO's `compile_tool` under `~/openvino_git/bin/intel64/Release`, the level-zero loader under `~/ze-loader/lib`, and `reloc.py` in the home directory. The device runs were done one at a time, because the NPU is shared.
 
@@ -649,23 +650,51 @@ Imagenette validation images listed for the earlier held-out evaluation (ten cla
 Every conv but the stem runs on retargeted blobs with the model's weights; the stem on a compiler blob; add, max pool,
 average pool and the classifier in numpy on the host.
 
-| path | top-1 on the 100 images | same top-1 as onnxruntime | median time per image |
+| path | top-1 on the 100 images | same top-1 as onnxruntime | median time per image, two runs, idle host |
 |---|---|---|---|
 | onnxruntime, CPU, same QDQ model | 87 | | not timed |
-| ours, one conv at a time (four runs) | 86 | 99 | 116.6-119.3 ms (one earlier run beside onnxruntime: 171.5 ms) |
-| ours with `--blocks` (two runs) | 88 | 99 | 113.8 ms |
-| OpenVINO, whole model compiled for the NPU | 86 | not compared | 2.66-2.70 ms |
+| ours, one conv at a time | 86 | 99 | 59.2-61.0 ms |
+| ours, one conv at a time, `--turbo` | 86 | 99 | 49.0-50.3 ms |
+| ours, `--blocks` | 88 | 99 | 45.2-45.8 ms |
+| ours, `--blocks --turbo` | 88 | 99 | 37.6-38.0 ms |
+| OpenVINO, whole model compiled for the NPU | 86 | not compared | 2.41-2.46 ms |
+| OpenVINO, whole model, `--turbo` | 86 | not compared | 1.33-1.34 ms |
 
 On 100 images a difference of one or two is not meaningful. On the first image 50 of 52 retargeted convs equalled a compiler
 blob of the same conv with the real weights, and with blocks 39 of 42 convs and blocks; the unequal ones are all 1x1
 stride-2 downsample convs (above), off by at most one step. All five fused blocks were equal.
 
-**Where the time goes** (means per image, one conv at a time): NPU launches 75-81 ms, host operators 33-36 ms, host padding,
-cropping and concatenation 4 ms. With `--blocks` (5 identity blocks, 122 launches become 112): launches 90.5 ms, host
-operators 18.8 ms. So fusing saved little overall: host time fell but the launches took longer, for a reason we have not
-found. Replaying the same 122 launches back to back sums to 20-23 ms. With 2 ms of busy host before each conv they sum to
-27-29 ms, with 10 ms busy to 41-45 ms, and with 10 ms asleep to 28-29 ms: launches get slower after the host has been busy.
-The cause is not established. The whole-model compile remains about 40 times faster.
+Best case (idle, `--blocks --turbo`): NPU launches 18.5 ms, host operators 15.4 ms, host padding, cropping and
+concatenation about 4 ms per image. The whole-model compile remains about 28 times faster.
+
+### Why launches were slow inside the run (`launch_slowdown.py`)
+
+Earlier runs of this script gave 113-119 ms per image with 75-90 ms in NPU launches, against 20-23 ms for the same launches
+replayed back to back. Two things were behind it.
+
+1. **The NPU clock.** With launches spaced out, the driver reports 950 MHz and each launch keeps the NPU busy about 2.5 times
+   longer than at 1900 MHz. `NPU_TURBO` (a per-model property, no root needed; it may raise power draw) holds 1900 MHz. One
+   1x1 conv on an idle host, first of two rounds, median launch (NPU busy time):
+
+   | before each launch | default | `NPU_TURBO` |
+   |---|---|---|
+   | nothing | 0.266 ms (0.195) | 0.182 ms (0.107) |
+   | 10 ms of busy host | 0.430 ms (0.279) | 0.156 ms (0.114) |
+   | 10 ms asleep | 0.921 ms (0.293) | 0.339 ms (0.115) |
+   | 32 MB read and written | 0.487 ms (0.276) | 0.227 ms (0.124) |
+
+   The default clock also depends on history (a default run right after a turbo one stayed at 1900 MHz), and the numbers
+   move between rounds and sessions. What remains with turbo after a sleep is not NPU busy time. In the end-to-end replay on
+   an idle host, 10 ms of busy host before each launch cost 37-42 ms summed by default and 13-14 ms with turbo.
+
+2. **Another job on the test machine.** An unrelated process was using a CPU core during the earlier runs. With the host idle
+   the same run took 59-61 ms. A single busy-loop process of ours, started on purpose, raised NPU launch time per image from
+   29-31 to 48-64 ms by default, from 20 to 37-39 ms with turbo, and from 18.5 to 38 ms with blocks and turbo (end to end
+   37.6-38.0 to 52.6-54.0 ms). So CPU contention slows the launches themselves. One default run with the busy loop took
+   117 ms against 65 ms for the other; that spread is unexplained.
+
+Timings in the sections above that were taken on 2026-12-05 may include that job. Comparisons there ran their contenders
+alternately, but absolute numbers should be taken as upper bounds.
 
 ## int8 identity blocks in one blob (`block_retarget.py`)
 

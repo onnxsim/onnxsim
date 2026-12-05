@@ -7,7 +7,9 @@ On the first image every conv's output is also compared with a compiler blob of 
 Reports top-1 against the labels for this path and for onnxruntime on the same QDQ model, and the time per image.
 
 Usage: NPU_COMPILER_SRC=... LD_LIBRARY_PATH=<level-zero loader>:<openvino bin> python e2e_resnet50.py MODEL.onnx LIST.txt
-    [--images N] [--blocks]
+    [--images N] [--blocks] [--turbo]
+--turbo loads every blob, and compiles the whole-model comparison, with NPU_TURBO (see launch_slowdown.py; it may raise
+power draw).
 --blocks runs each identity block it can as one blob made by block_retarget.py (three convs and the add).
 LIST.txt: lines "image-path ImageNet-class-index". Needs PIL, onnx, onnxruntime and the OpenVINO Python package.
 """
@@ -152,6 +154,7 @@ def main():
     ap.add_argument("list")
     ap.add_argument("--images", type=int, default=0)
     ap.add_argument("--blocks", action="store_true")
+    ap.add_argument("--turbo", action="store_true")
     args = ap.parse_args()
     import chain_decode as C
     import int8_common as Q
@@ -166,8 +169,10 @@ def main():
     rows = [line.rsplit(None, 1) for line in open(args.list) if line.strip()]
     rows = rows[:args.images] if args.images else rows
 
+    config = {"NPU_TURBO": "YES"} if args.turbo else {}
+
     def load(blob):
-        return core.import_model(blob, "NPU").create_infer_request()
+        return core.import_model(blob, "NPU", config).create_infer_request()
 
     shapes = dict(graph.shapes)  # tensor -> shape, completed while walking the first image
     convs, kinds, built = {}, {}, time.time()
@@ -312,7 +317,7 @@ def main():
         m = len(per_image)
         print("time per image over %d images: median %.1f ms | means: NPU launches %.1f ms, host ops %.1f ms, host pad/crop/concat "
               "%.1f ms" % (m, 1e3 * np.median(per_image), *(1e3 * times[k] / m for k in times)))
-    whole = core.compile_model(core.read_model(args.model), "NPU").create_infer_request()
+    whole = core.compile_model(core.read_model(args.model), "NPU", config).create_infer_request()
     ts, hits = [], 0
     for path, label in rows:
         x = preprocess(path)
