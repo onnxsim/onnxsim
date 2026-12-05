@@ -168,5 +168,249 @@ Most items below now have a register name (above); the behaviour behind them is 
 - `gen_conv_device.py`: generated-conv end-to-end check.
 - `verify_dma_sizes.py`, `verify_dma_device.py`: DMA size checks.
 - `grid_device.py`: placement grid, device run.
+- `add_retarget.py`, `add_verify.py`: retarget a compiled elementwise add.
+- `chain_decode.py`, `chain_retarget.py`, `chain_verify.py`, `chain_control_ref.py`, `chain_control.py`, `chain_speed.py`:
+  two convs in one blob.
+- `split_conv.py`, `split_verify.py`, `split_probe.py`: large convs as several launches, and the compiler's own split.
+- `int8_common.py`, `int8_retarget.py`, `int8_verify.py`, `int8_speed.py`: int8 conv retargeting.
 
 All scripts assume the test machine layout: OpenVINO's `compile_tool` under `~/openvino_git/bin/intel64/Release`, the level-zero loader under `~/ze-loader/lib`, and `reloc.py` in the home directory. The device runs were done one at a time, because the NPU is shared.
+
+The sections below (add, two-conv chains, large convs, int8) were developed side by side on 2026-12-05. The device numbers
+in them are from one later rerun with the final scripts, one suite at a time, with unmodified compiler blobs checked
+against numpy before, between and after (all passed, no device errors), unless a line says otherwise.
+
+## Elementwise Add, the ResNet residual (`add_retarget.py`)
+
+The compiler runs `Add` (and `Add` + `Relu`) of two fp16 tensors of the same shape as **one DPU task with no weights**.
+
+- Operand A is the activation input (`tensor_start`, `act_offset1..3`). Operand B is read through the **weight pointer**:
+  `weight_start` = its on-chip offset >> 4, `weight_size` = number of elements, `weight_num` = the z extent.
+- The task sees a flat reinterpretation (y, x, z) of the (C, H, W) buffer: (C, H, W) if W is a multiple of 16, else
+  (H, W, C) if C is. With neither, the compiler uses other forms (padding to 16 channels was seen); not handled.
+- Relu is the same two post-processing fields as for a conv (`ppe_fp_scale_lclamp`, `ppe_fp_prelu`).
+- On-chip: A at 0x18000, B and the output follow, each start rounded up to 64 bytes. The output gets its own buffer if
+  that ends by 0x1FC000, else it overwrites A. At an end of 0x200000 for the two inputs the compiler splits into two tasks.
+- Three DMA loads/stores (one per tensor) and two barriers; no per-channel records, so **one template serves every
+  channel count and size** (no dependence on weights).
+
+`add_retarget.py` rewrites a template; `add_verify.py` compares with the compiler's blob for the same shape and runs on the
+NPU against numpy (A + B in fp32, rounded to fp16).
+
+| shapes | template | identical to compiler's (perf.metrics aside) | compiler used other sections | refused | NPU equal to numpy |
+|---|---|---|---|---|---|
+| first set | 64x16x16 | 24 | 10 | 2 | 34/34 |
+| first set | 64x16x16, with Relu | 24 | 10 | 2 | 34/34 |
+| held out | 32x24x10 | 14 | 18 | 4 | 32/32 |
+| held out | 32x24x10, with Relu | 14 | 18 | 4 | 32/32 |
+| around the on-chip limits | 64x16x16 | 0 | 12 | 2 | 12/12 |
+
+Each row is 18 (or 7) shapes, each with and without Relu. Every NPU run was equal to numpy in every value (-0 and +0
+counted as equal). In all "other sections" cases (the compiler splits the output transfer over two DMA engines once a
+tensor is about 200 KB or more) the DPU descriptors, barrier fields left out, matched the compiler's; the one exception
+before the on-chip limit was corrected was the output address at 64x64x68.
+
+Provenance: two rules were fixed after a comparison run exposed them. Buffers start on 64-byte boundaries (16x17x23 and
+16x1x1 gave different values in the first compile-only run). The limit up to which the output keeps its own buffer was
+first taken as 0x1A0000 (device results were correct with it) and raised to 0x1FC000 after the 64x64x68 address
+differed. The held-out shapes were run once with the older limit and again after it; the limit shapes were chosen to
+probe it.
+
+Limits: fp16 only, equal shapes (no broadcasting), W or C a multiple of 16, the two inputs must fit on chip together.
+That covers ResNet50's residual adds at 28x28x512, 14x14x1024 and 7x7x2048 but **not 56x56x256** (two 1.6 MB inputs; the
+compiler splits it into two tasks). Not measured: speed. No int8 add.
+
+### Add behind a conv in one blob (characterisation only, compile-time observation)
+
+For Conv -> Add(b) -> Relu the compiler emits three chained DPU tasks (reorder, conv, add). The add task has the same form
+as the standalone one, with A = the conv's output buffer, B = an extra DMA load, and Relu on the add. Each task waits on
+the barrier the previous one posts (wait/post masks 2/4, 4/8, 8/16; three managed barriers; one invariant and one variant
+entry per task). Composing it from our templates therefore needs: appending a DPU invariant/variant entry, one more
+barrier in the chain, one more load DMA, and moving the output DMA to wait on the add. Nothing of this was built or run.
+
+## Two convs in one blob (`chain_retarget.py`)
+
+### How the compiler orders the tasks (register names from npu_compiler `types.td`)
+
+Conv -> Conv at the sizes surveyed is three DPU tasks (input reorder, conv 1, conv 2; conv 2 reads conv 1's output in
+place on chip) and six barriers:
+
+| barrier | producers | consumers |
+|---|---|---|
+| B0 | sync descriptor (DMA 0.0[3]) | DMA 0.0[4], first weight DMA |
+| B1 | input DMA | reorder task |
+| B2 | reorder task, first weight DMA | conv 1, and the second weight DMA if its target overlaps the input |
+| B3 | conv 1, second weight DMA | conv 2 |
+| B4 | conv 2 | output DMA |
+| B5 | output DMA | end (`MMI_final_barrier`) |
+
+- DPU tasks: `barriers_wait_mask_*`, `barriers_post_mask_*`, `barriers_group_mask_` (invariant), `cbarrier_*`, `pbarrier_*`
+  (variant). DMA: `dma_barrier_prod_mask_*`, `dma_barrier_cons_mask_*`.
+- Counts: `program.managedBarrier`, 24 bytes per barrier (producer count u16 at +4, consumer count u16 at +6), copied in the
+  constant buffer at 64 + 16 * barrier with the same u32 encoding.
+- The second weight DMA is either DMA 0.0[6] (after the input) or DMA 1.0[1] (after the first weights). Whether it waits
+  for B2 is the only barrier difference seen between sizes: its wait mask and B2's consumer count, in both places.
+
+### Retargeting
+
+`chain_retarget.py` changes height, width, strides, weights, biases and Relus of such a template, chooses its own on-chip
+placement (second weights and output 2 go into the smallest free hole that fits), and sets the B2 edge from whether the
+second weights overlap the input. Descriptor values are first checked against the template's own placement. It does not
+create tasks or barriers: the six barriers and the work item list are the template's.
+
+Compared with the compiler's blob for the same graph (`perf.metrics` aside), templates compiled at 16x16:
+
+| set (`chain_verify.py` flags) | identical | compiler other sections | values differ | refused (cap) | on the NPU against numpy |
+|---|---|---|---|---|---|
+| default | 26 | 8 | 2 | 0 | 36/36 |
+| `--held-out` | 21 | 6 | 1 | 2 | 28/28 |
+| `--options` | 26 | 7 | 3 | 0 | 36/36 |
+| `--held-out --options` | 20 | 6 | 2 | 2 | 28/28 |
+| `--serialize` (B2 edge forced) | 18 | 8 | 10 | 0 | 36/36 |
+
+Within 5e-3 of numpy means max error / max value. The second template form (DMA 1.0[1]) was added after a first
+compile-only run refused six cases. Where values differ the placement or the forced edge is not the compiler's.
+`chain_control_ref.py` (unmodified compiler blobs, single and chain) passed.
+
+**The B2 edge is needed** (`chain_control.py`, four shapes, five runs each): with the second weights placed over the input,
+the blob with the wait was right in every run; with the wait removed it was wrong in every run (90 to 97 % of output
+elements off, 6 to 14 % not finite). The first version of the script counted those runs as right because a nan error fails
+`>=`; fixed.
+
+**Fused against two launches** (`chain_speed.py`, one in-process launch, median of 800 calls, one session):
+
+| channels, size | our fused blob | compiler's fused blob | two single-conv launches |
+|---|---|---|---|
+| 16-16-16, 64x64 | 0.110 ms | 0.112 ms | 0.197 ms |
+| 16-32-48, 64x32 | 0.240 ms | 0.241 ms | 0.347 ms |
+| 32-32-32, 64x64 | 0.129 ms | 0.127 ms | 0.209 ms |
+| 64-64-64, 32x32 | 0.103 ms | 0.103 ms | 0.176 ms |
+| 32-64-16, 64x32 | 0.101 ms | 0.100 ms | 0.183 ms |
+
+The fused outputs were bit-identical to the two-launch outputs. Fusing is 1.4 to 1.8 times faster at these small sizes.
+
+Limits: two convs only, same channels and kernels as the template; channels, height and width (also after each stride)
+multiples of 16; fp16 I/O; templates and results with one DMA per input, output and weight block; on-chip use up to
+0x100000.
+
+## Convs too large for one retargeted blob (`split_conv.py`)
+
+### How the compiler splits (compile-only, `split_probe.py`)
+
+- Large convs are cut into slices of output rows, one conv task per slice. 3x3, cin 16, cout 32, 224x224: seven conv tasks
+  of 32 output rows over the full width. Their inputs are 33 rows (first and last) or 34 rows, with no top or bottom pad on
+  the sides that have a real neighbouring row. Inputs and outputs alternate between two on-chip buffers, the reorder task
+  (entry 0) becomes two tasks of 112 along its z axis, and each slice has its own output DMA. `buffer.CMX_NN` ends at
+  0x1a2600, above the 0x100000 bound of `retarget_conv.py`.
+- Row slices also at 512x64 (four of 128 rows), 64x512 (four of 16), cin 64 cout 64 at 112x112 (23, 23, 22, 22, 22) and a
+  1x1 cin 256 cout 64 at 56x56 (four of 14).
+- Extra sections do not always mean split DPU work. At 80x48 and 64x64 (cin 16, cout 32) there is still one conv task; the
+  added `task.dma.1.1` section goes with the output being moved in two halves.
+
+### Our splitting
+
+We did not retarget the compiler's split blobs. `split_conv.py` splits on the host into several launches of single-conv
+blobs made by `retarget_conv.py`:
+
+- Height and width: tiles of one shape. A tile away from the image edge repeats ceil((k // 2) / stride) outputs' worth of
+  input and drops those outputs. Everything outside the image is fed as zeros, so one blob serves every tile.
+- Output channels: one blob per group. Input channels: cut only when nothing else fits; the host then adds the partial
+  results in fp32 and applies bias and Relu.
+- Sizes that are not multiples of 16 (channels, height, width) are filled with zeros and the extra output dropped.
+- Templates are still compiled by the compiler, one at 16x16 per distinct (input group, output group, kernel). Where the
+  compiler had already split a 16x16 template, the retargeter refuses it and the next candidate split is taken.
+
+Scope: one conv, optionally followed by Relu, odd square kernel, padding k // 2, stride 1 or 2, fp16 I/O.
+
+### Device results (`split_verify.py`)
+
+In every case the compiler's own blob for the whole conv ran on the same input as a control. "Same bits" compares our output
+with the compiler's, for the cases without split input channels.
+
+| Set | Correct (max error / max value) | Same bits as the compiler's | Split input channels | Launches | Sum of median ms, ours / compiler |
+|---|---|---|---|---|---|
+| 18 large or odd-sized convs (`--shapes`) | 18 of 18 | 16 of 16 | 2 | 107 | 22.9 / 9.3 |
+| 10 further convs (`--held-out`) | 10 of 10 | 9 of 9 | 1 | 106 | 20.4 / 6.1 |
+| the 53 convs of ResNet50, real weights and bias (`--resnet`) | 53 of 53 | 44 of 44 | 9 | 302 | 53.5 / 14.9 |
+
+- **Splitting on the host is slower than the compiler's split in every case**: per conv 1.06 to 11.5 times the compiler's
+  time. The cost is one launch per tile and group plus host copies (ResNet50: 36 of 53.5 ms inside `infer`).
+- Timings move between sessions on this shared machine: earlier sessions the same day gave 25 to 41 ms for `--shapes` and
+  57 to 65 ms for ResNet50 (some of them overlapping a lost-device episode), and per-conv ratios up to about 20.
+
+### ResNet50 and the retargeter's scope
+
+None of the 53 convs fits `retarget_conv.py` directly: the stem has 3 input channels and every other conv has a 56, 28, 14
+or 7 pixel input, none a multiple of 16. With zero filling and splitting all 53 run. The classifier (Gemm) was not tried.
+Inputs were random, not images, and each conv was checked on its own, not the network end to end.
+
+### Limits and untried
+
+- 7x7 and 14x14 feature maps are filled up to 16x16, which wastes memory and compute and forces extra channel groups (cin
+  512, cout 512, 3x3 at 7x7 takes 16 launches).
+- The 0x100000 on-chip bound causes much of the splitting. The compiler's blobs address up to at least 0x1a2600; raising the
+  bound was not tried.
+- Launches run one after another; overlapping host copies with the device was not tried.
+- The candidate ranking uses rough constants and was not tuned against measurements.
+- Offline only: 150 random shapes with random small memory bounds, with each blob replaced by a numpy conv, check the host
+  tiling, grouping and summing (150 of 150, 19 with split input channels).
+
+## Retargeting a compiled int8 conv (`int8_retarget.py`)
+
+Template: uint8 in, per-channel int8 weights (zero point 0), optional int32 bias, optional Relu, uint8 out, compiled with
+`-ip U8 -op U8`. Same two DPU tasks as fp16.
+
+Differences from the fp16 conv (compile-only unless the table below says otherwise):
+
+- One byte per activation and per weight; the same placement rule with those sizes. Weights are stored as `w + 128`, same
+  order, from byte `320 + 256 * cout / 16`. Metadata strides count 8 bits per element.
+- Record per output channel: word 0 weight address, word 1 0xffffff, word 2 fp32 multiplier `x' * ws / y'`, word 3 fp32
+  bias in accumulator units, `f32(f32(f32(B) * f32(xs * ws)) / (x' * ws))`. `x'`, `y'` are the activation scales recomputed
+  in double as `(f32((255 - zp) * s) - f32(-zp * s)) / 255`. Fitted on 192 channels of six random convs: all words equal.
+- Conv task: `mpe_actbias` = input zero point (also in entry 0), `mpe_wtbias` = 128, `ppe_g8_bias_c` = output zero point,
+  `ppe_scale_lclamp` / `hclamp` = -zp / 255 - zp, `ppe_scale_override` = 0 and `ppe_fp_scale` = 0 with or without bias,
+  Relu only changes `ppe_fp_prelu` to -0.0, `odu_cfg.dtype` = 3.
+- Entry 0 is an element-wise task here (`weight_size` = `weight_num` = width, no weight read, `act_offset0..3` = input).
+- Mostly-zero weights are stored compressed (`wt_dense` = 0); such templates are refused.
+- Width: at 48, 80, 96 and 112 the compiler splits entry 0 into variants of power-of-two widths. A retargeted blob with one
+  variant of width 48 ran without error and returned garbage (device). The retargeter accepts widths 16, 32 and 64 only.
+
+`int8_verify.py --no-device`, final code, against the compiler's blob (`perf.metrics` aside):
+
+| Set | Identical | Compiler has other sections | Values differ | Refused (width) |
+|---|---|---|---|---|
+| first | 34 | 1 | 0 | 14 |
+| `--held-out` | 13 | 5 | 0 | 18 |
+| first `--options` | 31 | 4 | 0 | 14 |
+| `--held-out --options` | 13 | 5 | 0 | 18 |
+| `--third --options` | 14 | 6 | 0 | 10 |
+
+Device (`int8_verify.py`, numpy reference: integer accumulation, requantization in double):
+
+| Set | Within 1 uint8 step and over 99.9 % equal | Same output as the compiler's blob where the blobs differ |
+|---|---|---|
+| first | 35 of 35 | 1 of 1 |
+| `--held-out` | 18 of 18 | 5 of 5 |
+| first `--options` | 35 of 35 | 4 of 4 |
+| `--held-out --options` | 18 of 18 | 5 of 5 |
+| `--third --options` | 20 of 20 | 6 of 6 |
+
+The option sets include new weights, scales, zero points, bias, stride 2 and Relu. The largest difference from numpy was
+one step.
+
+Speed (`int8_speed.py`, one in-process launch, median of 900 calls, two sessions agreeing within 0.004 ms):
+
+| cin, cout, k, size | int8 retargeted | int8 compiler | fp16 retargeted |
+|---|---|---|---|
+| 16, 32, 3, 64x64 | 0.119-0.122 ms | 0.118-0.120 ms | 0.130-0.131 ms |
+| 64, 64, 3, 64x32 | 0.126 ms | 0.125-0.126 ms | 0.147 ms |
+| 64, 128, 3, 32x32 | 0.119 ms | 0.119 ms | 0.133 ms |
+| 128, 128, 1, 32x32 | 0.170-0.171 ms | 0.296 ms | 0.196 ms |
+| 128, 64, 3, 32x16 | 0.154 ms | 0.154 ms | 0.303-0.306 ms |
+
+Outputs equalled the compiler's int8 blob bit for bit in all five. Why the compiler's 1x1 blob is slower is not known; in
+an earlier session a different shape (64, 128, 3) showed such a gap once and not again.
+
+History: the width rule came from an earlier run in which 35 of 49 size-only cases passed and the 14 width-48 cases failed.
+Patching `weight_size` / `weight_num` of the entry-0 variant to 16 or 32 on a retargeted 16x48 blob hung the NPU
+(`ZE_RESULT_ERROR_DEVICE_LOST`); do not repeat. The NPU worked again in the later rerun.
