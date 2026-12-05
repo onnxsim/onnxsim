@@ -3,8 +3,10 @@ parameters, bias and Relu without running the compiler.
 
 Scope: DequantizeLinear (uint8) -> Conv (int8 per-channel weights with zero point 0, optional int32 bias at scale
 x_scale * w_scale) -> optional Relu -> QuantizeLinear (uint8), uint8 graph I/O, odd square kernel, padding k // 2, stride 1
-or 2, cin, cout and height multiples of 16, width 16, 32 or 64. The template is a blob the compiler made for the same cin, cout and kernel
-with weights it stored uncompressed. The whole conv stays one task.
+or 2 dividing height and width, cin and cout multiples of 16, height times width a multiple of 16. The template is a blob
+the compiler made for the same cin, cout and kernel with weights it stored uncompressed, at a size whose first task has as
+many parts as the target's (see first_task()): one for widths 16, 32, 64 and widths that are not multiples of 16 (56, 28),
+two for 48 or 128, three for 112, four for 176. The whole conv stays one task.
 
 `perf.metrics` (compiler estimates) is left as it was in the template.
 
@@ -24,7 +26,7 @@ import retarget_conv as T
 
 INV, VAR = "task.dpu.invariant", "task.dpu.variant"
 DTYPE_U8 = 3  # odu_cfg.dtype of a uint8 output
-WIDTHS = (16, 32, 64)
+WIDTHS = (16, 32, 64)  # multiples of 16 whose first task has one part
 RELU_PRELU, PLAIN_PRELU = 0x80000000, 0x3F800000  # fp32 -0.0 and 1.0
 
 
@@ -47,11 +49,41 @@ def placement(cin, cout, k, h, w, stride):
                 end=max(top, a_out + out))
 
 
+def first_task(h, w):
+    """(x extent, z parts) of the element-wise first task. With a width that is a multiple of 16 it sees (x = height,
+    z = width) and splits z into powers of two of at most 64, one variant each; otherwise it sees (x = height * width / 16,
+    z = 16) in one part. Handing it other parts computed garbage (width 48 in one part) or hung the NPU, so only these forms
+    are emitted."""
+    if w % 16:
+        if h * w % 16:
+            raise ValueError("height times width must be a multiple of 16")
+        return h * w // 16, [16]
+    parts, rest = [], w // 16
+    while rest:
+        part = min(4, 1 << (rest.bit_length() - 1))
+        parts.append(16 * part)
+        rest -= part
+    return h, parts
+
+
 def dpu_values(cin, cout, k, h, w, stride, p):
-    """The size- and placement-dependent descriptor fields. The conv task follows the fp16 rules; entry 0 differs."""
+    """The size- and placement-dependent descriptor fields. The conv task follows the fp16 rules and its variant comes
+    after those of the first task, which differs."""
     v = T.dpu_values(cin, cout, k, h, w, stride, p)
-    v[(INV, 0)].update({"act_offset0.act_offset0": p["inp"], "tensor_start.tensor_start": 0})
-    v[(VAR, 0)].update({"weight_size.weight_size": w, "weight_start.weight_start": 0})
+    x, parts = first_task(h, w)
+    v[(INV, 0)].update({
+        "tensor_size0.tensor_size_x": x, "tensor_size1.tensor_size_z": 16 if w % 16 else w, "te_dim1.te_dim_x": x - 1,
+        "te_dim0.te_dim_z": (16 if w % 16 else w) - 1, "act_offset0.act_offset0": p["inp"], "tensor_start.tensor_start": 0})
+    conv = v.pop((VAR, 1))
+    first = v.pop((VAR, 0))
+    at = 0
+    for i, part in enumerate(parts):
+        v[(VAR, i)] = dict(first, **{
+            "workload_size0.workload_size_x": x, "te_end1.te_end_x": x - 1, "workload_size1.workload_size_z": part,
+            "workload_start1.workload_start_z": at, "te_beg0.te_beg_z": at, "te_end0.te_end_z": at + part - 1, "weight_size.weight_size": part,
+            "weight_num.weight_num": part, "weight_start.weight_start": 0})
+        at += part
+    v[(VAR, len(parts))] = conv
     return v
 
 
@@ -92,14 +124,17 @@ def retarget(path, h, w, layouts, stride=1, q=None, relu=False):
     template = open(path, "rb").read()
     dec = D.decode(path, layouts)
     cin, cout, k, h0, w0, stride0 = T.shape_of(dec)
-    if cin % 16 or cout % 16 or h % 16 or w % 16 or h0 % 16 or w0 % 16:
-        raise ValueError("cin, cout, height and width must be multiples of 16")
-    # At other widths the compiler splits entry 0 into several variants of power-of-two widths. A single variant of width 48
-    # computed garbage on the NPU; widths above 64 were never run.
-    if w not in WIDTHS or w0 not in WIDTHS:
-        raise ValueError("width must be one of %s" % (WIDTHS,))
+    if cin % 16 or cout % 16:
+        raise ValueError("cin and cout must be multiples of 16")
+    sections = D.elf_sections(template)
+    have = sum(size for name, (_, size) in sections.items() if name.startswith(VAR)) // layouts["DpuVariantRegister"][0] - 1
+    need = len(first_task(h, w)[1])
+    if need != have or len(first_task(h0, w0)[1]) != have:
+        raise ValueError("size needs a first task of %d parts, the template has %d" % (need, have))
     if stride not in (1, 2) or stride0 not in (1, 2):
         raise ValueError("stride must be 1 or 2")
+    if h % stride or w % stride:
+        raise ValueError("stride must divide height and width")
     conv = dec[next(key for key in dec if key[0].startswith(INV) and key[1] == 1)]
     if conv["odu_cfg.dtype"] != DTYPE_U8:
         raise ValueError("template does not have a uint8 output")
@@ -111,7 +146,6 @@ def retarget(path, h, w, layouts, stride=1, q=None, relu=False):
     old, new = placement(cin, cout, k, h0, w0, stride0), placement(cin, cout, k, h, w, stride)
     if new["end"] > T.MAX_END:
         raise ValueError("needs on-chip memory up to 0x%x, past the largest size checked" % new["end"])
-    sections = D.elf_sections(template)
     data = bytearray(template)
 
     def put(at, size, before, after, what):

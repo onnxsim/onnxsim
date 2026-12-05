@@ -174,6 +174,7 @@ Most items below now have a register name (above); the behaviour behind them is 
 - `split_conv.py`, `split_verify.py`, `split_probe.py`: large convs as several launches, and the compiler's own split.
 - `int8_common.py`, `int8_retarget.py`, `int8_verify.py`, `int8_speed.py`: int8 conv retargeting.
 - `int8_chain_retarget.py`, `int8_chain_verify.py`, `int8_chain_speed.py`: two int8 convs in one blob.
+- `int8_width_verify.py`, `int8_resnet_cover.py`: int8 convs at other widths, and the ResNet50 shapes among them.
 
 All scripts assume the test machine layout: OpenVINO's `compile_tool` under `~/openvino_git/bin/intel64/Release`, the level-zero loader under `~/ze-loader/lib`, and `reloc.py` in the home directory. The device runs were done one at a time, because the NPU is shared.
 
@@ -374,7 +375,8 @@ Differences from the fp16 conv (compile-only unless the table below says otherwi
 - Entry 0 is an element-wise task here (`weight_size` = `weight_num` = width, no weight read, `act_offset0..3` = input).
 - Mostly-zero weights are stored compressed (`wt_dense` = 0); such templates are refused.
 - Width: at 48, 80, 96 and 112 the compiler splits entry 0 into variants of power-of-two widths. A retargeted blob with one
-  variant of width 48 ran without error and returned garbage (device). The retargeter accepts widths 16, 32 and 64 only.
+  variant of width 48 ran without error and returned garbage (device). The rules for these parts are below ("Other widths");
+  the tables in this section were taken while the retargeter accepted widths 16, 32 and 64 only.
 
 `int8_verify.py --no-device`, final code, against the compiler's blob (`perf.metrics` aside):
 
@@ -455,3 +457,37 @@ small convs, where per-launch overhead weighs heavily.
 
 Limits: two convs only, from a compiler-made template with the same channels and kernels; input width 16, 32 or 64; other
 dimensions multiples of 16; uint8 activations; weights stored uncompressed; on-chip use up to 0x100000.
+
+## Other widths for int8 convs (`int8_retarget.py`, `first_task()`)
+
+The element-wise first task of an int8 conv takes two forms in the compiler's blobs:
+
+- **Width a multiple of 16:** it sees (x = height, y = channels, z = width) and z is split into powers of two of at most 64,
+  one DPU variant each (48 = 32 + 16, 112 = 64 + 32 + 16, 224 = 64 + 64 + 64 + 32). Each part sets `workload_start_z` and
+  `te_beg_z` to its offset, `te_end_z`, and `workload_size_z` = `weight_size` = `weight_num` = its length.
+- **Width not a multiple of 16, height x width one:** it sees (x = height * width / 16, y = channels, z = 16) in one part
+  (56x56 gives x = 196).
+- Height x width not a multiple of 16 (14x14, 7x7): the compiler builds other task and DMA structures (one DPU task at 7x7,
+  a conv split by rows at 14x14). Not handled.
+
+A target needs a template with the same number of parts; the retargeter does not add variants.
+
+`int8_width_verify.py` (56x56, 28x28, 16x8, 16x33, widths 40 to 224, heights not multiples of 16, ...):
+
+| set | identical to compiler's (perf.metrics aside) | compiler other sections | values differ | refused | NPU within 1 step of numpy and equal to the compiler blob's output |
+|---|---|---|---|---|---|
+| default | 51 | 5 | 0 | 0 | 56 of 56 |
+| `--held-out` | 26 | 10 | 0 | 0 | 36 of 36 |
+| `--options` | 44 | 12 | 0 | 0 | 56 of 56 |
+| `--held-out --options` | 25 | 11 | 0 | 0 | 36 of 36 |
+
+Controls passed before and after, and the earlier int8 and int8 chain sets gave the same counts with the changed code.
+History: the first compile-only run had 16 value differences, all `workload_start_z` of a later part left at the template's
+value; those blobs were not run. The three- and four-part template heights were then lowered from 16 to 8, because at 16 the
+compiler had split some of the templates themselves (two refusals in the held-out sets).
+
+**ResNet50** (`int8_resnet_cover.py`): 15 of the 53 convs fit (inputs of 56x56 and 28x28, six distinct shapes). 26 have a
+14x14 or 7x7 input, 11 pass the 0x100000 on-chip bound, and the stem has 3 input channels. The six shapes, with random int8
+quantization rather than the model's, were within one step of numpy and equal to the compiler blob's output. Summed over the
+15 convs the launch medians were 2.43 and 2.01 ms for ours in two sessions, against 2.39 and 1.97 ms for the compiler's: the
+same speed, with large movement between sessions.
