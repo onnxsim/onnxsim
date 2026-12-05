@@ -179,6 +179,8 @@ Most items below now have a register name (above); the behaviour behind them is 
 - `int8_pad.py`: int8 convs on 14x14, 7x7 and similar inputs, by padding on the host.
 - `nchain_retarget.py`, `nchain_verify.py`, `nchain_speed.py`: chains of several int8 convs in one blob.
 - `int8_group.py`: int8 convs as several output-channel blobs (used by `int8_resnet_cover.py`).
+- `block_retarget.py`, `block_verify.py`, `block_speed.py`: int8 identity blocks (three convs and the add) in one blob.
+- `e2e_resnet50.py`: quantized ResNet50 end to end on real images.
 
 All scripts assume the test machine layout: OpenVINO's `compile_tool` under `~/openvino_git/bin/intel64/Release`, the level-zero loader under `~/ze-loader/lib`, and `reloc.py` in the home directory. The device runs were done one at a time, because the NPU is shared.
 
@@ -639,3 +641,73 @@ about a quarter of its multipliers differ from `channel_records()` by one unit i
 stride 2, every channel's multiplier is in the compiler's blob (checked on up to 2048 channels). Five other rounding orders
 did not reproduce the stride-2 1x1 constants. So for such convs bit equality with the compiler is not to be expected; earlier
 equal results on them met no tie. Our blob computes the stride-2 conv directly.
+
+## Quantized ResNet50 end to end, real weights (`e2e_resnet50.py`)
+
+Model: `resnet50_qdq_inet.onnx` (onnxsim's int8 quantization, calibrated on Imagenette training images). Images: the 100
+Imagenette validation images listed for the earlier held-out evaluation (ten classes; none is in the calibration list).
+Every conv but the stem runs on retargeted blobs with the model's weights; the stem on a compiler blob; add, max pool,
+average pool and the classifier in numpy on the host.
+
+| path | top-1 on the 100 images | same top-1 as onnxruntime | median time per image |
+|---|---|---|---|
+| onnxruntime, CPU, same QDQ model | 87 | | not timed |
+| ours, one conv at a time (four runs) | 86 | 99 | 116.6-119.3 ms (one earlier run beside onnxruntime: 171.5 ms) |
+| ours with `--blocks` (two runs) | 88 | 99 | 113.8 ms |
+| OpenVINO, whole model compiled for the NPU | 86 | not compared | 2.66-2.70 ms |
+
+On 100 images a difference of one or two is not meaningful. On the first image 50 of 52 retargeted convs equalled a compiler
+blob of the same conv with the real weights, and with blocks 39 of 42 convs and blocks; the unequal ones are all 1x1
+stride-2 downsample convs (above), off by at most one step. All five fused blocks were equal.
+
+**Where the time goes** (means per image, one conv at a time): NPU launches 75-81 ms, host operators 33-36 ms, host padding,
+cropping and concatenation 4 ms. With `--blocks` (5 identity blocks, 122 launches become 112): launches 90.5 ms, host
+operators 18.8 ms. So fusing saved little overall: host time fell but the launches took longer, for a reason we have not
+found. Replaying the same 122 launches back to back sums to 20-23 ms. With 2 ms of busy host before each conv they sum to
+27-29 ms, with 10 ms busy to 41-45 ms, and with 10 ms asleep to 28-29 ms: launches get slower after the host has been busy.
+The cause is not established. The whole-model compile remains about 40 times faster.
+
+## int8 identity blocks in one blob (`block_retarget.py`)
+
+`x -> conv 1x1 -> conv 3x3 -> conv 1x1 -> add x`, quantized as in ResNet50 (input zero point 0, Relu as zero point 0). The
+compiler's unsplit blob is a first task, three conv tasks and the add, in a chain; the input is loaded twice from DDR, the
+second time into a buffer of its own for the add. The first task and the add each read one operand through the weight
+pointer. Views of the flat buffer: first task as `int8_retarget.first_task` but always in one part; add as (H, C, W) if W is
+a multiple of 16, else (W, H, C).
+
+**The add's constants.** From npu_compiler's `EltwiseQuantizationApproximation` (read, then reimplemented in
+`add_constants()`): each of the two input scales and the inverse output scale becomes a 15-bit truncated mantissa and a
+shift; the inputs are aligned to the finer shift if both still fit 16 bits, else to the coarser one. It reproduced all three
+constants of 48 compiled blocks. (Before reading the source, a fit explained 45 of the 48.)
+
+| `block_verify.py` set | cases | refused | NPU output equals the compiler blob's | within 1 step of numpy |
+|---|---|---|---|---|
+| default | 28 | 0 | 28 of 28 | 28 of 28 |
+| `--options` | 28 | 0 | 28 of 28 | 28 of 28 |
+| `--held-out` | 18 | 1 (past the memory bound) | 17 of 17 | 17 of 17 |
+| `--held-out --options` | 18 | 1 | 17 of 17 | 17 of 17 |
+
+"Within 1 step" here also requires over 99 % equal. No blob is byte-identical (our placement). The two output-layout fields of
+the conv tasks may differ from the compiler's, as for chains.
+
+How it got there:
+
+- The first compile-only run had `odu_cfg.mode` wrong on the conv before the add (it takes "superdense" like a final output),
+  and two templates were refused because both input loads target one address (the second one is the one that waits).
+- The first held-out device runs were **wrong for all ten 512-128-128-512 cases** (about half of the values off) although the
+  field comparison passed. Cause: the first task names its operand in `tensor_start` and `act_offset1..3`, which were left at
+  the template's value; the other templates start their input where we do, so it did not show. The comparison skips address
+  fields. `block_verify.py` now also checks that those fields agree with each other.
+- While looking for that, we saw that in the 256 and 512 templates the second input load waits only for the first task, not
+  for conv 1, so it must not use the reordered input's memory. `place()` follows the template's wait. That a violation
+  breaks the result was not demonstrated.
+
+**Speed** (`block_speed.py`, random quantization, two runs within 0.002 ms):
+
+| block | ours | compiler | our three-conv chain, without the add | three launches, without the add |
+|---|---|---|---|---|
+| 256-64-64-256, 56x56 | 0.324-0.325 ms | 0.305-0.306 ms | 0.308-0.309 ms | 0.474-0.476 ms |
+| 512-128-128-512, 28x28 | 0.208 ms | 0.198-0.199 ms | 0.200 ms | 0.340 ms |
+
+Of ResNet50's 12 identity blocks five qualify (56x56 and 28x28); those at 14x14 and 7x7 do not (height x width not a
+multiple of 16, and zero-point padding is not exact inside a block once a conv has a bias). Downsample blocks are not handled.
