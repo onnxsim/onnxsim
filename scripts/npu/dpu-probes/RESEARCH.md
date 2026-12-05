@@ -176,6 +176,7 @@ Most items below now have a register name (above); the behaviour behind them is 
 - `int8_chain_retarget.py`, `int8_chain_verify.py`, `int8_chain_speed.py`: two int8 convs in one blob.
 - `int8_width_verify.py`, `int8_resnet_cover.py`: int8 convs at other widths, and the ResNet50 shapes among them.
 - `cap_verify.py`: single convs using more than 1 MB of on-chip memory.
+- `int8_pad.py`: int8 convs on 14x14, 7x7 and similar inputs, by padding on the host.
 
 All scripts assume the test machine layout: OpenVINO's `compile_tool` under `~/openvino_git/bin/intel64/Release`, the level-zero loader under `~/ze-loader/lib`, and `reloc.py` in the home directory. The device runs were done one at a time, because the NPU is shared.
 
@@ -525,3 +526,41 @@ Rerun with the new bound (controls passed before, between and after):
   (0.219 against 0.337 ms), where the compiler splits the conv.
 - Still refused: 256-256 3x3 28x28 stride 2 and 512-1024 1x1 28x28 stride 2. The compiler splits their conv at all seven
   template sizes tried (3 or more DPU variants), so there is no one-task template to start from.
+
+## 14x14 and 7x7 int8 inputs, by padding (`int8_pad.py`)
+
+When height x width is not a multiple of 16 the compiler builds other structures (no element-wise first task; 14x14 as two
+conv tasks by rows). We did not reproduce them. Instead the host pads the input on the right with the input zero point, a
+real zero like the conv's own padding, to the next width whose output width is a multiple of 16 (x16 for stride 1, x32 for
+stride 2), runs the retargeted blob at that shape and crops the output.
+
+| set | cases | identical to compiler's at the padded shape | compiler other sections | refused | NPU within 1 step of numpy and equal to the compiler blob for the unpadded conv |
+|---|---|---|---|---|---|
+| default | 40 | 31 | 9 | 0 | 40 of 40 |
+| `--held-out` | 35 | 19 | 2 | 14 | 21 of 21 |
+
+The refusals are templates the compiler had split (256-256 3x3, 2048-512 1x1). The width rule for stride 2 was made after
+a compile-only run showed two value differences (`odu_cfg.nthw`, `offset_addr.nthw_ntk`) at output areas of 7x8 and 3x8;
+those blobs were not run. The rule behind that layout choice is not worked out.
+
+**ResNet50 with padding** (`int8_resnet_cover.py`): **29 of the 53 convs fit**, 12 distinct shapes, all within one step of
+numpy and bit-equal to the compiler blob's output. Summed launch medians over the 29, three runs: ours 4.81-4.82 ms (host
+pad and crop included), compiler 4.79-4.81 ms. One earlier run showed 0.603 ms instead of 0.19 ms for the padded 1024-256
+14x14 conv; it did not recur. An unrelated job was using one CPU core of the test machine during the last runs. Padding added
+only the five 1024-256 convs. The 24 left: 13 whose 16x16 template has the conv split by the compiler, 6 whose template
+differs in the output transfer, 4 past the on-chip bound, and the stem. Smaller template sizes were tried for the first two
+groups and did not help.
+
+## What fusing a whole ResNet50 block would gain (compiler-made blobs only)
+
+A one-off measurement (script not kept) to decide whether chains of three or more tasks are worth generating. int8
+bottleneck blocks with random quantization, one launch per blob, two runs agreeing within 0.002 ms:
+
+| block | whole block with add, one blob | its three convs, one blob | three single-conv launches (no add) |
+|---|---|---|---|
+| 256-64-256, 56x56 | 0.395-0.396 ms | 0.304 ms | 0.478-0.479 ms |
+| 512-128-512, 28x28 | 0.202-0.204 ms | 0.195-0.196 ms | 0.339-0.341 ms |
+| 1024-256-1024, 14x14 | 0.253 ms | 0.249-0.250 ms | 0.425-0.427 ms |
+
+The fused three convs gave the same output as the three launches and took 1.6 to 1.7 times less time. We have not generated
+such a blob ourselves.
