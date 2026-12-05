@@ -24,6 +24,83 @@ within the section: `inv` = `task.dpu.invariant.0.0`, `var` = `task.dpu.variant.
 | DMA sizes | Halving the input or the output transfer size is rejected by the device | Two runs, both device errors |
 | Generated conv | A 3x3 conv (cin 16, cout 32) with new weights, new biases and Relu, written by the layout rules into a compiled template | Maximum error 0.0075 against numpy, with and without Relu |
 
+## Names for the fields, from the compiler source
+
+Intel's open-source NPU compiler defines every register of the NPU 5 DPU descriptors, with names, offsets and bit fields
+(`NPUReg50XX/types.td`). `decode_dpu.py` reads those definitions from a checkout and prints any blob by name. An invariant
+entry is 352 bytes (88 words) and a variant entry 224 bytes (56 words), so the word indices above are `entry * 88 + word`
+(invariant) and `entry * 56 + word` (variant).
+
+A single-conv blob holds two DPU tasks. Entry 1 is the conv. Entry 0 is a 1x1 task whose output address is the conv's
+input address, and whose `tensor_size_y` is the input channel count. We infer that it reorders the planar network input
+into the conv's layout; this has not been checked on the device.
+
+| Words as listed above | Entry: register |
+|---|---|
+| inv 10, 11 | 0: `tensor_size0`, `tensor_size1` |
+| inv 17 (called `base_offset_a` above) | 0: `act_offset0` (the register named `base_offset_a` is word 21) |
+| inv 28, 47 | 0: `te_dim0`, `odu_ac_base` |
+| var 43, 45 | 0: `te_end0`, `weight_size` |
+| inv 96 (lane mask at bit 20) | 1: `z_config`; bit 20 is bit 7 of `cm_sp_pattern` |
+| inv 97, 98, 101 | 1: `kernel_pad_cfg`, `tensor_size0`, `tensor_mode` |
+| inv 105 to 108 | 1: `act_offset0` to `act_offset3` |
+| inv 112, 116, 135 | 1: `odu_cfg` (bit 18 is in `mode`), `te_dim0`, `odu_ac_base` |
+| inv 128, 129, 132, 133 | 1: `ppe_scale_hclamp`, `ppe_scale_lclamp`, `ppe_fp_scale`, `ppe_fp_prelu` |
+| var 57, 58 | 1: `workload_size0`, `workload_size1` (the "pad mask" is four `pad_count_*` fields) |
+| var 99, 100 | 1: `te_end0`, `te_end1` |
+| var 101, 102, 103 | 1: `weight_size`, `weight_num`, `weight_start` |
+
+Compile-only (`check_field_names.py`, ten shapes with non-square tensors, rectangular kernels, asymmetric pads and unequal
+strides): 67 of 70 checks match. The three misses are one shape, a 1x1 conv with stride 2, which the compiler rewrites by
+halving the width and doubling the channels. Two of the rules checked were corrected on an earlier set of shapes first:
+output channels and `weight_num` are rounded up to 16, and `weight_size` is `roundup(cin, 16) * kh * kw`. `pad_count_*`
+holds only padding that some window reaches. `tensor_mode.stride` is the x stride minus 1; when the y stride differs,
+`kernel_pad_cfg.stride_y_en` is 1 and `stride_y` is the y stride minus 1.
+
+Device (`verify_fields_device.py`, a compiled 3x3 conv, cin 16, cout 32, 16x16):
+
+- Editing the four pad counts gave the numpy prediction (max error 0.0039) for (top, left, bottom, right) = (1,0,1,2),
+  (1,2,1,0), (0,1,2,1) and (0,0,2,2).
+- With a top pad count of 2, (2,1,0,1) and (2,2,0,0), output row 0 is wrong (max error 6.2) and the other rows match.
+  Compiled with a top pad of 2, the compiler keeps `pad_count_up` at 1 and makes the conv input one row taller.
+- x stride 2, setting `tensor_mode.stride`, `stride_y_en`, `odu_cfg.mode` = 0, `te_dim_x`, `te_end_x` and
+  `pad_count_right`: max error 0.0039. This replaces the rejected stride hypothesis below. The output DMA was not changed,
+  and the layout of the narrower result in its buffer (compact planar, first half) was read off the output.
+
+## Retargeting a compiled conv to a new size (`retarget_conv.py`)
+
+From one compiled blob of a conv, `retarget_conv.py` writes the blob for another input height and width without the
+compiler. Scope: one Conv without bias or activation, odd square kernel, "same" padding, stride 1, cin, cout, height and
+width multiples of 16, fp16 I/O. The file length and the relocations do not depend on the size. What it rewrites:
+
+- DPU descriptors of both tasks, by register name.
+- DMA descriptors: `dma_width` (source and destination) and `dma_src` or `dma_dst`.
+- On-chip placement, from offset 0x18000: if the weight block (`2 * cout * roundup(cin * k * k, 16) + 256 * cout / 16`
+  bytes) is larger than the input, then weights, input, reordered input; otherwise input, reordered input, weights. The
+  output reuses the input's space when it fits there, and otherwise goes on top.
+- The weight address at the start of each per-channel record, the graph metadata (sizes and strides in bits, height,
+  width), the sizes of the three buffer sections and of the two I/O symbols. `perf.metrics` is not rewritten.
+
+Every value is first computed for the template's own size and must equal what the template holds, so a template outside the
+rules is refused. That includes templates whose transfers the compiler had already split.
+
+`verify_retarget.py`, comparing with the compiler's blob for the same shape (`perf.metrics` aside) and running on the NPU
+against numpy:
+
+| Set | Identical to the compiler's | Compiler used another task structure | Refused (over the 0x100000 on-chip cap) | NPU runs within 4e-4 of numpy (max error / max value) |
+|---|---|---|---|---|
+| used while writing the rules (7 convs, 7 sizes, template 16x16) | 35 | 11 | 3 | 46 of 46 |
+| held out (6 other convs, 6 sizes, template 32x16) | 13 | 13 | 10 | 26 of 26 |
+
+The output-reuse rule and the symbol sizes were added after a first run of the first set. The held-out set was first run
+with a 32x48 template, where the templates of some convs were already split and were refused; the template was then made
+smaller, with no rule changed. Where the compiler used another structure (extra DMA descriptors or a longer file, which we
+take to be work splitting) the retargeted blob keeps one task and is still correct.
+
+On four shapes, the retargeted and compiled blobs gave identical outputs. Median run time over 600 runs each:
+0.182 / 0.179, 0.185 / 0.182, 0.167 / 0.161 and 0.135 / 0.133 ms (retargeted / compiled). Retargeting took 0.6 ms, a
+`compile_tool` run about 91 ms including process startup. (Measured with a scratch script.)
+
 ## Compile-only (not checked on the device)
 
 - Size formulas, all compiled: input bytes = cin*hin^2*2 (`dma0.0` 286); output bytes = cout*hout^2*2 (`dma0.1` 6); weight bytes = 2*cout*R + 256*ceil(cout/16) (`dma1.0` 6). Matched in 80 of 80 configs.
@@ -45,6 +122,8 @@ within the section: `inv` = `task.dpu.invariant.0.0`, `var` = `task.dpu.variant.
 
 ## Open
 
+Most items below now have a register name (above); the behaviour behind them is still open unless stated there.
+
 - Mode bits: `inv` 96 bits outside the lane mask (cin 1 and cin 10 and up give different words; the cin 32 modes are not identified); `inv` 97 high bits.
 - Lane mask low bits (13 and 16) do not remove a single channel.
 - Pad-2 anomaly words (`var` 103, `inv` 135, `var` 45, `inv` 112 at 3x3 pad 2): not a function of the pad excess alone.
@@ -54,6 +133,10 @@ within the section: `inv` = `task.dpu.invariant.0.0`, `var` = `task.dpu.variant.
 
 ## Scripts in this directory
 
+- `decode_dpu.py`: prints or diffs the DPU descriptors by register and field name (needs a compiler checkout).
+- `check_field_names.py`: compile-only check of the named fields against conv shapes.
+- `verify_fields_device.py`: device check of pad count and stride edits by name.
+- `retarget_conv.py`, `verify_retarget.py`: retarget a compiled conv to a new height and width, and check it.
 - `reloc.py`: lists the ELF relocations of a compiled blob (what the loader patches).
 - `litdiff.py`: diffs the literal descriptor words of two blobs, skipping relocated words.
 - `verify_record.py`, `record_predict.py`: per-channel weight record checks.
