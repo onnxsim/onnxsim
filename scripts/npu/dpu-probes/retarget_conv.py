@@ -1,16 +1,20 @@
-"""Retarget a compiled single-conv NPU 5 blob to a new input height and width without running the compiler.
+"""Retarget a compiled single-conv NPU 5 blob to a new input height and width, stride, weights, bias and Relu without
+running the compiler.
 
-Scope: one Conv (no bias, no activation), odd square kernel, "same" padding, stride 1, cin and cout multiples of 16, fp16
-I/O, height and width multiples of 16. The whole conv stays one task, including at sizes where the compiler would split
-it. The template is a blob the
-compiler made for the same cin, cout, kernel and weights at any such size. Everything else is rewritten here: the DPU
-descriptors, the DMA descriptors, the on-chip placement, the per-channel weight addresses, the graph metadata and the
-buffer sizes. Every value is first computed for the template's own size and must equal what the template holds.
+Scope: one Conv, optionally followed by Relu, odd square kernel, padding k // 2, stride 1 or 2, cin and cout multiples of
+16, fp16 I/O, height and width multiples of 16. The whole conv stays one task, including at sizes where the compiler would
+split it. The template is a blob the compiler made for the same cin, cout and kernel, at any such size, with or without
+bias, Relu or stride 2. Everything else is rewritten here: the DPU descriptors, the DMA descriptors, the on-chip placement,
+the weights, biases and per-channel weight addresses, the graph metadata and the buffer sizes. Every size-dependent value
+is first computed for the template's own shape and must equal what the template holds.
 
 `perf.metrics` (compiler estimates) is left as it was in the template.
 
 Usage:
-  NPU_COMPILER_SRC=... python retarget_conv.py TEMPLATE.blob HEIGHT WIDTH OUT.blob
+  NPU_COMPILER_SRC=... python retarget_conv.py TEMPLATE.blob HEIGHT WIDTH OUT.blob [--stride 2] [--relu]
+      [--weights W.npy] [--bias B.npy]
+The output has the given stride (default 1), Relu only with --relu, a bias only with --bias, and the template's weights
+unless --weights is given.
 Needs a checkout of Intel's npu_compiler for the register names (see decode_dpu.py).
 """
 import argparse
@@ -18,6 +22,7 @@ import os
 import struct
 
 import decode_dpu as D
+import numpy as np
 
 CMX = 0x40200000  # device address of on-chip memory, as DMA descriptors and weight records see it
 HEAP = 0x18000  # first on-chip offset the compiler allocates from
@@ -29,17 +34,17 @@ META_HW = (10560, 19376)
 
 
 def shape_of(dec):
-    """(cin, cout, kernel, height, width) as the conv task (invariant entry 1) of a template states them."""
+    """(cin, cout, kernel, height, width, stride) as the conv task (invariant entry 1) of a template states them."""
     v = next(v for (s, i), v in dec.items() if s.startswith("task.dpu.invariant") and i == 1)
     return (v["tensor_size1.tensor_size_z"], v["te_dim0.te_dim_z"] + 1, v["kernel_pad_cfg.kernel_x"],
-            v["tensor_size0.tensor_size_y"], v["tensor_size0.tensor_size_x"])
+            v["tensor_size0.tensor_size_y"], v["tensor_size0.tensor_size_x"], v["tensor_mode.stride"] + 1)
 
 
-def placement(cin, cout, k, h, w):
+def placement(cin, cout, k, h, w, stride):
     """On-chip offsets of the weights, the input, the reordered input and the output, and the buffer sizes."""
     rows = -(-cin * k * k // 16) * 16
     weights = 2 * cout * rows + 256 * (cout // 16)
-    inp, out = 2 * cin * h * w, 2 * cout * h * w
+    inp, out = 2 * cin * h * w, 2 * cout * (h // stride) * (w // stride)
     if weights > inp:
         a_w, a_in, a_mid = HEAP, HEAP + weights, HEAP + weights + inp
         top = a_mid + inp
@@ -52,9 +57,12 @@ def placement(cin, cout, k, h, w):
                 end=max(top, a_out + out))
 
 
-def dpu_values(cin, cout, h, w, p):
+def dpu_values(cin, cout, k, h, w, stride, p):
     """{(section, entry): {"register.field": value}} for everything that depends on the size or the placement."""
     act = lambda addr, first: {"act_offset%d.act_offset%d" % (i, i): addr for i in range(first, 4)}  # noqa: E731
+    ho, wo, pad = h // stride, w // stride, k // 2
+    far = lambda size, out: max(0, (out - 1) * stride + k - size - pad)  # noqa: E731  (far-side padding a window reaches)
+    reach = lambda size, out: min(size, (out - 1) * stride + k - pad)  # noqa: E731  (input extent any window reads)
     return {
         # entry 0 feeds the conv: it sees the input as (x = height, y = channels, z = width)
         ("task.dpu.invariant", 0): {
@@ -67,15 +75,28 @@ def dpu_values(cin, cout, h, w, p):
             "weight_start.weight_start": p["inp"] >> 4},
         # entry 1 is the conv
         ("task.dpu.invariant", 1): {
-            "tensor_size0.tensor_size_x": w, "tensor_size0.tensor_size_y": h, "te_dim0.te_dim_y": h - 1,
-            "te_dim1.te_dim_x": w - 1, **act(p["mid"], 0), "odu_ac_base.ac_base": p["out"] >> 4},
+            "tensor_size0.tensor_size_x": w, "tensor_size0.tensor_size_y": h, "tensor_mode.stride": stride - 1,
+            "te_dim0.te_dim_y": ho - 1, "te_dim1.te_dim_x": wo - 1, **act(p["mid"], 0), "odu_ac_base.ac_base": p["out"] >> 4,
+            # "superdense" output, needed when the innermost output dimension (the width) is not a multiple of 16
+            "odu_cfg.mode": int(wo % 16 != 0)},
         ("task.dpu.variant", 1): {
-            "workload_size0.workload_size_x": w, "workload_size0.workload_size_y": h, "te_end0.te_end_y": h - 1,
-            "te_end1.te_end_x": w - 1, "weight_start.weight_start": p["w"]},
+            "workload_size0.workload_size_x": reach(w, wo), "workload_size0.workload_size_y": reach(h, ho),
+            "te_end0.te_end_y": ho - 1,
+            "te_end1.te_end_x": wo - 1, "weight_start.weight_start": p["w"], "workload_size1.pad_count_up": pad,
+            "workload_size1.pad_count_left": pad, "workload_size1.pad_count_down": far(h, ho),
+            "workload_size1.pad_count_right": far(w, wo)},
     }
 
 
-def other_values(cin, cout, h, w, p):
+def post_values(bias, relu):
+    """The post-processing fields of the conv task. They do not depend on the shape."""
+    return {("task.dpu.invariant", 1): {
+        "ppe_scale_ctrl.ppe_fp_scale_override": int(not bias), "ppe_fp_scale.ppe_fp_scale": 0 if bias else 0x3F800000,
+        "ppe_scale_lclamp.ppe_fp_scale_lclamp": 0 if relu else 0xFF7FFFFF,
+        "ppe_fp_prelu.ppe_fp_prelu": 0x80000000 if relu else 0x3F800000}}
+
+
+def other_values(cin, cout, h, w, stride, p):
     """[(section, byte offset, size, value)] for DMA descriptors and graph metadata."""
     def dma(section, desc, byte, value, size=8):
         return (section, desc * DMA_BYTES + byte, size, value)
@@ -86,23 +107,29 @@ def other_values(cin, cout, h, w, p):
         dma("task.dma.0.1", 0, 24, both(p["out_bytes"])), dma("task.dma.0.1", 0, 40, CMX + p["out"]),
         dma("task.dma.1.0", 0, 48, CMX + p["w"]),
     ]
-    for bases, channels in ((META_IN, cin), (META_OUT, cout)):
+    ho, wo = h // stride, w // stride
+    for bases, shape_at, channels, rows, cols in ((META_IN, META_HW[0], cin, h, w), (META_OUT, META_HW[1], cout, ho, wo)):
         for b in bases:  # total, per-channel-plane and per-row strides in bits, then (height, width)
-            out += [("MetadataSection", b, 8, h * w * channels * 16), ("MetadataSection", b + 8, 8, h * w * 16),
-                    ("MetadataSection", b + 16, 8, w * 16), ("MetadataSection", b + 72, 8, h | w << 32)]
-    for b in META_HW:
-        out += [("MetadataSection", b, 8, h), ("MetadataSection", b + 8, 8, w)]
+            out += [("MetadataSection", b, 8, rows * cols * channels * 16), ("MetadataSection", b + 8, 8, rows * cols * 16),
+                    ("MetadataSection", b + 16, 8, cols * 16), ("MetadataSection", b + 72, 8, rows | cols << 32)]
+        out += [("MetadataSection", shape_at, 8, rows), ("MetadataSection", shape_at + 8, 8, cols)]
     return out
 
 
-def retarget(path, h, w, layouts):
-    """Return the bytes of the blob at `path` retargeted to height `h` and width `w`."""
+def retarget(path, h, w, layouts, stride=1, weights=None, bias=None, relu=False):
+    """Return the bytes of the blob at `path` for input height `h` and width `w`. `weights` is (cout, cin, k, k) or None to
+    keep the template's; `bias` is (cout,) or None for no bias."""
     template = open(path, "rb").read()
     dec = D.decode(path, layouts)
-    cin, cout, k, h0, w0 = shape_of(dec)
+    cin, cout, k, h0, w0, stride0 = shape_of(dec)
     if cin % 16 or cout % 16 or h % 16 or w % 16 or h0 % 16 or w0 % 16:
         raise ValueError("cin, cout, height and width must be multiples of 16")
-    old, new = placement(cin, cout, k, h0, w0), placement(cin, cout, k, h, w)
+    if stride not in (1, 2) or stride0 not in (1, 2):
+        raise ValueError("stride must be 1 or 2")
+    conv_task = dec[next(key for key in dec if key[0].startswith("task.dpu.invariant") and key[1] == 1)]
+    bias0 = not conv_task["ppe_scale_ctrl.ppe_fp_scale_override"]
+    relu0 = conv_task["ppe_scale_lclamp.ppe_fp_scale_lclamp"] == 0
+    old, new = placement(cin, cout, k, h0, w0, stride0), placement(cin, cout, k, h, w, stride)
     if new["end"] > MAX_END:
         raise ValueError("needs on-chip memory up to 0x%x, past the largest size checked" % new["end"])
     sections = D.elf_sections(template)
@@ -114,7 +141,10 @@ def retarget(path, h, w, layouts):
             raise ValueError("template does not follow the rule for %s: holds 0x%x, rule gives 0x%x" % (what, found, before))
         data[at:at + size] = after.to_bytes(size, "little")
 
-    before, after = dpu_values(cin, cout, h0, w0, old), dpu_values(cin, cout, h, w, new)
+    before, after = dpu_values(cin, cout, k, h0, w0, stride0, old), dpu_values(cin, cout, k, h, w, stride, new)
+    for values, post in ((before, post_values(bias0, relu0)), (after, post_values(bias is not None, relu))):
+        for key, fields in post.items():
+            values[key].update(fields)
     for (prefix, entry), fields in after.items():
         start = next(v for s, v in sections.items() if s.startswith(prefix))[0]
         entry_size, regs = layouts[dict(D.SECTIONS)[prefix]]
@@ -131,8 +161,8 @@ def retarget(path, h, w, layouts):
             assert 0 <= value < 1 << width, key
             word = (word & ~(((1 << width) - 1) << pos)) | value << pos
             data[at:at + reg_size] = word.to_bytes(reg_size, "little")
-    for (section, off, size, was), (_, _, _, value) in zip(other_values(cin, cout, h0, w0, old),
-                                                          other_values(cin, cout, h, w, new)):
+    for (section, off, size, was), (_, _, _, value) in zip(other_values(cin, cout, h0, w0, stride0, old),
+                                                          other_values(cin, cout, h, w, stride, new)):
         put(sections[section][0] + off, size, was, value, "%s+%d" % (section, off))
     # each output channel has a record whose first word is the on-chip address of its weights
     constant = sections["buffer.Constant.0.constant"][0]
@@ -142,6 +172,14 @@ def retarget(path, h, w, layouts):
         if not old["w"] <= word < old["w"] + old["weight_bytes"]:
             raise ValueError("weight record %d points outside the weight block: 0x%x" % (o, word))
         data[at:at + 4] = (word + new["w"] - old["w"]).to_bytes(4, "little")
+        data[at + 12:at + 16] = struct.pack("<f", 0.0 if bias is None else float(bias[o]))
+    if weights is not None:
+        if weights.shape != (cout, cin, k, k):
+            raise ValueError("weights must be %s, got %s" % ((cout, cin, k, k), weights.shape))
+        # after the 320-byte head and 256 bytes of records per 16 channels: output channel, then kernel tap, then input channel
+        block = np.ascontiguousarray(weights.transpose(0, 2, 3, 1), np.float16).tobytes()
+        start = constant + 320 + 256 * (cout // 16)
+        data[start:start + len(block)] = block
     # section header sizes of the buffers
     shoff = struct.unpack_from("<Q", data, 0x28)[0]
     shnum, shstr = struct.unpack_from("<HH", data, 0x3C)
@@ -164,10 +202,15 @@ def main():
     ap.add_argument("height", type=int)
     ap.add_argument("width", type=int)
     ap.add_argument("out")
+    ap.add_argument("--stride", type=int, default=1, choices=[1, 2])
+    ap.add_argument("--relu", action="store_true")
+    ap.add_argument("--weights", help=".npy, (cout, cin, k, k)")
+    ap.add_argument("--bias", help=".npy, (cout,)")
     ap.add_argument("--compiler-src", default=os.environ.get("NPU_COMPILER_SRC"))
     args = ap.parse_args()
     layouts = D.load_layouts(args.compiler_src)
-    blob = retarget(args.template, args.height, args.width, layouts)
+    blob = retarget(args.template, args.height, args.width, layouts, args.stride,
+                    np.load(args.weights) if args.weights else None, np.load(args.bias) if args.bias else None, args.relu)
     open(args.out, "wb").write(blob)
 
 

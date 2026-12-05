@@ -67,39 +67,62 @@ Device (`verify_fields_device.py`, a compiled 3x3 conv, cin 16, cout 32, 16x16):
   `pad_count_right`: max error 0.0039. This replaces the rejected stride hypothesis below. The output DMA was not changed,
   and the layout of the narrower result in its buffer (compact planar, first half) was read off the output.
 
-## Retargeting a compiled conv to a new size (`retarget_conv.py`)
+## Retargeting a compiled conv (`retarget_conv.py`)
 
-From one compiled blob of a conv, `retarget_conv.py` writes the blob for another input height and width without the
-compiler. Scope: one Conv without bias or activation, odd square kernel, "same" padding, stride 1, cin, cout, height and
-width multiples of 16, fp16 I/O. The file length and the relocations do not depend on the size. What it rewrites:
+From one compiled blob of a conv, `retarget_conv.py` writes the blob for another input height and width, stride, weights,
+bias and Relu without the compiler. Scope: one Conv, optionally followed by Relu, odd square kernel, padding k // 2, stride
+1 or 2, cin, cout, height and width multiples of 16, fp16 I/O. Within this scope, and where the compiler keeps one task,
+the file length and the relocations do not depend on any of these. What it rewrites:
 
 - DPU descriptors of both tasks, by register name.
 - DMA descriptors: `dma_width` (source and destination) and `dma_src` or `dma_dst`.
 - On-chip placement, from offset 0x18000: if the weight block (`2 * cout * roundup(cin * k * k, 16) + 256 * cout / 16`
   bytes) is larger than the input, then weights, input, reordered input; otherwise input, reordered input, weights. The
   output reuses the input's space when it fits there, and otherwise goes on top.
+- Weights: fp16, from byte `320 + 256 * cout / 16` of the constant buffer, ordered output channel, kernel row, kernel
+  column, input channel.
+- Bias: fp32 at byte 12 of each per-channel record, with `ppe_scale_ctrl.ppe_fp_scale_override` = 0 and `ppe_fp_scale` = 0.
+  Without bias: 0, 1 and 1.0.
+- Relu: `ppe_scale_lclamp` = 0 and `ppe_fp_prelu` = -0.0; without it -FLT_MAX and 1.0.
+- Stride 2: the output sizes, `tensor_mode.stride`, the pad counts, and `odu_cfg.mode`, which is the compiler's
+  "superdense" output mode and is 1 when the output width is not a multiple of 16 (rule taken from the compiler source).
+- `workload_size_x` / `_y` of the conv task: `min(size, (out - 1) * stride + k - pad)`, the input extent some window reads.
 - The weight address at the start of each per-channel record, the graph metadata (sizes and strides in bits, height,
   width), the sizes of the three buffer sections and of the two I/O symbols. `perf.metrics` is not rewritten.
 
 Every value is first computed for the template's own size and must equal what the template holds, so a template outside the
 rules is refused. That includes templates whose transfers the compiler had already split.
 
-`verify_retarget.py`, comparing with the compiler's blob for the same shape (`perf.metrics` aside) and running on the NPU
-against numpy:
+`verify_retarget.py` compares with the compiler's blob for the same conv (`perf.metrics` aside) and runs the retargeted blob
+on the NPU against numpy. "Options" draws a random stride, bias, Relu and new weights for every case. Results with the
+current rules:
 
-| Set | Identical to the compiler's | Compiler used another task structure | Refused (over the 0x100000 on-chip cap) | NPU runs within 4e-4 of numpy (max error / max value) |
-|---|---|---|---|---|
-| used while writing the rules (7 convs, 7 sizes, template 16x16) | 35 | 11 | 3 | 46 of 46 |
-| held out (6 other convs, 6 sizes, template 32x16) | 13 | 13 | 10 | 26 of 26 |
+| Set | Flags | Identical to the compiler's | Compiler has other sections | Refused (0x100000 on-chip cap) | NPU runs correct (max error / max value below 5e-4) |
+|---|---|---|---|---|---|
+| first (7 convs, 7 sizes, 16x16 template) | none | 35 | 11 | 3 | 46 of 46 |
+| second (6 convs, 6 sizes, 32x16 template) | `--held-out` | 13 | 13 | 10 | 26 of 26 |
+| first | `--options` | 40 | 7 | 2 | 47 of 47 |
+| second | `--held-out --options` | 15 | 11 | 10 | 26 of 26 |
+| third (5 convs, 6 sizes) | `--third --options` | 27 | 3 | 0 | 30 of 30 |
 
-The output-reuse rule and the symbol sizes were added after a first run of the first set. The held-out set was first run
-with a 32x48 template, where the templates of some convs were already split and were refused; the template was then made
-smaller, with no rule changed. Where the compiler used another structure (extra DMA descriptors or a longer file, which we
-take to be work splitting) the retargeted blob keeps one task and is still correct.
+With `--rich-templates` (templates that themselves have a random stride, bias, Relu and weights) the first and third sets
+with options gave the same counts.
 
-On four shapes, the retargeted and compiled blobs gave identical outputs. Median run time over 600 runs each:
-0.182 / 0.179, 0.185 / 0.182, 0.167 / 0.161 and 0.135 / 0.133 ms (retargeted / compiled). Retargeting took 0.6 ms, a
-`compile_tool` run about 91 ms including process startup. (Measured with a scratch script.)
+How the rules were arrived at, so the table is read correctly:
+
+- The output-reuse rule and the symbol sizes were added after a first run of the first set. The second set was first run
+  with a 32x48 template, where the compiler had already split some templates and they were refused; the template was made
+  smaller with no rule changed.
+- Bias, weights, Relu and stride came from diffs of one conv and passed the first run of the first set with options on the
+  NPU. A closer comparison then showed `workload_size` wrong for 1x1 convs with stride 2 (it read one row and column more
+  than the compiler; outputs were still correct). The third set was added after that fix.
+
+Where the compiler has other sections (extra DMA descriptors or a longer file, which we take to be work splitting) the
+retargeted blob keeps one task and is still correct.
+
+On four shapes without options, the retargeted and compiled blobs gave identical outputs. Median run time over 600 runs
+each: 0.182 / 0.179, 0.185 / 0.182, 0.167 / 0.161 and 0.135 / 0.133 ms (retargeted / compiled). Retargeting took 0.6 ms, a
+`compile_tool` run about 91 ms including process startup. (Measured with a scratch script, before the options were added.)
 
 ## Compile-only (not checked on the device)
 
@@ -136,7 +159,7 @@ Most items below now have a register name (above); the behaviour behind them is 
 - `decode_dpu.py`: prints or diffs the DPU descriptors by register and field name (needs a compiler checkout).
 - `check_field_names.py`: compile-only check of the named fields against conv shapes.
 - `verify_fields_device.py`: device check of pad count and stride edits by name.
-- `retarget_conv.py`, `verify_retarget.py`: retarget a compiled conv to a new height and width, and check it.
+- `retarget_conv.py`, `verify_retarget.py`: retarget a compiled conv (size, stride, weights, bias, Relu) and check it.
 - `reloc.py`: lists the ELF relocations of a compiled blob (what the loader patches).
 - `litdiff.py`: diffs the literal descriptor words of two blobs, skipping relocated words.
 - `verify_record.py`, `record_predict.py`: per-channel weight record checks.

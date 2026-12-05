@@ -33,15 +33,23 @@ def round16(n):
     return -(-n // 16) * 16
 
 
-def compile_conv(work, name, cin, cout, h, w, kh, kw, pads, strides):
+def compile_conv(work, name, cin, cout, h, w, kh, kw, pads, strides, weights=None, bias=None, relu=False):
     ho = (h + pads[0] + pads[2] - kh) // strides[0] + 1
     wo = (w + pads[1] + pads[3] - kw) // strides[1] + 1
-    weights = np.random.default_rng(0).standard_normal((cout, cin, kh, kw)).astype(np.float16)
+    if weights is None:
+        weights = np.random.default_rng(0).standard_normal((cout, cin, kh, kw)).astype(np.float16)
+    inits = [numpy_helper.from_array(weights.astype(np.float16), "W")]
+    if bias is not None:
+        inits.append(numpy_helper.from_array(bias.astype(np.float16), "B"))
+    nodes = [helper.make_node("Conv", ["x"] + [t.name for t in inits], ["c" if relu else "y"], kernel_shape=[kh, kw],
+                              pads=list(pads), strides=list(strides))]
+    if relu:
+        nodes.append(helper.make_node("Relu", ["c"], ["y"]))
     graph = helper.make_graph(
-        [helper.make_node("Conv", ["x", "W"], ["y"], kernel_shape=[kh, kw], pads=list(pads), strides=list(strides))], "g",
+        nodes, "g",
         [helper.make_tensor_value_info("x", TensorProto.FLOAT16, [1, cin, h, w])],
         [helper.make_tensor_value_info("y", TensorProto.FLOAT16, [1, cout, ho, wo])],
-        [numpy_helper.from_array(weights, "W")])
+        inits)
     model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 17)])
     model.ir_version = 9
     path = os.path.join(work, name + ".onnx")
