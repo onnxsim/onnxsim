@@ -173,6 +173,7 @@ Most items below now have a register name (above); the behaviour behind them is 
   two convs in one blob.
 - `split_conv.py`, `split_verify.py`, `split_probe.py`: large convs as several launches, and the compiler's own split.
 - `int8_common.py`, `int8_retarget.py`, `int8_verify.py`, `int8_speed.py`: int8 conv retargeting.
+- `int8_chain_retarget.py`, `int8_chain_verify.py`, `int8_chain_speed.py`: two int8 convs in one blob.
 
 All scripts assume the test machine layout: OpenVINO's `compile_tool` under `~/openvino_git/bin/intel64/Release`, the level-zero loader under `~/ze-loader/lib`, and `reloc.py` in the home directory. The device runs were done one at a time, because the NPU is shared.
 
@@ -414,3 +415,43 @@ an earlier session a different shape (64, 128, 3) showed such a gap once and not
 History: the width rule came from an earlier run in which 35 of 49 size-only cases passed and the 14 width-48 cases failed.
 Patching `weight_size` / `weight_num` of the entry-0 variant to 16 or 32 on a retargeted 16x48 blob hung the NPU
 (`ZE_RESULT_ERROR_DEVICE_LOST`); do not repeat. The NPU worked again in the later rerun.
+
+## Two int8 convs in one blob (`int8_chain_retarget.py`)
+
+The compiler's blob for `DQ -> Conv -> [Relu] -> QDQ -> Conv -> [Relu] -> Q` has the same three tasks, six barriers and two
+second-weight-DMA forms as the fp16 chain. The retargeter is `chain_retarget.py`'s ordering with `int8_retarget.py`'s
+descriptor, record and quantization rules.
+
+**Placement differs from fp16.** In the compiler's int8 blobs compared field by field, the input, the reordered input and
+the two weight blocks sit one after another, largest first, and the second weights do not reuse the input's space (so their
+load does not wait for B2). With the fp16 placement rule only 3 of 36 default cases were byte-identical and 12 had
+different values; with this one, 13 and 2. The rule was taken from three of the default cases. On the held-out set it did
+not help: identical went from 7 to 6 and different values from 1 to 2.
+
+| `int8_chain_verify.py` set | identical to compiler's (perf.metrics aside) | compiler has other sections | values differ | NPU within 1 step of numpy | NPU output equals the compiler blob's |
+|---|---|---|---|---|---|
+| default | 13 | 21 | 2 | 36 of 36 | 36 of 36 |
+| `--held-out` | 6 | 17 | 2 | 25 of 25 | 25 of 25 |
+| `--options` | 13 | 21 | 2 | 36 of 36 | 36 of 36 |
+| `--held-out --options` | 6 | 17 | 2 | 25 of 25 | 25 of 25 |
+
+The option sets draw random strides, Relus and, in most cases, new weights, scales, zero points and biases. Equal elements
+against numpy were above 0.99998 in each set, and the largest difference was one step. Control runs of unmodified compiler
+blobs passed before and after.
+
+Speed (`int8_chain_speed.py`, one in-process launch, median of 800 calls, two sessions):
+
+| channels, size | int8 fused, ours | int8 fused, compiler | int8, two launches | fp16 fused, ours |
+|---|---|---|---|---|
+| 16-16-16, 64x64 | 0.101 ms | 0.100-0.101 ms | 0.176-0.177 ms | 0.105 ms |
+| 16-32-48, 64x32 | 0.087 ms | 0.087-0.088 ms | 0.160 ms | 0.093 ms |
+| 32-32-32, 64x64 | 0.106-0.107 ms | 0.107 ms | 0.191 ms | 0.127 ms |
+| 64-64-64, 32x32 | 0.089-0.090 ms | 0.089-0.090 ms | 0.159-0.161 ms | 0.103-0.104 ms |
+| 32-64-16, 64x32 | 0.084-0.102 ms | 0.083-0.103 ms | 0.169-0.204 ms | 0.100-0.122 ms |
+
+The fused int8 output equalled both the compiler's fused blob and the two single int8 launches bit for bit in all five.
+Fusing is 1.75 to 2 times faster than two int8 launches; fused int8 takes 4 to 16 % less time than fused fp16. These are
+small convs, where per-launch overhead weighs heavily.
+
+Limits: two convs only, from a compiler-made template with the same channels and kernels; input width 16, 32 or 64; other
+dimensions multiples of 16; uint8 activations; weights stored uncompressed; on-chip use up to 0x100000.
