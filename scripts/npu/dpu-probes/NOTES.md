@@ -7,6 +7,9 @@ compile each layer, and that is still the way we run convs on the DPU.
 Scope: convs with 1x1, 3x3 and 5x5 kernels, cin and cout 4 to 64, input 16x16 (plus a few 28x28 and 56x56 for the
 earlier template work). Each field below is marked with the evidence behind it.
 
+Later work reads the register and field names from Intel's open-source compiler (`decode_dpu.py`); see "Names for the
+fields" in `RESEARCH.md`, which replaces the word-by-word guesses below where they differ.
+
 ## Relocations
 
 ELF `rela.*` sections name the words that the loader patches. These are the only words whose values are known
