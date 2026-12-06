@@ -14,6 +14,7 @@ on the card. The device output is bit-exact with tinygrad.
 | `oneop.py` | per-op check: each lowered op on the traced model's inputs (must be within 1-2 LSB; the `*o` add rows are not one-op tests) |
 | `dw_test.py` | device unit test + cycles of one depthwise conv: `ICR=2 python dw_test.py H CB STRIDE [batch]` |
 | `sim.py` | transfer / compute overlap simulator over the generated program: `python sim.py MODEL.pkl [measured_us]`, `--table`, `--fit` |
+| `real_resnet50.py` | accuracy with real weights: torchvision's pretrained ResNet-50 quantized into `models.resnet50`, top-1 on Imagenette in torch / tinygrad / on the card (`prep`, `quant`, `device`) |
 | `rs_test.py` | device unit test of one bilinear resize (SDK op, or `TILED=1` for the re-tiled one) vs `nn.resize_int` |
 
 ```
@@ -98,6 +99,26 @@ PWORD (input feed, 9 loads per output with ICR sharing only 2 columns) plus a pe
 112x112 layers run at batch 1. Activation x activation matmul (attention) and softmax, average pooling other
 than global, and multi-output graphs are not supported. The stem pattern needs <= 4 input channels, k <= 7, stride 2
 and <= 64 output channels (else a generic conv on the input padded to 64 channels).
+
+## Accuracy with real weights (`real_resnet50.py`)
+
+torchvision's pretrained ResNet-50 (IMAGENET1K_V1), BN folded, post-training quantized:
+- weights are per output channel; activations are per tensor, using the 99.99th percentile of 64 Imagenette train images;
+- each residual stage shares one scale;
+- the residual 1x1 conv's weight scale is chosen so that m = 1/K exactly, which keeps the fused residual.
+
+504 Imagenette val images (10 ImageNet classes; top-1 = argmax over all 1000 logits):
+
+| run | top-1 | same top-1 as float |
+|---|---|---|
+| torch float32 | 85.1% | 100% |
+| mtg graph (tinygrad) | 84.3% | 91.1% |
+| mtg lowered IR (tinygrad) | 84.9% | 91.3% |
+| card | **84.9%** | 91.3% |
+
+The card output is bit-exact with the lowered IR on all 504 images. Speed is 2124 us/image on 1 core and 1571 images/s on
+4 cores, below the random-weight model's 1818. With real scales, 15 convs (mostly in stages 3-4, plus fc) fail the MVM
+bias-row precision guard (64 * m <= 0.25), so they keep the DPU bias add.
 
 ## Overlap simulator and ideal-performance achievement (`sim.py`)
 

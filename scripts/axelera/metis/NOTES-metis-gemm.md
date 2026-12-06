@@ -390,3 +390,21 @@ Results (1 core, achievement = ideal / measured): overlap 73-91%, perfect-overla
 DPU-bound almost everywhere (MobileNetV3-S: IMC-load bound; TinyNet/UNet: IFD). UNet at 4 cores is at the assumed
 host-link cap (4539 vs 4723 img/s). Also: SegNet (general convT, groups of 24/48, bilinear) bit-exact, 276 img/s,
 the re-tiled resize ~10 ms; UNet regression exact (4539 img/s this run).
+
+## Real weights: pretrained ResNet-50 accuracy (mtg/real_resnet50.py, 2026-12-07)
+Setup:
+- torchvision IMAGENET1K_V1, BN folded.
+- Weights per output channel; activations per tensor at the 99.99th percentile of 64 Imagenette train images.
+- Each residual stage shares one scale (QAdd needs both inputs and its output on one scale).
+- The residual 1x1 conv's weight scale is set so that m = 1/K exactly (fused residual).
+
+Results, top-1 on 504 Imagenette val images (1000-way):
+- float: 85.1%
+- tinygrad graph: 84.3%
+- lowered IR: 84.9%
+- card: 84.9%, bit-exact with the lowered IR on all images
+
+Speed: 2124 us/image on 1 core and 1571 images/s on 4 cores, against 1818 with random weights. The real scales make 15
+convs (stages 3-4 and fc) fail the MVM bias-row guard (64*m <= 0.25), so they keep the DPU add.
+Possible fix: put the bias in the MVM at a finer granularity, e.g. a bias row of 2^k times the input with the weight
+pre-scaled.
