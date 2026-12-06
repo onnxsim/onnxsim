@@ -745,7 +745,14 @@ def build_policy_step(
             )
             scale = b.mul(lr, b.const(-math.sqrt(p.d_in / p.rank), "lift_scale"))
             update = b.mul(normalized, scale)  # [d_out, r]
-            delta = b.transpose(b.matmul(update, p.basis), [1, 0])  # [d_in, d_out]
+            # (update @ Q)^T written as Q^T @ update^T: transposing the small
+            # [r, d_in] / [d_out, r] operands (which runtimes fold into the GEMM)
+            # instead of the dense [d_out, d_in] product. On OpenVINO GPU the
+            # dense transpose ran a reference permute kernel and was ~60% of
+            # a Qwen2.5-0.5B update.
+            delta = b.matmul(
+                b.transpose(p.basis, [1, 0]), b.transpose(update, [1, 0])
+            )  # [d_in, d_out]
             state_shapes[p.momentum] = (p.d_out, p.rank)
             state_shapes[p.variance] = (p.d_out, 1)
         else:
