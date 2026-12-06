@@ -883,3 +883,52 @@ blob took 6-35 ms in Python.
 
 In these runs turbo was faster than the default on the 56x56 case, unlike the two-block table above; that observation did
 not repeat.
+
+### Joining blocks as the compiler does: one task fewer per block
+
+Why we fell behind with each block: the compiler's blob of three identity blocks has 13 tasks, ours had 15. It copies only
+the first block's input into the layout the convs read. From then on, third convs and adds work in that layout, each later
+block's first conv and add read the add before directly, and only the last add writes the network's output layout.
+
+Against our one-block descriptors this changes little (compiler chains at eight shapes):
+
+- third conv: `odu_cfg.mode` 0 and `permutation` 0;
+- add: size `(x, y, z) = (width, height, channels)` for every width; the last one has `permutation` 5 and, for widths that
+  are not multiples of 16, `mode` 1; its second operand (`weight_start`) is what the block's first conv reads;
+- an add that does not change layout may write over its first operand, as the compiler does at 56x56.
+
+`position()` now also sets the invariant's `nvar_tag` (task index + 1). It had been left as the template's in all earlier
+multi-block blobs, which nevertheless ran correctly.
+
+`blob_sched.py` builds this ("chained", 4 N + 1 tasks, no second input load, up to seven blocks) and falls back to the
+old five tasks per block ("separate") when the activations do not fit: the last add cannot write over its operand, so two
+blocks of 256 channels at 56x56 use the old layout. (For that shape the compiler splits the last tasks in two.)
+
+**Host check:** `blob_sched_verify.py` compares every DPU field of a chained program of two or more blocks with the
+compiler's blob of the same blocks, apart from placement and ordering, and does not run a program with a difference.
+
+**Device** (`blob_sched_verify.py --blocks 1 2 3 4 6 7`, default and `--held-out` sets; one block is built the old way):
+
+| | cases | refused | bit-equal to the compiler's one-block blobs in turn | compiler's one blob of all blocks differs from ours |
+|---|---|---|---|---|
+| default | 36 | 4 (256 channels at 56x56, three blocks or more) | 32 of 32 | 0 of 26 |
+| `--held-out` | 36 | 0 | 36 of 36 | 0 of 30 |
+
+All DPU fields equalled the compiler's in all 55 chained programs it was compared on. No device errors.
+
+**Speed** (`blob_sched_speed.py`, `NPU_TURBO`, two runs agreeing to about 1 %, medians, ms; all outputs equal). Each run
+started with the host idle; another job's python process was seen right after each.
+
+| blocks | ours, chained | ours, separate | ours, one blob per block | compiler, one blob |
+|---|---|---|---|---|
+| 2 x 64-16-16-64, 28x28 | 0.085 | 0.092-0.093 | 0.156 | 0.085 |
+| 4 x 64-16-16-64, 28x28 | 0.092 | 0.116 | 0.304-0.306 | 0.092 |
+| 6 x 64-16-16-64, 28x28 | 0.100 | 0.140 | 0.455-0.456 | 0.100 |
+| 2 x 512-128-128-512, 28x28 | 0.249-0.250 | 0.312 | 0.395 | 0.241-0.242 |
+| 3 x 512-128-128-512, 28x28 | 0.286-0.287 | 0.412 | 0.579-0.580 | 0.279 |
+| 6 x 256-64-64-256, 28x28 | 0.197 | 0.358 | 0.713-0.715 | 0.191 |
+| 2 x 256-64-64-256, 56x56 | (does not fit: separate) | 0.506-0.507 | 0.614 | 0.370 |
+
+Chained, our one blob is within 4 % of the compiler's on every case that fits, at the default clock too. The gap that grew
+with each block was the extra copy and what came with it. What is left is the 56x56 pair (1.37 times the compiler's time),
+which needs the compiler's splitting of the last tasks or a placement that makes room otherwise.

@@ -6,6 +6,14 @@ What still comes from a compiler-made blob (a one-block template): the ELF skele
 the number of tasks, one DMA descriptor of each kind as a bit pattern, and the DPU descriptors of the five tasks of a block,
 as block_retarget.py rewrites them for the size and quantization at hand.
 
+Two ways of joining blocks:
+  "chained"   as the compiler does: only the first block copies its input into the layout the convs read; the third convs and
+              the adds work in that layout, a later block reads the add before it directly, and only the last add writes the
+              network's output layout. 4 n + 1 tasks, no second load of the input. The last add changes layout, so it cannot
+              write over an operand.
+  "separate"  every block is the five tasks of a one-block program: n times a copy of its input, three convs, an add.
+The default is "chained" for two blocks or more, "separate" if the activations then do not fit on chip.
+
 The program, as read off compiler blobs of one to six convs and a block:
   DMA list 0.0  barrier table -> barrier FIFO; DPU invariants and variants -> on-chip, each ending at a fixed address; an
                 empty transfer posting the start barrier; the variants' start offset / 32 -> DPU FIFO; input loads
@@ -18,14 +26,15 @@ that slot of the table. Two things keep a use apart from the one before. A load 
 one it posts. And list 0.1, whose output would otherwise look at its barrier from the very start, first walks through the
 program in empty transfers, each waiting for a barrier and posting the next, as the compiler does. barrier_check.py checks
 the result.
-At most 32 tasks (what one descriptor load holds on chip; the compiler alternates and refills past that), so six blocks.
+At most 32 tasks (what one descriptor load holds on chip; the compiler alternates and refills past that): seven blocks
+chained, six separate.
 
 Scope: as block_retarget.py, and all blocks with the same channels, kernels and size; each block's input quantization is the
 output quantization of the one before (zero point 0).
 
 Usage:
   from blob_sched import blocks
-  blob = blocks(template_path, height, width, layouts, [(qs, out_scale), ...])
+  blob = blocks(template_path, height, width, layouts, [(qs, out_scale), ...], layout=None)
 Needs a checkout of Intel's npu_compiler for the register names (see decode_dpu.py).
 """
 import itertools
@@ -152,6 +161,7 @@ def position(regs, inv, var, task, ntasks):
                        ("invariant_index_.invariant_index_", task), ("invariant_.invariant_", inv_at),
                        ("invar_ptr.invar_ptr", (inv_at >> 5) & 0xFFFF), ("invar_ptr.var_tag", task + 1)):
         regs.set(VAR, var, key, value)
+    regs.set(INV, inv, "nvar_tag.nvar_tag", task + 1)
     # the invariant's own address, in the upper half of the word that holds tensor_mode
     struct.pack_into("<H", inv, 0x36, (inv_at >> 5) & 0xFFFF)
     # the variant's own address, lowest bit dropped, in the upper half of dpu_cfg
@@ -199,35 +209,57 @@ class Load:
         return 0 if self.buffer.first == 0 else 1 + self.buffer.first
 
 
-def plan(c, k, h, w, n):
-    """Buffers and loads of n blocks of five tasks each. Returns (per-block {name: Buffer}, loads)."""
+def tasks_of(j, chain):
+    """Which of a one-block program's five tasks block j has: chained blocks after the first need no copy of their input."""
+    return range(1 if chain and j else 0, 5)
+
+
+def plan(c, k, h, w, n, chain):
+    """Buffers and loads of n blocks. Returns (per-block {name: Buffer}, loads, end of on-chip use)."""
     size = c[0] * h * w
-    end = 5 * n
-    outs = []
-    names = []
+    per = 4 if chain else 5
+    ntasks = per * n + (1 if chain else 0)
+    names, outs = [], []
     for j in range(n):
-        t = 5 * j
-        names.append({"mid": Buffer("mid%d" % j, size, t, t + 1), "o0": Buffer("o0.%d" % j, c[1] * h * w, t + 1, t + 2),
-                      "o1": Buffer("o1.%d" % j, c[2] * h * w, t + 2, t + 3), "o2": Buffer("o2.%d" % j, size, t + 3, t + 4)})
-        # a block's output is read by the next block's first and add tasks; the last one by the output DMA, after the end
-        outs.append(Buffer("o3.%d" % j, size, t + 4, t + 9 if j + 1 < n else end))
+        first = per * j + (1 if chain else 0)  # the block's first task of the three convs, less one if it has its own copy
+        conv = first if chain else first + 1
+        add = conv + 3
+        x = {"o0": Buffer("o0.%d" % j, c[1] * h * w, conv, conv + 1), "o1": Buffer("o1.%d" % j, c[2] * h * w, conv + 1, conv + 2),
+             "o2": Buffer("o2.%d" % j, size, conv + 2, add)}
+        # the input in the layout the convs read: written by the copy task, read by conv 1 and, chained, by the add
+        if not chain:
+            x["mid"] = Buffer("mid%d" % j, size, first, conv)
+        elif not j:
+            x["mid"] = Buffer("mid0", size, 0, add)
+        names.append(x)
+        # a block's output is read until the next block's add; the last one by the output DMA, after the end
+        outs.append(Buffer("o3.%d" % j, size, add, add + per if j + 1 < n else ntasks))
+    names[0]["inp"] = Buffer("inp", size, 0, 0)
     for j in range(n):
         names[j]["o3"] = outs[j]
         if j:
-            names[j]["inp"] = names[j]["b"] = outs[j - 1]
-    names[0]["inp"] = Buffer("inp", size, 0, 0)
-    activations = [names[0]["inp"]] + [x[key] for x in names for key in ("mid", "o0", "o1", "o2", "o3")]
-    # the first block's input is loaded a second time for its add. Which load time, order of placement and which adds write
-    # over their own first operand: take the first combination that fits, fewest in-place adds and earliest load first
+            names[j]["inp"] = outs[j - 1]
+        if chain:  # the add's second operand is what conv 1 reads
+            if j:
+                names[j]["mid"] = outs[j - 1]
+            names[j]["b"] = names[j]["mid"]
+        elif j:
+            names[j]["b"] = outs[j - 1]
+    own = ["mid", "o0", "o1", "o2", "o3"]
+    activations = [names[0]["inp"]] + [x[key] for j, x in enumerate(names) for key in own
+                                       if key != "mid" or not chain or not j]
+    # separate blocks load the first one's input a second time for its add. Which load time, order of placement and which
+    # adds write over their own first operand: take the first combination that fits, fewest in-place adds and earliest load
+    # first. A chained program's last add changes layout and cannot work in place
     placements = ([a for a in activations], sorted(activations, key=lambda b: (-b.size, b.first)))
-    for in_place, load_at, order, b_first in itertools.product(
-            sorted(itertools.product((False, True), repeat=n), key=sum), range(4), placements, (False, True)):
-        second = Buffer("b", size, load_at, 4)
+    choices = [(False, True)] * (n - 1) + [(False,) if chain else (False, True)]
+    seconds = ((None, False),) if chain else tuple(itertools.product(range(4), (False, True)))
+    for in_place, order, (load_at, b_first) in itertools.product(
+            sorted(itertools.product(*choices), key=sum), placements, seconds):
         merged = {}
         for j in range(n):
-            o2, o3 = names[j]["o2"], outs[j]
             if in_place[j]:
-                merged[o3] = o2
+                merged[outs[j]] = names[j]["o2"]
         todo = []
         for b in order:
             if b in merged:
@@ -235,7 +267,9 @@ def plan(c, k, h, w, n):
             alias = [o for o, o2 in merged.items() if o2 is b]
             todo.append((b, Buffer(b.name, b.size, b.first, max([b.last] + [o.last for o in alias]))))
         shadows = [s for _, s in todo]
-        shadows.insert(0 if b_first else len(shadows), second)
+        second = None if chain else Buffer("b", size, load_at, 4)
+        if second:
+            shadows.insert(0 if b_first else len(shadows), second)
         if not assign(shadows, []):
             continue
         for b, s in todo:
@@ -246,12 +280,14 @@ def plan(c, k, h, w, n):
         break
     else:
         raise ValueError("activations do not fit on chip")
-    names[0]["b"] = second
-    loads = [Load(names[0]["inp"], "input"), Load(second, "input")]
+    loads = [Load(names[0]["inp"], "input")]
+    if second:
+        names[0]["b"] = second
+        loads.append(Load(second, "input"))
     # weights: each loaded as early as it fits, but not more than WINDOW barriers before it is needed
     for j in range(n):
         for i in range(3):
-            task, bytes_ = 5 * j + 1 + i, R.N.weight_bytes(c[i], c[i + 1], k[i])
+            task, bytes_ = per * j + 1 + i, R.N.weight_bytes(c[i], c[i + 1], k[i])
             for load_at in range(max(0, task - WINDOW + 1), task):
                 buf = Buffer("w%d.%d" % (i, j), bytes_, load_at, task)
                 if assign([buf], placed):
@@ -264,18 +300,28 @@ def plan(c, k, h, w, n):
     return names, loads, max(b.addr + b.size for b in placed)
 
 
-def blocks(path, h, w, layouts, quants, relays=True):
+def chain_values(c, h, w, values, last):
+    """Change the DPU values of a one-block program's third conv and add into those of a block of a chained program."""
+    values[(INV, 3)].update({"odu_cfg.mode": 0, "odu_cfg.permutation": 0})
+    sx, sy, sz = w, h, c[0]  # the add runs over the layout the convs use
+    values[(INV, 4)].update({
+        "tensor_size0.tensor_size_x": sx, "tensor_size0.tensor_size_y": sy, "tensor_size1.tensor_size_z": sz,
+        "te_dim0.te_dim_y": sy - 1, "te_dim0.te_dim_z": sz - 1, "te_dim1.te_dim_x": sx - 1,
+        # the last add writes the network's output layout; mode 1 is for widths that are no multiple of 16
+        "odu_cfg.mode": int(last and w % 16 != 0), "odu_cfg.permutation": 5 if last else 0})
+    values[(VAR, 4)].update({
+        "workload_size0.workload_size_x": sx, "workload_size0.workload_size_y": sy, "workload_size1.workload_size_z": sz,
+        "te_end0.te_end_y": sy - 1, "te_end0.te_end_z": sz - 1, "te_end1.te_end_x": sx - 1, "weight_num.weight_num": sz})
+
+
+def blocks(path, h, w, layouts, quants, relays=True, layout=None):
     """`relays` False leaves the relays out, which is unsafe once barriers are reused: only for showing that
     barrier_check.py notices.
 
     The blob running the blocks given as [(three conv quantization dicts, output scale)] one after another on a template
-    one-block blob of the same channels and kernels."""
+    one-block blob of the same channels and kernels. `layout` is "chained", "separate" or None for the module's choice."""
+    assert layout in (None, "chained", "separate")
     n = len(quants)
-    ntasks = 5 * n
-    nbar = ntasks + 3
-    if ntasks > MAX_TASKS:
-        raise ValueError("%d tasks: one descriptor load holds %d" % (ntasks, MAX_TASKS))
-    assert nbar <= PHYSICAL_BARRIERS * SLOTS
     for j in range(1, n):
         if np.float32(quants[j][0][0]["x_scale"]) != np.float32(quants[j - 1][1]):
             raise ValueError("block %d's input scale must be block %d's output scale" % (j + 1, j))
@@ -292,7 +338,21 @@ def blocks(path, h, w, layouts, quants, relays=True):
         _, _, _, (c, k, _, _), old, dmas, offsets, post, add, _ = parsed
         parts.append(dict(elf=tmp, c=c, k=k, old=old, dmas=dmas, offsets=offsets, post=post, add=add))
     c, k = parts[0]["c"], parts[0]["k"]
-    names, loads, end = plan(c, k, h, w, n)
+    refusal = None
+    for chain in [layout == "chained"] if layout else [True, False] if n > 1 else [False]:
+        ntasks = (4 * n + 1) if chain else 5 * n
+        if ntasks > MAX_TASKS:
+            refusal = ValueError("%d tasks: one descriptor load holds %d" % (ntasks, MAX_TASKS))
+            continue
+        try:
+            names, loads, end = plan(c, k, h, w, n, chain)
+            break
+        except ValueError as e:
+            refusal = e
+    else:
+        raise refusal
+    nbar = ntasks + 3
+    assert nbar <= PHYSICAL_BARRIERS * SLOTS
     elf = parts[0]["elf"]
     dmas = parts[0]["dmas"]
 
@@ -316,8 +376,10 @@ def blocks(path, h, w, layouts, quants, relays=True):
         old = part["old"]
         values = R.dpu_values(c, k, h, w, p, part["post"], part["add"])
         src = part["elf"]
-        for i in range(5):
-            task = 5 * j + i
+        if chain:
+            chain_values(c, h, w, values, j + 1 == n)
+        for i in tasks_of(j, chain):
+            task = len(variants) // VAR_BYTES
             inv = bytearray(src.section(INV + ".0.0")[i * INV_BYTES:(i + 1) * INV_BYTES])
             var = bytearray(src.section(VAR + ".0.0")[i * VAR_BYTES:(i + 1) * VAR_BYTES])
             for key, value in values[(INV, i)].items():
@@ -364,6 +426,7 @@ def blocks(path, h, w, layouts, quants, relays=True):
         return entry(kind, x.buffer.size, 0, CMX + x.buffer.addr, wait, 1 + x.buffer.last if x.buffer.name != "b" else 5,
                      reloc)
 
+    assert len(variants) == ntasks * VAR_BYTES
     constant_symbol = ("symtab", "buffer.Constant.0.constant")
     head = [bytearray(protos["fifo"])]
     config = [(head[0], None, None, ((40, *constant_symbol, TILE_FIFO_BARRIERS),)),

@@ -1,6 +1,7 @@
-"""Time runs of identity blocks: our scheduler's single blob, our one-block blobs launched in turn, the compiler's single blob
-of all the blocks and its one-block blobs in turn. All with random int8 quantization. Blobs are made first; only the timing
-runs under `flock ~/cache/npu.lock` (re-run with --time). Check that the host is otherwise idle before believing a number.
+"""Time runs of identity blocks: our scheduler's single blob (its default way of joining blocks, and the "separate" one),
+our one-block blobs launched in turn, the compiler's single blob of all the blocks and its one-block blobs in turn. All with
+random int8 quantization. Blobs are made first; only the timing runs under `flock ~/cache/npu.lock` (re-run with --time).
+Check that the host is otherwise idle before believing a number.
 
 Usage: NPU_COMPILER_SRC=... LD_LIBRARY_PATH=<level-zero loader>:<openvino bin> python blob_sched_speed.py
 """
@@ -16,7 +17,7 @@ import numpy as np
 # (channels, height = width, blocks); ResNet50 has two blocks of 256 channels at 56x56 in a row and three of 512 at 28x28
 CASES = [((64, 16, 16, 64), 28, 2), ((64, 16, 16, 64), 28, 4), ((64, 16, 16, 64), 28, 6), ((256, 64, 64, 256), 56, 2),
          ((512, 128, 128, 512), 28, 2), ((512, 128, 128, 512), 28, 3), ((256, 64, 64, 256), 28, 6)]
-NAMES = ("ours one blob", "ours one per block", "compiler one blob", "compiler one per block")
+NAMES = ("ours one blob", "ours one blob, separate blocks", "ours one per block", "compiler one blob", "compiler one per block")
 ROUNDS, CALLS = 8, 50
 
 
@@ -32,9 +33,9 @@ def build(work):
         tq, ts = B.quantization(c, 5)
         template = B.compile_block(work, "t%d" % n, c, 16, 16, tq, ts)
 
-        def ours(name, blocks):
+        def ours(name, blocks, layout=None):
             path = os.path.join(work, name)
-            open(path, "wb").write(sched.blocks(template, h, h, layouts, blocks))
+            open(path, "wb").write(sched.blocks(template, h, h, layouts, blocks, layout=layout))
             return path
 
         t = time.perf_counter()
@@ -44,7 +45,8 @@ def build(work):
         whole = B.compile_blocks(work, "whole%d" % n, c, h, h, quants)
         compile_ms = 1e3 * (time.perf_counter() - t)
         jobs.append(dict(c=c, h=h, count=count, build_ms=build_ms, compile_ms=compile_ms, walks=[
-            [one], [ours("ours%d_%d.blob" % (n, j), [quants[j]]) for j in range(count)], [whole],
+            [one], [ours("sep%d.blob" % n, quants, "separate")],
+            [ours("ours%d_%d.blob" % (n, j), [quants[j]]) for j in range(count)], [whole],
             [B.compile_block(work, "r%d_%d" % (n, j), c, h, h, *quants[j]) for j in range(count)]]))
     return jobs
 
