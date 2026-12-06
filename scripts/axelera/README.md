@@ -11,6 +11,9 @@ own compatibility tests against Voyager SDK's Focus/Reshape+Gemm graph
 rewriter, in the main `tests/` directory) for the structural-simplification
 side of this. This directory is about the AIPU op-support side instead.
 
+Hand-written AxScript programs on a real Metis 113m card (int8 GEMM, ResNet-50, and a tinygrad
+frontend that compiles any int8 CNN bit-exactly) live in [`metis/`](metis/README.md).
+
 ## What this actually is, and isn't
 
 Voyager SDK publishes a real per-operator AIPU support reference
