@@ -41,7 +41,9 @@ def _model(seed: int = 0) -> onnx.ModelProto:
         "w_down": (rng.standard_normal((H, D)) / math.sqrt(H)).astype(np.float32),
         "lm_head": (rng.standard_normal((D, V)) / math.sqrt(D)).astype(np.float32),
     }
-    model.graph.initializer.extend(numpy_helper.from_array(v, k) for k, v in inits.items())
+    model.graph.initializer.extend(
+        numpy_helper.from_array(v, k) for k, v in inits.items()
+    )
     return model
 
 
@@ -69,7 +71,9 @@ class _Runner:
             for n, s in step.state_shapes.items()
         }
 
-    def __call__(self, rollout_lp, bases=None, state=None, lr=1e-2, t=1, normalizer=8.0):
+    def __call__(
+        self, rollout_lp, bases=None, state=None, lr=1e-2, t=1, normalizer=8.0
+    ):
         tokens, onehot, mask, adv = _batch()
         feeds = {
             "tokens": tokens,
@@ -108,7 +112,9 @@ def test_group_advantages():
 
 
 def test_trainable_split():
-    step = pocketrl.build_policy_step(_model(), batch=B, seq=T, rank=4, frozen=["lm_head"])
+    step = pocketrl.build_policy_step(
+        _model(), batch=B, seq=T, rank=4, frozen=["lm_head"]
+    )
     assert [p.weight for p in step.projected] == ["w_up", "w_down"]
     assert sorted(step.small) == ["ln_bias", "ln_scale"]
     assert [p.rank for p in step.projected] == [4, 4]
@@ -180,10 +186,17 @@ def test_actgra_dense_weight_gradient_is_never_computed():
         return shapes & {(B, D, H), (B, H, D)}
 
     forward = _model()
-    act = pocketrl.build_policy_step(forward, batch=B, seq=T, rank=4, frozen=["lm_head"])
+    act = pocketrl.build_policy_step(
+        forward, batch=B, seq=T, rank=4, frozen=["lm_head"]
+    )
     assert not batched_weight_grads(act.model)
-    dense = pocketrl.build_policy_step(forward, batch=B, seq=T, method="dense", frozen=["lm_head"])
-    assert batched_weight_grads(dense.model) == {(B, D, H), (B, H, D)}  # the check can see one
+    dense = pocketrl.build_policy_step(
+        forward, batch=B, seq=T, method="dense", frozen=["lm_head"]
+    )
+    assert batched_weight_grads(dense.model) == {
+        (B, D, H),
+        (B, H, D),
+    }  # the check can see one
 
 
 def _reference_apply(grad, momentum, variance, weight, basis, clip, lr, step):
@@ -191,7 +204,9 @@ def _reference_apply(grad, momentum, variance, weight, basis, clip, lr, step):
     remainder), in nn.Linear layout: grad/momentum [out, r], weight [out, in]."""
     beta1, beta2 = pocketrl.BETAS
     projected = grad * clip
-    variance = beta2 * variance + (1 - beta2) * (projected**2).mean(axis=1, keepdims=True)
+    variance = beta2 * variance + (1 - beta2) * (projected**2).mean(
+        axis=1, keepdims=True
+    )
     momentum = beta1 * momentum + (1 - beta1) * projected
     corrected = momentum / (1 - beta1**step)
     denom = np.sqrt(variance / (1 - beta2**step)) + pocketrl.EPSILON
@@ -203,25 +218,43 @@ def _reference_apply(grad, momentum, variance, weight, basis, clip, lr, step):
 def test_actgra_update_matches_pocketrl_reference(max_grad_norm):
     forward = _model()
     act = pocketrl.build_policy_step(
-        forward, batch=B, seq=T, rank=4, frozen=["lm_head"], emit_gradients=True,
+        forward,
+        batch=B,
+        seq=T,
+        rank=4,
+        frozen=["lm_head"],
+        emit_gradients=True,
         max_grad_norm=max_grad_norm,
     )
     run = _Runner(act, forward)
     rng = np.random.default_rng(9)
     # Non-trivial optimizer state, as after a few updates.
     for p in act.projected:
-        run.state[p.momentum] = (0.01 * rng.standard_normal(run.state[p.momentum].shape)).astype(np.float32)
-        run.state[p.variance] = (1e-4 * rng.random(run.state[p.variance].shape)).astype(np.float32)
+        run.state[p.momentum] = (
+            0.01 * rng.standard_normal(run.state[p.momentum].shape)
+        ).astype(np.float32)
+        run.state[p.variance] = (1e-4 * rng.random(run.state[p.variance].shape)).astype(
+            np.float32
+        )
     bases = _random_bases(act)
     out, nxt = run(np.full((B, T), -2.0, np.float32), bases=bases, lr=1e-2, t=3)
     norm = float(out["grad_norm"][0])
-    squares = sum(float((out[f"grad:{n}"] ** 2).sum()) for n in [p.weight for p in act.projected] + act.small)
+    squares = sum(
+        float((out[f"grad:{n}"] ** 2).sum())
+        for n in [p.weight for p in act.projected] + act.small
+    )
     assert norm == pytest.approx(math.sqrt(squares), rel=1e-5)
     clip = min(1.0, max_grad_norm / max(norm, 1e-12))
     for p in act.projected:
         w_ref, m_ref, v_ref = _reference_apply(
-            out[f"grad:{p.weight}"], run.state[p.momentum], run.state[p.variance],
-            run.state[p.weight].T, bases[p.basis], clip, 1e-2, 3,
+            out[f"grad:{p.weight}"],
+            run.state[p.momentum],
+            run.state[p.variance],
+            run.state[p.weight].T,
+            bases[p.basis],
+            clip,
+            1e-2,
+            3,
         )
         np.testing.assert_allclose(nxt[p.momentum], m_ref, rtol=1e-5, atol=1e-8)
         np.testing.assert_allclose(nxt[p.variance], v_ref, rtol=1e-5, atol=1e-12)
@@ -235,7 +268,9 @@ def test_refit_basis_spans_activations_and_transports_momentum():
     acts = rng.standard_normal((200, rank)) @ subspace
     sketch = pocketrl.ActivationSketch(rank, width, seed=1)
     sketch.add(acts[:120])
-    sketch.add(np.concatenate([acts[120:], np.zeros((5, width))]))  # zero rows are skipped
+    sketch.add(
+        np.concatenate([acts[120:], np.zeros((5, width))])
+    )  # zero rows are skipped
     assert sketch.tokens == 200
     basis, _ = pocketrl.refit_basis(sketch.value, sketch.tokens, sketch.seed)
     np.testing.assert_allclose(basis @ basis.T, np.eye(rank), atol=1e-5)
@@ -244,7 +279,9 @@ def test_refit_basis_spans_activations_and_transports_momentum():
 
     old = np.linalg.qr(rng.standard_normal((width, rank)))[0].T.astype(np.float32)
     momentum = rng.standard_normal((5, rank)).astype(np.float32)
-    new, moved = pocketrl.refit_basis(sketch.value, sketch.tokens, sketch.seed, old, momentum)
+    new, moved = pocketrl.refit_basis(
+        sketch.value, sketch.tokens, sketch.seed, old, momentum
+    )
     np.testing.assert_allclose(moved, momentum @ (old @ new.T), rtol=1e-5, atol=1e-6)
 
 
@@ -260,9 +297,17 @@ def test_trainer_learns_a_constant_answer():
     for _ in range(12):
         tokens = rng.integers(0, V, (B, T)).astype(np.int64)
         logits = trainer.forward(tokens)["logits"][:, pos].astype(np.float64)
-        logp = logits - np.log(np.exp(logits - logits.max(-1, keepdims=True)).sum(-1, keepdims=True)) - logits.max(-1, keepdims=True)
+        logp = (
+            logits
+            - np.log(
+                np.exp(logits - logits.max(-1, keepdims=True)).sum(-1, keepdims=True)
+            )
+            - logits.max(-1, keepdims=True)
+        )
         probs.append(float(np.exp(logp[:, target]).mean()))
-        tokens[:, pos + 1] = [rng.choice(V, p=np.exp(row) / np.exp(row).sum()) for row in logp]
+        tokens[:, pos + 1] = [
+            rng.choice(V, p=np.exp(row) / np.exp(row).sum()) for row in logp
+        ]
         rewards = (tokens[:, pos + 1] == target).astype(float)
         rewards[0] = 1.0  # guarantee a nonzero advantage
         tokens[0, pos + 1] = target
@@ -282,7 +327,9 @@ def test_trainer_learns_a_constant_answer():
 
 
 def test_refit_required_before_update():
-    trainer = pocketrl.ActGRATrainer(_model(), batch=B, seq=T, rank=4, frozen=["lm_head"])
+    trainer = pocketrl.ActGRATrainer(
+        _model(), batch=B, seq=T, rank=4, frozen=["lm_head"]
+    )
     tokens, onehot, mask, adv = _batch()
     with pytest.raises(RuntimeError, match="calibrate"):
         trainer.update(tokens, onehot, np.zeros((B, T)), mask, adv, normalizer=1.0)
@@ -318,17 +365,25 @@ def test_exported_rmsnorm_shapes_are_handled():
         "w_up": (rng.standard_normal((D, H)) / math.sqrt(D)).astype(np.float32),
         "w_out": (rng.standard_normal((H, V)) / math.sqrt(H)).astype(np.float32),
     }
-    model.graph.initializer.extend(numpy_helper.from_array(v, k) for k, v in inits.items())
-    step = pocketrl.build_policy_step(model, batch=B, seq=T, method="dense", emit_gradients=True)
+    model.graph.initializer.extend(
+        numpy_helper.from_array(v, k) for k, v in inits.items()
+    )
+    step = pocketrl.build_policy_step(
+        model, batch=B, seq=T, method="dense", emit_gradients=True
+    )
     assert step.small == ["norm_weight"]
-    assert not any("ef" in n.output for n in step.model.graph.node)  # the no-op Cast is gone
+    assert not any(
+        "ef" in n.output for n in step.model.graph.node
+    )  # the no-op Cast is gone
     run = _Runner(step, model)
     rollout = run(np.zeros((B, T), np.float32))[0]["logprobs"]
     out, _ = run(rollout)
     _, _, mask, adv = _batch()
 
     def loss(state):
-        return float(-(adv * mask * run(rollout, state=state)[0]["logprobs"]).sum() / 8.0)
+        return float(
+            -(adv * mask * run(rollout, state=state)[0]["logprobs"]).sum() / 8.0
+        )
 
     for idx in [(0,), (3,), (D - 1,)]:
         plus, minus = dict(run.state), dict(run.state)
@@ -337,13 +392,17 @@ def test_exported_rmsnorm_shapes_are_handled():
         plus["norm_weight"][idx] += 1e-3
         minus["norm_weight"][idx] -= 1e-3
         numeric = (loss(plus) - loss(minus)) / 2e-3
-        assert out["grad:norm_weight"][idx] == pytest.approx(numeric, abs=2e-4, rel=2e-2)
+        assert out["grad:norm_weight"][idx] == pytest.approx(
+            numeric, abs=2e-4, rel=2e-2
+        )
 
 
 def test_deduplicated_parameter_is_refused():
     model = _model()
     for node in model.graph.node:
         if node.op_type == "LayerNormalization":
-            node.input[2] = "ln_scale"  # bias tied to scale, as an exporter's dedup would
+            node.input[2] = (
+                "ln_scale"  # bias tied to scale, as an exporter's dedup would
+            )
     with pytest.raises(ValueError, match="deduplicated"):
         pocketrl.build_policy_step(model, batch=B, seq=T, rank=4, frozen=["lm_head"])
