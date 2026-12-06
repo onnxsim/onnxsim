@@ -1345,40 +1345,28 @@ def _inplace_hazards(
     return hazards
 
 
-def _pretranspose_constants(
+def _keep_matmul_weights_constant(
     shell: onnx.ModelProto, consts: Sequence[onnx.TensorProto]
 ) -> List[str]:
-    """In ``shell`` (a skeleton, where ``consts`` are graph inputs), replaces
-    each ``Transpose`` of one of ``consts`` by a constant initializer holding
-    the transposed values, in place. Returns the names of ``consts`` that are
-    still read as inputs.
+    """In ``shell`` (a skeleton, where ``consts`` are graph inputs), turns
+    each of ``consts`` that some ``MatMul`` reads as its weight (input 1)
+    back into an initializer, in place. Returns the names still read as
+    inputs (shared with the forward model).
 
-    The backward reads a frozen MatMul weight transposed (``dX = dY @ Wᵀ``).
-    Bound as an input, OpenVINO's GPU plugin transposes it on every update:
-    0.25 s per update for Qwen2.5-0.5B's ``lm_head``, on its reference permute
-    kernel. As a constant it is transposed once, at compile time, for one
-    extra copy of the weight. The forward still reads the shared buffer."""
-    by_name = {t.name: t for t in consts}
-    kept: List[onnx.NodeProto] = []
-    for node in shell.graph.node:
-        t = by_name.get(node.input[0]) if node.op_type == "Transpose" else None
-        if t is None:
-            kept.append(node)
-            continue
-        value = onnx.numpy_helper.to_array(t)
-        perm = next((list(a.ints) for a in node.attribute if a.name == "perm"), None)
-        shell.graph.initializer.append(
-            onnx.numpy_helper.from_array(
-                np.ascontiguousarray(value.transpose(perm)), node.output[0]
-            )
-        )
-    del shell.graph.node[:]
-    shell.graph.node.extend(kept)
-    read = {i for n in kept for i in n.input}
-    inputs = [i for i in shell.graph.input if i.name not in by_name or i.name in read]
+    OpenVINO's GPU plugin lowers a MatMul whose weight is a runtime input to
+    a FullyConnected that repacks the weight on every run. For Qwen2.5-0.5B's
+    ``lm_head`` that took 0.25 s per update on its reference permute kernel.
+    Compiled in as a constant, the weight is repacked once: about 0.8 GB more
+    device memory, 0.44 s instead of 0.70 s per update on the B60. Other
+    large constants (the embedding table read by ``Gather``) stay shared."""
+    weights = {n.input[1] for n in shell.graph.node if n.op_type == "MatMul"}
+    keep = [t for t in consts if t.name in weights]
+    names = {t.name for t in keep}
+    inputs = [i for i in shell.graph.input if i.name not in names]
     del shell.graph.input[:]
     shell.graph.input.extend(inputs)
-    return [t.name for t in consts if t.name in read]
+    shell.graph.initializer.extend(keep)
+    return [t.name for t in consts if t.name not in names]
 
 
 class _OpenVINORunner:
@@ -1431,7 +1419,7 @@ class _OpenVINORunner:
         # _skeleton already). Both models bind the same buffer per name.
         step_consts = [t for t in step_model.graph.initializer if _is_large(t)]
         step_shell = _skeleton(step_model)
-        step_inputs = _pretranspose_constants(step_shell, step_consts)
+        step_inputs = _keep_matmul_weights_constant(step_shell, step_consts)
         self._tmp = tempfile.TemporaryDirectory(prefix="pocketrl_ov_")
         paths = []
         for sub, model in (("step", step_shell), ("forward", forward_model)):

@@ -170,12 +170,14 @@ buffers, and each model's activations. Two measures cut it:
   - The cost: a nonfinite update has already overwritten the state when it
     is detected.
 
-One exception to storing frozen weights once: the backward reads a frozen
-MatMul weight transposed (`dX = dY @ lm_headᵀ`). As an input, OpenVINO's GPU
-plugin transposed it on every update, 0.25 s per update at Qwen2.5-0.5B. So
-the step model keeps that transposed copy as a constant, folded once at
-compile time. This costs one copy of the weight: 0.54 GB at 0.5B, 0.93 GB at
-1.5B. The forward still reads the shared buffer.
+One exception to storing frozen weights once: a frozen weight that a MatMul
+reads (`lm_head`) stays a compiled-in constant of the step model. OpenVINO's
+GPU plugin repacks a MatMul weight that arrives as a runtime input on every
+run, which cost 0.25 s per update at Qwen2.5-0.5B. As a constant it is
+repacked once, at compile time. On the B60 an update takes 0.44–0.48 s
+instead of 0.70 s, for about 0.8 GB more device memory. The rollout and
+calibration forward still binds the shared buffer, and the embedding table,
+read by `Gather`, stays shared.
 
 The step graph also no longer carries dead backward nodes. A gradient helper
 function could take an input its body never reads, and after inlining that
