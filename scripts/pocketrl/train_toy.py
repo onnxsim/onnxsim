@@ -197,9 +197,11 @@ def main() -> None:
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--task", choices=sorted(TASKS), default="max")
     p.add_argument("--save-step", default=None, help="write the step graph here")
-    p.add_argument("--backend", choices=["onnxruntime", "openvino"], default="onnxruntime",
-                   help="openvino keeps weights/state on the device between updates")
-    p.add_argument("--device", default="CPU", help="OpenVINO device, e.g. GPU")
+    p.add_argument("--backend", choices=["onnxruntime", "openvino", "tinygrad"],
+                   default="onnxruntime",
+                   help="openvino/tinygrad keep weights/state on the device between updates")
+    p.add_argument("--device", default="CPU",
+                   help="OpenVINO device (e.g. GPU) or tinygrad device (e.g. CL)")
     p.add_argument("--matmul-dtype", choices=["bfloat16", "float16"], default=None)
     p.add_argument("--loss-scale", type=float, default=1.0)
     p.add_argument("--inplace-state", action="store_true",

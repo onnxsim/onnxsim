@@ -201,3 +201,32 @@ This is the gradient of attention's `Kᵀ`. OpenVINO's GPU plugin (2026.5, f32
 hint) miscompiles the original form when there is more than one head of size
 128 or 256, which made Qwen2.5-Math-1.5B's gradients come out about 1e6× too
 large on the B60. The rewritten form is also one transpose shorter.
+
+## tinygrad backend
+
+`ActGRATrainer(..., backend="tinygrad", device="CL")` (`train_toy.py
+--backend tinygrad --device CL`) runs both graphs with tinygrad's ONNX runner,
+each wrapped in `TinyJit`: the first two calls trace and compile, later ones
+replay the captured kernels. Device names are tinygrad's (`CPU`, `CL` for
+OpenCL on Intel Arc, `METAL`, ...). Weights, optimizer state, bases and the
+frozen constants are device tensors. Each update `assign`s the next state into
+the same buffers: one buffer per state tensor, like OpenVINO's
+`inplace_state`, with the same cost on a nonfinite update. Host writes from a
+refit assign into the existing buffers, which the replayed kernels keep reading.
+
+Two things the step graph needed for tinygrad:
+- Inlining now drops the helper functions and their `onnxsim.grad` opset
+  import, which tinygrad's parser refuses even when nothing uses it.
+- tinygrad's `Gather` fast path crashes on constant indices of rank > 1 (the
+  HF export's attention-mask path). The runner patches it to index with a
+  tensor instead.
+
+Checked here, on tinygrad's CPU device:
+- Toy model: matches the ORT trainer over 7 updates and 3 refits (`grad_norm`
+  1e-5, state 1e-4 relative).
+- A 2-layer Qwen2.5-0.5B-shaped model (vocab 8192, B=2, T=256, rank 128):
+  `grad_norm` matches ORT to 3e-6 relative over 3 updates.
+- Speed on CPU is poor: 78 s for the first update, about 32 s per jitted
+  replay, against 0.3 s for ORT. tinygrad's CPU codegen without `BEAM` reaches
+  about 10 GFLOPS on the MLP's backward GEMMs. GPU speed (`CL` on the B60) is
+  not measured yet.

@@ -598,6 +598,62 @@ def test_openvino_backend_matches_onnxruntime(monkeypatch, inplace, lift_constan
     )
 
 
+@pytest.mark.parametrize("lift_constants", [False, True], ids=["", "shared-constants"])
+def test_tinygrad_backend_matches_onnxruntime(monkeypatch, lift_constants):
+    pytest.importorskip("tinygrad")
+    forward = _model()
+    tokens, onehot, mask, adv = _batch()
+
+    def train(**kw):
+        trainer = pocketrl.ActGRATrainer(
+            forward,
+            batch=B,
+            seq=T,
+            rank=4,
+            refresh=3,
+            lr=1e-2,
+            frozen=["lm_head"],
+            **kw,
+        )
+        logs = []
+        for _ in range(7):  # refits move momentum through host writes; jit replays
+            if trainer.needs_refit:
+                trainer.calibrate(tokens, np.ones((B, T), bool))
+            out = trainer.update(
+                tokens, onehot, np.full((B, T), -2.0), mask, adv, normalizer=8.0
+            )
+            logs.append(out["grad_norm"][0])
+        return trainer, np.array(logs)
+
+    ort_trainer, ort_logs = train()
+    if lift_constants:
+        monkeypatch.setattr(pocketrl, "_LARGE_TENSOR_BYTES", 0)
+    tg_trainer, tg_logs = train(backend="tinygrad", device="CPU")
+    if lift_constants:
+        assert "lm_head" in tg_trainer.state._consts
+    np.testing.assert_allclose(tg_logs, ort_logs, rtol=1e-5)
+    for name in ort_trainer.state.keys():
+        np.testing.assert_allclose(
+            tg_trainer.state[name], ort_trainer.state[name], rtol=1e-4, atol=1e-6
+        )
+    np.testing.assert_allclose(
+        tg_trainer.forward(tokens)["logits"],
+        ort_trainer.forward(tokens)["logits"],
+        rtol=1e-5,
+        atol=1e-5,
+    )
+
+
+def test_step_graph_imports_only_used_opsets():
+    # Inlined helper functions leave no calls; tinygrad's parser refuses an
+    # opset import for a domain it does not know even when nothing uses it.
+    step = pocketrl.build_policy_step(
+        _model(), batch=B, seq=T, rank=4, frozen=["lm_head"]
+    )
+    assert [o.domain for o in step.model.opset_import] == [""]
+    assert len(step.model.functions) == 0
+
+
 def test_inplace_hazards():
     step = pocketrl.build_policy_step(
         _model(), batch=B, seq=T, rank=4, frozen=["lm_head"]

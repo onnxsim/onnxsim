@@ -67,7 +67,7 @@ import argparse
 import math
 import os
 from dataclasses import dataclass, field
-from typing import Dict, Iterable, List, Optional, Sequence, Tuple, Union
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
 import onnx
@@ -1070,6 +1070,14 @@ def _model_from(
         live = _prune(model.graph.node, [o.name for o in model.graph.output])
         del model.graph.node[:]
         model.graph.node.extend(live)
+        # Every call is inlined: drop the function bodies and their domains'
+        # opset imports, which runtimes that do not know the domain (tinygrad)
+        # refuse even when nothing uses it.
+        used = {n.domain for n in model.graph.node}
+        opsets = [o for o in model.opset_import if o.domain in used or not o.domain]
+        del model.opset_import[:]
+        model.opset_import.extend(opsets)
+        del model.functions[:]
     model.graph.initializer.extend(large)
     return model
 
@@ -1546,6 +1554,149 @@ class _OpenVINORunner:
         return {o: req.get_tensor(o).data.copy() for o in self._fwd_outputs}
 
 
+def _tinygrad_ops(onnx_ops):
+    """tinygrad's ONNX op table with fixes the step graphs need: ``Gather``
+    whose indices are a constant of rank > 1 (an HF export's attention mask
+    path) crashes its constant-index fast path, which expects a flat list."""
+    from tinygrad import Tensor
+
+    gather = onnx_ops["Gather"]
+
+    def Gather(x, indices, axis=0):
+        if isinstance(indices, list) and indices and isinstance(indices[0], list):
+            indices = Tensor(indices, device=x.device)
+        return gather(x, indices, axis)
+
+    return {**onnx_ops, "Gather": Gather}
+
+
+class _TinygradRunner:
+    """Runs both graphs with tinygrad on ``device`` (its device names:
+    ``"CPU"``, ``"CL"`` for OpenCL, ``"METAL"``, ...), each jitted with
+    :class:`tinygrad.TinyJit` so later calls replay the compiled kernels.
+
+    Weights, optimizer state, bases and the frozen large constants are device
+    tensors captured by the jitted functions; each update writes the next
+    state into the same buffers with ``Tensor.assign``. tinygrad orders the
+    graph's reads of a buffer before the assign that overwrites it, so this
+    is in place like ``_OpenVINORunner(inplace=True)``: one buffer per state
+    tensor, and a nonfinite update has already overwritten the state.
+    Host writes (``runner[name] = ...``, :meth:`set_fixed`) also assign into
+    the existing buffer, which the captured kernels keep reading."""
+
+    inplace = True
+
+    def __init__(
+        self, step_model, forward_model, frozen_large, state, state_outputs, device
+    ):
+        import tempfile
+
+        from tinygrad import Tensor, TinyJit
+        from tinygrad.helpers import Context
+        from tinygrad.nn.onnx import OnnxRunner
+
+        self._Tensor = Tensor
+        self._TinyJit = TinyJit
+        # OnnxRunner and the ops put new tensors on the default device.
+        self._device = lambda: Context(DEV=device.upper())
+        step_consts = [t for t in step_model.graph.initializer if _is_large(t)]
+        # Large constants become inputs, bound to one device tensor per name.
+        step_shell = _skeleton(step_model)
+        runners = []
+        with self._device(), tempfile.TemporaryDirectory(prefix="pocketrl_tg_") as tmp:
+            for sub, model in (("step", step_shell), ("forward", forward_model)):
+                directory = os.path.join(tmp, sub)
+                os.mkdir(directory)
+                runner = OnnxRunner(_save_external(model, directory))
+                runner.onnx_ops = _tinygrad_ops(runner.onnx_ops)
+                runners.append(runner)
+        del step_shell
+        self._step, self._fwd = runners
+        self._state = {n: self._upload(a) for n, a in state.items()}
+        self._fixed: Dict[str, Any] = {}
+        self._consts = {
+            t.name: self._upload(onnx.numpy_helper.to_array(t))
+            for t in list(frozen_large) + step_consts
+        }
+        self._step_consts = [t.name for t in step_consts]
+        self._fwd_consts = [t.name for t in frozen_large]
+        self._state_outputs = dict(state_outputs)
+        skip = set(state_outputs.values())
+        self._step_outputs = [
+            o.name for o in step_model.graph.output if o.name not in skip
+        ]
+        self._fwd_outputs = [o.name for o in forward_model.graph.output]
+        self._fwd_params = [
+            i.name for i in forward_model.graph.input if i.name in state
+        ]
+        self._run_step = TinyJit(self._step_body)
+        self._run_forward = TinyJit(self._forward_body)
+
+    def _step_body(self, **feeds):
+        consts = {n: self._consts[n] for n in self._step_consts}
+        out = self._step({**feeds, **consts, **self._fixed, **self._state})
+        for name, o in self._state_outputs.items():
+            self._state[name].assign(out[o])
+        values = [out[o] for o in self._step_outputs]
+        self._Tensor.realize(*values, *self._state.values())
+        return values
+
+    def _forward_body(self, **feeds):
+        consts = {n: self._consts[n] for n in self._fwd_consts}
+        params = {n: self._state[n] for n in self._fwd_params}
+        out = self._fwd({**feeds, **consts, **params})
+        values = [out[o] for o in self._fwd_outputs]
+        self._Tensor.realize(*values)
+        return values
+
+    def _upload(self, value: np.ndarray):
+        value = np.asarray(value)
+        if value.dtype == np.float64:
+            value = value.astype(np.float32)
+        with self._device():
+            return self._Tensor(
+                np.ascontiguousarray(value) if value.ndim else value
+            ).realize()
+
+    def __getitem__(self, name: str) -> np.ndarray:
+        return self._state[name].numpy().copy()
+
+    def __setitem__(self, name: str, value: np.ndarray) -> None:
+        self._state[name].assign(self._upload(np.asarray(value, np.float32))).realize()
+
+    def keys(self):
+        return self._state.keys()
+
+    def set_fixed(self, name: str, value: np.ndarray) -> None:
+        value = self._upload(np.asarray(value, np.float32))
+        if name in self._fixed:
+            self._fixed[name].assign(value).realize()
+        else:
+            # A new buffer the captured kernels do not know: capture again.
+            self._fixed[name] = value
+            self._run_step = self._TinyJit(self._step_body)
+
+    def _feeds(self, feeds: Dict[str, np.ndarray]):
+        return {k: self._upload(v) for k, v in feeds.items()}
+
+    def step(
+        self, feeds: Dict[str, np.ndarray], state_outputs: Dict[str, str]
+    ) -> Dict[str, np.ndarray]:
+        assert state_outputs == self._state_outputs
+        with self._device():
+            values = self._run_step(**self._feeds(feeds))
+        # Copies: a replay reuses the jit's output buffers.
+        return {o: v.numpy().copy() for o, v in zip(self._step_outputs, values)}
+
+    def commit(self) -> None:
+        """Nothing to do: :meth:`step` updated the state in place."""
+
+    def forward(self, feeds: Dict[str, np.ndarray]) -> Dict[str, np.ndarray]:
+        with self._device():
+            values = self._run_forward(**self._feeds(feeds))
+        return {o: v.numpy().copy() for o, v in zip(self._fwd_outputs, values)}
+
+
 class ActGRATrainer:
     """Host-side loop around a :class:`PolicyStep`: holds the weights and
     optimizer state as numpy arrays, refits bases on schedule, and feeds one
@@ -1584,9 +1735,12 @@ class ActGRATrainer:
         ``matmul_dtype``/``loss_scale`` go to :func:`build_policy_step` (the
         rollout forward stays float32). ``inplace_state`` (OpenVINO only)
         keeps one device buffer per state tensor instead of two, updated in
-        place; a nonfinite update then has already overwritten the state."""
-        if backend not in ("onnxruntime", "openvino"):
-            raise ValueError("backend must be 'onnxruntime' or 'openvino'")
+        place; a nonfinite update then has already overwritten the state.
+        ``backend="tinygrad"`` runs both graphs jitted with tinygrad on
+        ``device`` (tinygrad's names, e.g. ``"CL"``), always in place (see
+        :class:`_TinygradRunner`)."""
+        if backend not in ("onnxruntime", "openvino", "tinygrad"):
+            raise ValueError("backend must be 'onnxruntime', 'openvino' or 'tinygrad'")
         self.step_graph = build_policy_step(
             forward,
             batch=batch,
@@ -1632,8 +1786,12 @@ class ActGRATrainer:
             for t in forward.graph.initializer
             if _is_large(t) and t.name not in params
         ]
-        self.state: Union[_HostRunner, _OpenVINORunner]
-        if backend == "openvino":
+        self.state: Union[_HostRunner, _OpenVINORunner, _TinygradRunner]
+        if backend == "tinygrad":
+            self.state = _TinygradRunner(
+                sg.model, shell, frozen_large, state, sg.state, device
+            )
+        elif backend == "openvino":
             self.state = _OpenVINORunner(
                 sg.model,
                 shell,
@@ -1646,7 +1804,9 @@ class ActGRATrainer:
             )
         else:
             if inplace_state:
-                raise ValueError("inplace_state needs backend='openvino'")
+                raise ValueError(
+                    "inplace_state needs backend='openvino' (tinygrad is always in place)"
+                )
             self.state = _HostRunner(sg.model, shell, frozen_large, state, providers)
 
     def _with_param_inputs(self, model: onnx.ModelProto) -> onnx.ModelProto:
