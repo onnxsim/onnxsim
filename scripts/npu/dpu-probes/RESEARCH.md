@@ -183,6 +183,7 @@ Most items below now have a register name (above); the behaviour behind them is 
 - `blob_sched.py`, `blob_sched_verify.py`, `blob_sched_speed.py`, `barrier_check.py`: our own scheduler, several residual
   blocks in one blob; `down_block.py`, `blob_sched_run_verify.py`: blocks with a convolution shortcut, and mixed runs;
   `mlp_block.py`, `blob_sched_mlp_verify.py`: int8 transformer MLP blocks on tokens.
+  `linear_block.py`, `blob_sched_linear_verify.py`: int8 linear layers whose weights are streamed through on-chip memory.
 - `e2e_resnet50.py`: quantized ResNet50 end to end on real images.
 - `launch_slowdown.py`: NPU launch time against what the host did before it, with and without `NPU_TURBO`.
 
@@ -1058,3 +1059,58 @@ matmuls (both operands activations; the compiler runs them on the DPU), and Soft
 runs as SHAVE kernels. For those the template approach would mean taking its SHAVE kernel binaries and writing their
 invocations (`task.shave.range`, `task.shave.invocation`), not yet decoded.
 
+### Linear layers whose weights do not fit on chip (`linear_block.py`, `blob_sched.linear()`)
+
+PLaMo 3's decode-step projections hold 7.5 to 50 MB of int8 weights; on-chip memory is 2 MB. How the compiler builds
+such a layer on 1 to 32 tokens (compiled blobs, K 512 to 3072, N up to 20480):
+
+- one 1x1 conv task per chunk of c output channels, all reading the same input; c is the largest multiple of 16 dividing N
+  whose weight block stays under about 600 KB (160 for K = 2560 and 3072, 128 for qkv's N = 4096, 256 for K = 2048);
+- two weight buffers, chunk i's load waiting for task i - 2; the loads alternate between DMA lists 0.0 and 1.0;
+- two output buffers; each chunk's output goes straight to its columns of the network output with one transfer (rows of c
+  bytes, destination stride N: `num_dim` 1, `dim_size_dst_1` = `list_size_dst` = S - 1, `width_dst` c), the transfers
+  alternating between lists 0.1 and 1.1, each freeing its buffer for task i + 2;
+- the view is x = min(4, S / 4) (1 below 4 tokens), y = S / x, z = K (1 x 4 at 4 tokens, 4 x 8 at 32);
+- 2560 -> 10240 becomes 64 tasks (the second descriptor region), 2560 -> 20480 129 tasks of mixed chunks, and
+  10240 -> 2560 (MLP down) 65 tasks that split K instead. Those are past what we generate.
+
+A one-chunk template ([4, K] x [K, c]) is one task with its weight load split in two halves, one per DMA list; at K = 2048
+the compiler splits even that into two tasks of 128, and we then use 128-channel chunks (twice the compiler's tasks).
+
+`blob_sched.linear()` builds the program: the template's task per chunk, the template's transfers as bit patterns, two
+weight and two output buffers, chunk i's weights on list 1.0 (even) or 0.0 (odd), all outputs on list 0.1 (a list 1.1 would
+be a new ELF section the program headers do not know). The token tensors' metadata now also changes row lengths
+(`reshape_linear()`). The scheduler's list and ELF writing moved into `finish()` and `make_entry()`; identity, downsample
+and MLP blobs stayed byte-identical (108 hashes).
+
+**Host gates** (`blob_sched_linear_verify.py`): barrier check, positions, input/output declaration, every field of the input,
+weight and output transfers but addresses, barriers and links (widths too where the chunks are the compiler's), and the DPU
+fields where task counts match. All 18 cases passed them before any device run.
+
+**Device** (random int8 quantization, 1 to 32 tokens):
+
+| set | cases | bit-equal to the compiler's blob | DPU fields compared and equal |
+|---|---|---|---|
+| default (PLaMo's o 3072 -> 2560 and qkv 2560 -> 4096 among them) | 12 | 12 of 12 | 9 |
+| `--held-out` | 6 | 6 of 6 | 2 |
+
+Controls passed before, between and after; no device errors. The test quantization saturates 8 to 19 % of the outputs
+(its output scale assumes a narrower input spread); the outputs still spread over about 70 steps.
+
+
+**Speed** (`blob_sched_speed.py --linear`, two runs with no other load before or after, medians, ms; outputs equal):
+
+| layer | ours | compiler | ours, `NPU_TURBO` | compiler, `NPU_TURBO` |
+|---|---|---|---|---|
+| PLaMo o, 4 tokens, 3072 -> 2560 (7.5 MB) | 0.263 | 0.261-0.265 | 0.232-0.240 | 0.230-0.240 |
+| PLaMo qkv, 4 tokens, 2560 -> 4096 (10 MB) | 0.313-0.333 | 0.312-0.336 | 0.285 | 0.286 |
+| 1 token, 2560 -> 2560 (6.2 MB) | 0.230-0.231 | 0.231-0.232 | 0.196-0.198 | 0.196-0.197 |
+| 32 tokens, 2560 -> 2560 | 0.245-0.252 | 0.245-0.255 | 0.201-0.202 | 0.201 |
+| 4 tokens, 2048 -> 2048 (4 MB) | 0.192-0.197 | 0.189-0.196 | 0.148 | 0.146 |
+
+The same speed as the compiler's blob, with all outputs on one list instead of two and, at K = 2048, twice its tasks.
+With turbo, about 35 GB/s of weights: bound by the weight stream, as the whole-model decode is. Making ours took 18-43 ms;
+the one-chunk template is compiled once per (K, c).
+
+Not done: layers of more than 32 tasks (PLaMo's gate/up, 129 tasks, needs the second descriptor region and refills) and
+the K split the compiler uses for the down projection (10240 -> 2560).

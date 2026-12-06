@@ -3,9 +3,10 @@ our one-block blobs launched in turn, the compiler's single blob of all the bloc
 random int8 quantization. Blobs are made first; only the timing runs under `flock ~/cache/npu.lock` (re-run with --time).
 Check that the host is otherwise idle before believing a number. --runs times runs holding blocks with a convolution
 shortcut instead (ResNet50's first stages): our single blob, the compiler's single blob and its one-block blobs in turn.
---mlp does the same for runs of int8 transformer MLP blocks (mlp_block.py).
+--mlp does the same for runs of int8 transformer MLP blocks (mlp_block.py); --linear times streamed linear layers
+(blob_sched.linear) against the compiler's blob of the same layer.
 
-Usage: NPU_COMPILER_SRC=... LD_LIBRARY_PATH=<level-zero loader>:<openvino bin> python blob_sched_speed.py [--runs | --mlp]
+Usage: NPU_COMPILER_SRC=... LD_LIBRARY_PATH=<level-zero loader>:<openvino bin> python blob_sched_speed.py [--runs | --mlp | --linear]
 """
 import json
 import os
@@ -22,6 +23,30 @@ CASES = [((64, 16, 16, 64), 28, 2), ((64, 16, 16, 64), 28, 4), ((64, 16, 16, 64)
 NAMES = ("ours one blob", "ours one blob, separate blocks", "ours one per block", "compiler one blob", "compiler one per block")
 ROUNDS, CALLS = 8, 50
 RUN_NAMES = ("ours one blob", "compiler one blob", "compiler one per block")
+
+
+def build_linear(work):
+    import blob_sched as sched
+    import blob_sched_linear_verify as LV
+    import chain_decode as C
+    layouts = C.load_layouts(os.environ["NPU_COMPILER_SRC"])
+    templates = LV.Templates(work)
+    jobs = []
+    # PLaMo 3's o and qkv projections at one decode step (4 rows, as the compiler pads), and smaller ones
+    for n, (S, K, N_) in enumerate(((4, 3072, 2560), (4, 2560, 4096), (1, 2560, 2560), (4, 2560, 2560), (32, 2560, 2560),
+                                    (4, 2048, 2048))):
+        q = LV.quantized(K, N_, 900 + n)
+        template = templates.get(K, N_)
+        t = time.perf_counter()
+        one = os.path.join(work, "lin%d.blob" % n)
+        open(one, "wb").write(sched.linear(template, S, layouts, q))
+        build_ms = 1e3 * (time.perf_counter() - t)
+        t = time.perf_counter()
+        whole = LV.compile_linear(work, "linwhole%d" % n, S, q)
+        compile_ms = 1e3 * (time.perf_counter() - t)
+        jobs.append(dict(label="%d tokens, %d -> %d (%.1f MB of weights)" % (S, K, N_, K * N_ / 2**20), shape=(1, S, K),
+                         names=("ours", "compiler"), build_ms=build_ms, compile_ms=compile_ms, walks=[[one], [whole]]))
+    return jobs
 
 
 def build_mlp(work):
@@ -144,6 +169,8 @@ if __name__ == "__main__":
     else:
         work = tempfile.mkdtemp(prefix="sched_speed_")
         path = os.path.join(work, "jobs.json")
-        json.dump((build_runs if "--runs" in sys.argv else build_mlp if "--mlp" in sys.argv else build)(work), open(path, "w"))
+        builder = {"--runs": build_runs, "--mlp": build_mlp, "--linear": build_linear}
+        chosen = next((f for flag, f in builder.items() if flag in sys.argv), build)
+        json.dump(chosen(work), open(path, "w"))
         subprocess.run(["flock", os.path.expanduser("~/cache/npu.lock"), "timeout", "500", sys.executable, os.path.abspath(__file__),
                         "--time", path], check=True)

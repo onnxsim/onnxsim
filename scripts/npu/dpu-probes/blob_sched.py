@@ -49,6 +49,7 @@ import tempfile
 import block_retarget as R
 import chain_decode as C
 import down_block as W
+import linear_block as LB
 import mlp_block as M
 import nchain_retarget as N
 import numpy as np
@@ -177,6 +178,26 @@ def reshape_tokens(elf, skeleton, net):
     for side in ("Input", "Output"):
         elf.resize("io.Network%s.0" % side, net[0] * net[1])
         struct.pack_into("<Q", elf.section("symtab.io.Network%s" % side), 40, net[0] * net[1])
+
+
+def reshape_linear(elf, skeleton, net):
+    """Give the skeleton's token tensors [1, S, K] in and [1, S, N] out, as (S, K, N), the run's: per side the size in
+    bits, a row in bits, (1, S) and the row length in the strides' record, and S and the row length in the shape table."""
+    def fields(S, K, N_):
+        out = []
+        for bases, hw_at, H in ((T.META_IN, T.META_HW[0], K), (T.META_OUT, T.META_HW[1], N_)):
+            for b in bases:
+                out += [("MetadataSection", b + off, 8, v) for off, v in ((0, S * H * 8), (8, H * 8), (64, 1 | S << 32), (72, H))]
+            out += [("MetadataSection", hw_at - 8, 8, S), ("MetadataSection", hw_at, 8, H)]
+        return out
+
+    for (section, off, nbytes, was), (_, _, _, now) in zip(fields(*skeleton), fields(*net)):
+        data = elf.section(section)
+        assert int.from_bytes(data[off:off + nbytes], "little") == was, (section, off)
+        data[off:off + nbytes] = now.to_bytes(nbytes, "little")
+    for side, size in (("Input", net[0] * net[1]), ("Output", net[0] * net[2])):
+        elf.resize("io.Network%s.0" % side, size)
+        struct.pack_into("<Q", elf.section("symtab.io.Network%s" % side), 40, size)
 
 
 class Registers:
@@ -522,6 +543,83 @@ def blocks(path, h, w, layouts, quants, relays=True, layout=None):
     return run(path, h, w, layouts, [dict(template=path, qs=qs, out_scale=s) for qs, s in quants], relays, layout)
 
 
+def make_entry(proto, fifo=False, width=None, src=None, dst=None, wait=None, post=None, relocs=()):
+    """A DMA list entry: (descriptor, waited barrier or None, posted barrier or None, relocations as (byte, symbol table,
+    target section, addend))."""
+    d = bytearray(proto)
+    if width is not None:
+        struct.pack_into("<Q", d, 24, width | width << 32)
+    if src is not None:
+        struct.pack_into("<Q", d, 40, src)
+    if dst is not None:
+        struct.pack_into("<Q", d, 48, dst)
+    if not fifo:
+        mask = lambda b: 0 if b is None else 1 << b % PHYSICAL_BARRIERS  # noqa: E731
+        struct.pack_into("<QQ", d, 64, mask(post), mask(wait))
+    return d, wait, post, relocs
+
+
+def finish(elf, regs, lists, ntasks, nbar, constant, invariants, variants, end):
+    """Write the DMA lists (entries from entry()), their relocations, the barrier counts and tables, the descriptors and
+    the sizes into `elf`; return the blob. DPU task i waits for barrier 1 + i and posts 2 + i; the last barrier is the
+    final one."""
+    final = nbar - 1
+    for section, entries in lists.items():
+        data, relocs = bytearray(), {}
+        for i, (d, _, _, refs) in enumerate(entries):
+            d = bytearray(d)
+            struct.pack_into("<Q", d, 0, 0)
+            # set by the compiler on the head of each list and on the DPU FIFO write, nowhere else
+            regs.set("task.dma.", d, "dma_cfg_fields.dma_cfg_fields_ord", int(i == 0 or (section == "task.dma.0.0" and i == 4)))
+            for at, table, target, addend in refs:
+                struct.pack_into("<Q", d, at, 0)
+                relocs.setdefault(table, []).append((i * DMA + at, elf.symbol(table, target), addend))
+            if i + 1 < len(entries):
+                relocs.setdefault("symtab", []).append((i * DMA, elf.symbol("symtab", section), (i + 1) * DMA))
+            data += d
+        elf.set(section, data)
+        for table in ("symtab", "symtab.io.NetworkInput", "symtab.io.NetworkOutput"):
+            name = "rela.%s.%s" % (section, table)
+            if table in relocs and name not in elf.index:
+                elf.add_rela(name, table, section)
+            if name in elf.index:
+                elf.set(name, b"".join(struct.pack("<QQq", at, symbol << 32, addend)
+                                       for at, symbol, addend in sorted(relocs.pop(table, []))))
+        if relocs:
+            raise ValueError("%s: the template has no relocation section for %s" % (section, list(relocs)))
+
+    # barrier counts, from the masks of every task and transfer
+    producers, consumers = [0] * nbar, [0] * nbar
+    for entries in lists.values():
+        for _, wait, post, _ in entries:
+            if wait is not None:
+                consumers[wait] += 1
+            if post is not None:
+                producers[post] += 1
+    for task in range(ntasks):
+        consumers[1 + task] += 1
+        producers[2 + task] += 1
+    managed = bytearray()
+    for b in range(nbar):
+        following = b + PHYSICAL_BARRIERS if b + PHYSICAL_BARRIERS < nbar else 0xFFFFFFFF
+        physical, slot = b % PHYSICAL_BARRIERS, b // PHYSICAL_BARRIERS
+        managed += struct.pack("<IHHHxxIII", following, producers[b], consumers[b], physical, 0, 0, 0)
+        word = producers[b] | consumers[b] << 16
+        if b == final:  # the host waits for it
+            word = (producers[b] | FINAL_FLAG) | (consumers[b] + 1) << 16
+        struct.pack_into("<I", constant, TILE_FIFO_BARRIERS + 4 * (SLOTS * physical + slot), word)
+
+    elf.set("buffer.Constant.0.constant", constant)
+    elf.set("program.managedBarrier", managed)
+    elf.set(INV + ".0.0", invariants)
+    elf.set(VAR + ".0.0", variants)
+    mapped = elf.section("program.mapped_inference")
+    struct.pack_into("<I", mapped, 4, final)
+    struct.pack_into("<I", mapped, 0x50, nbar)
+    elf.resize("buffer.CMX_NN.0", end)
+    return elf.bytes()
+
+
 def run(skeleton, h, w, layouts, specs, relays=True, layout=None):
     """The blob running the blocks `specs` one after another on an input of height h and width w. Each is a dict with
     `template`, `qs` (three conv quantization dicts), `out_scale`, and for a block with a convolution shortcut `short` (its
@@ -620,17 +718,7 @@ def run(skeleton, h, w, layouts, specs, relays=True, layout=None):
     constant_symbol = ("symtab", "buffer.Constant.0.constant")
     # DMA lists. Each entry: (descriptor, {field offset: value}, wait barrier or None, posted barrier or None, relocations)
     def entry(kind, width=None, src=None, dst=None, wait=None, post=None, relocs=()):
-        d = bytearray(protos[kind])
-        if width is not None:
-            struct.pack_into("<Q", d, 24, width | width << 32)
-        if src is not None:
-            struct.pack_into("<Q", d, 40, src)
-        if dst is not None:
-            struct.pack_into("<Q", d, 48, dst)
-        if kind != "fifo":
-            mask = lambda b: 0 if b is None else 1 << b % PHYSICAL_BARRIERS  # noqa: E731
-            struct.pack_into("<QQ", d, 64, mask(post), mask(wait))
-        return d, wait, post, relocs
+        return make_entry(protos[kind], kind == "fifo", width, src, dst, wait, post, relocs)
 
     def load(x):
         if x.source == "input":
@@ -661,57 +749,95 @@ def run(skeleton, h, w, layouts, specs, relays=True, layout=None):
              + [entry("output", names[-1]["o3"].size, CMX + names[-1]["o3"].addr, 0, ntasks + 1, final,
                       ((48, "symtab.io.NetworkOutput", "io.NetworkOutput.0", 0),))]}
 
-    for section, entries in lists.items():
-        data, relocs = bytearray(), {}
-        for i, (d, _, _, refs) in enumerate(entries):
-            d = bytearray(d)
-            struct.pack_into("<Q", d, 0, 0)
-            # set by the compiler on the head of each list and on the DPU FIFO write, nowhere else
-            regs.set("task.dma.", d, "dma_cfg_fields.dma_cfg_fields_ord", int(i == 0 or (section == "task.dma.0.0" and i == 4)))
-            for at, table, target, addend in refs:
-                struct.pack_into("<Q", d, at, 0)
-                relocs.setdefault(table, []).append((i * DMA + at, elf.symbol(table, target), addend))
-            if i + 1 < len(entries):
-                relocs.setdefault("symtab", []).append((i * DMA, elf.symbol("symtab", section), (i + 1) * DMA))
-            data += d
-        elf.set(section, data)
-        for table in ("symtab", "symtab.io.NetworkInput", "symtab.io.NetworkOutput"):
-            name = "rela.%s.%s" % (section, table)
-            if table in relocs and name not in elf.index:
-                elf.add_rela(name, table, section)
-            if name in elf.index:
-                elf.set(name, b"".join(struct.pack("<QQq", at, symbol << 32, addend)
-                                       for at, symbol, addend in sorted(relocs.pop(table, []))))
-        if relocs:
-            raise ValueError("%s: the template has no relocation section for %s" % (section, list(relocs)))
+    return finish(elf, regs, lists, ntasks, nbar, constant, invariants, variants, end)
 
-    # barrier counts, from the masks of every task and transfer
-    producers, consumers = [0] * nbar, [0] * nbar
-    for entries in lists.values():
-        for _, wait, post, _ in entries:
-            if wait is not None:
-                consumers[wait] += 1
-            if post is not None:
-                producers[post] += 1
-    for task in range(ntasks):
-        consumers[1 + task] += 1
-        producers[2 + task] += 1
-    managed = bytearray()
-    for b in range(nbar):
-        following = b + PHYSICAL_BARRIERS if b + PHYSICAL_BARRIERS < nbar else 0xFFFFFFFF
-        physical, slot = b % PHYSICAL_BARRIERS, b // PHYSICAL_BARRIERS
-        managed += struct.pack("<IHHHxxIII", following, producers[b], consumers[b], physical, 0, 0, 0)
-        word = producers[b] | consumers[b] << 16
-        if b == final:  # the host waits for it
-            word = (producers[b] | FINAL_FLAG) | (consumers[b] + 1) << 16
-        struct.pack_into("<I", constant, TILE_FIFO_BARRIERS + 4 * (SLOTS * physical + slot), word)
 
-    elf.set("buffer.Constant.0.constant", constant)
-    elf.set("program.managedBarrier", managed)
-    elf.set(INV + ".0.0", invariants)
-    elf.set(VAR + ".0.0", variants)
-    mapped = elf.section("program.mapped_inference")
-    struct.pack_into("<I", mapped, 4, final)
-    struct.pack_into("<I", mapped, 0x50, nbar)
-    elf.resize("buffer.CMX_NN.0", end)
-    return elf.bytes()
+def linear(template, S, layouts, q):
+    """The blob of one int8 linear layer on S tokens whose weights are streamed through on-chip memory (linear_block.py):
+    one task per chunk of the template's output channels, weights double-buffered and loaded on both DMA lists, each
+    chunk's output written to its columns of the network output. `q`: weights [N, K, 1, 1] int8, w_scale [N], bias [N] or
+    None, x_scale, x_zp, y_scale, y_zp."""
+    t = LB.Template(template, layouts)
+    K, c = t.K, t.c
+    N_ = q["weights"].shape[0]
+    LB.check_shape(S, K, N_)
+    if q["weights"].shape[1] != K or N_ % c:
+        raise ValueError("the template's chunk of %d channels does not divide %d, or K is not %d" % (c, N_, K))
+    n = N_ // c
+    if n > MAX_TASKS:
+        raise ValueError("%d tasks: one descriptor load holds %d" % (n, MAX_TASKS))
+    nbar = n + 3
+    final = nbar - 1
+    regs = Registers(layouts)
+    elf = Elf(open(template, "rb").read())
+    reshape_linear(elf, (t.S, K, t.N), (S, K, N_))
+
+    def descriptor(section, index):
+        return bytearray(elf.section(section)[index * DMA:(index + 1) * DMA])
+
+    protos = {"fifo": descriptor("task.dma.0.0", 0), "inv": descriptor("task.dma.0.0", 1),
+              "var": descriptor("task.dma.0.0", 2), "start": descriptor("task.dma.0.0", 3),
+              "doorbell": descriptor("task.dma.0.0", 4)}
+    protos.update({k: descriptor(*v) for k, v in t.dmas.items()})
+    # on-chip: the input, two weight buffers and two output buffers
+    wbytes = N.weight_bytes(K, c, 1)
+    at, place = HEAP, {}
+    for name, size in (("in", S * K), ("w0", wbytes), ("w1", wbytes), ("o0", S * c), ("o1", S * c)):
+        place[name] = at
+        at += -(-size // 256) * 256
+    end = at
+    if end > MAX_END:
+        raise ValueError("needs on-chip memory up to 0x%x" % end)
+    variants_at, invariants_at = VAR_END - VAR_BYTES * n, INV_END - INV_BYTES * n
+    constant = bytearray(TILE_FIFO_BARRIERS + BARRIER_TABLE)
+    struct.pack_into("<I", constant, 0, variants_at >> 5)
+    invariants, variants, weight_at = bytearray(), bytearray(), []
+    post = (int(q["x_zp"]), int(q["y_zp"]))
+    for i in range(n):
+        p = {"in": place["in"], "out": place["o%d" % (i % 2)], "w": place["w%d" % (i % 2)]}
+        inv, var = bytearray(t.inv), bytearray(t.var)
+        for (section, _), fields in LB.values(S, K, c, p, post).items():
+            for key, value in fields.items():
+                regs.set(section, inv if section == INV else var, key, value)
+        position(regs, inv, var, i, n)
+        invariants += inv
+        variants += var
+        constant += bytes(-len(constant) % 64)
+        weight_at.append(len(constant))
+        constant += t.weight_block(q, i * c, (i + 1) * c, p["w"])
+
+    def entry(kind, wait=None, post_=None, relocs=(), src=0, dst=0, widths=None, rows=None):
+        d, w_, p_, r_ = make_entry(protos[kind], kind == "fifo", None, src, dst, wait, post_, relocs)
+        if widths:
+            for key, value in (("dma_width.dma_width_src", widths[0]), ("dma_width.dma_width_dst", widths[1]),
+                               ("dma_remote_width_fetch.dma_remote_width_fetch", widths[0])):
+                regs.set("task.dma.", d, key, value)
+        if rows:  # rows of `widths[1]` bytes, `rows[1]` apart, at the destination
+            for key, value in (("dma_cfg_fields.dma_cfg_fields_num_dim", 1), ("dma_dim_size.dma_dim_size_dst_1", rows[0] - 1),
+                               ("dma_list_size.dma_list_size_dst", rows[0] - 1), ("dma_stride_dst_1.dma_stride_dst_1", rows[1])):
+                regs.set("task.dma.", d, key, value)
+        return d, w_, p_, r_
+
+    constant_symbol = ("symtab", "buffer.Constant.0.constant")
+    config = [(bytearray(protos["fifo"]), None, None, ((40, *constant_symbol, TILE_FIFO_BARRIERS),)),
+              make_entry(protos["inv"], False, INV_BYTES * n, 0, CMX + invariants_at, relocs=((40, "symtab", INV + ".0.0", 0),)),
+              make_entry(protos["var"], False, VAR_BYTES * n, 0, CMX + variants_at, relocs=((40, "symtab", VAR + ".0.0", 0),)),
+              make_entry(protos["start"], post=0, relocs=((40, "symtab", "buffer.DDR.0", 0), (48, "symtab", "buffer.DDR.0", 0))),
+              make_entry(protos["doorbell"], wait=0, relocs=((40, *constant_symbol, 0),))]
+
+    def load(i):
+        # chunk i's buffer is free once task i - 2 is done; the first chunk heads list 1.0 and waits for the start
+        wait = 0 if i == 0 else None if i == 1 else i
+        return entry("const", wait, 1 + i, ((40, "symtab", "buffer.Constant.0.constant", weight_at[i]),),
+                     dst=CMX + place["w%d" % (i % 2)], widths=(wbytes, wbytes))
+
+    inputs = [entry("inp", None, 1, ((40, "symtab.io.NetworkInput", "io.NetworkInput.0", 0),), dst=CMX + place["in"],
+                    widths=(S * K, S * K))]
+    # chunk i's output goes once task i is done, and frees its buffer for task i + 2
+    outputs = [entry("output", 2 + i, 3 + i if i + 2 < n else final,
+                     ((48, "symtab.io.NetworkOutput", "io.NetworkOutput.0", i * c),), src=CMX + place["o%d" % (i % 2)],
+                     widths=(S * c, c), rows=(S, N_) if S > 1 else None) for i in range(n)]
+    lists = {"task.dma.0.0": config + inputs + [load(i) for i in range(1, n, 2)],
+             "task.dma.1.0": [load(i) for i in range(0, n, 2)], "task.dma.0.1": outputs}
+    return finish(elf, regs, lists, n, nbar, constant, invariants, variants, end)
+
