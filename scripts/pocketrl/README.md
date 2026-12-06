@@ -15,6 +15,7 @@ OpenVINO on an Intel Arc GPU, ...).
 | `loss.policy_loss`: clipped token surrogate, `min(exp(logp - rollout), 2)` correction, `/ (rollouts * max_new_tokens)` | inside the step graph (correction detached) |
 | `ActGRA` forward/backward hooks: `P = dYᵀ (X Qᵀ)` | step graph: `dL/dY` from `build_backward`, then two small MatMuls. The dense `dW` is pruned and never computed |
 | row-wise Adam, betas (0.9, 0.95), global-norm clip | step graph |
+| logged loss: ratio form at ratio 1, `-Σ A·corr·mask / N` | step output `loss` (the gradient comes from the equivalent log-prob form) |
 | lift: `W += -lr·sqrt(d_in/r)·normalized @ Q` | step graph |
 | refit every `refresh` steps: activation sketch, QR, sign fix, jitter, momentum transport | host (`ActGRATrainer.calibrate`) on activations the forward graph reports |
 | norm scales / biases: AdamW; embedding and `lm_head` frozen | same |
@@ -78,3 +79,11 @@ Checked against PyTorch: on a random-init 2-layer Qwen2 exported by
 `export_hf.py --tiny-qwen2`, the step graph's loss and the gradients of all 25
 trainable tensors (14 projected Linears, 11 biases/norm scales) match
 `torch.autograd` to a relative error of 8e-7.
+
+On an Intel Arc B60 (OpenVINO GPU, `INFERENCE_PRECISION_HINT=f32`), the
+Qwen2.5-0.5B step graph (fp32, B=2, T=256, rank 128, `lm_head` frozen) builds
+in 15 s and compiles in 23 s. A warm update takes 7.8 s and uses 7.8 GB of
+device memory, which is slower than ORT on the CPU (6.3 s) and not yet
+profiled. Its per-layer `P` matches an FP32 torch-xpu run of PocketRL's
+ActGRA hook math to a median relative error of 8e-5, and `grad_norm` matches
+to 2e-5.

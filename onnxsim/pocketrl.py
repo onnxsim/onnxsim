@@ -500,6 +500,10 @@ def build_policy_step(
     (``[B, 1]``), and the ``[1]``-shaped scalars ``normalizer``, ``lr``,
     ``bias_correction1`` (``1 - beta1^t``) and ``bias_correction2``.
     Outputs: the next state, ``loss``, ``grad_norm`` and ``logprobs``.
+    ``loss`` is reported the way PocketRL's ``policy_loss`` reports it (the
+    clipped ratio surrogate at ratio 1, ``-sum(adv * corr * mask) / N``); the
+    gradient is taken of the log-prob form ``-sum(adv * corr * mask * logp) / N``,
+    which has the same gradient.
     """
     if method not in ("actgra", "dense"):
         raise ValueError("method must be 'actgra' or 'dense'")
@@ -608,8 +612,17 @@ def build_policy_step(
     weighted = b.mul(logprobs, weight)
     total = b.op("ReduceSum", [weighted], "total", keepdims=1)  # [1, 1]
     total = b.op("Reshape", [total, _i64(b, [1])], "total_1")
-    loss = b.op("Div", [b.op("Neg", [total], "neg_total"), normalizer], "loss")
+    # The differentiated objective: -sum(adv * corr * mask * logp) / N.
+    surrogate = b.op(
+        "Div", [b.op("Neg", [total], "neg_total"), normalizer], "surrogate"
+    )
     loss_nodes = b.nodes[loss_nodes_start:]
+    # The reported loss, in PocketRL's ratio form: its clipped surrogate at
+    # ratio = exp(logp - stopgrad(logp)) = 1 is -sum(adv * corr * mask) / N.
+    # Same gradient as ``surrogate``, and comparable with PocketRL's logs.
+    ratio_total = b.op("ReduceSum", [weight], "ratio_total", keepdims=1)
+    ratio_total = b.op("Reshape", [ratio_total, _i64(b, [1])], "ratio_total_1")
+    loss = b.op("Div", [b.op("Neg", [ratio_total], "neg_ratio"), normalizer], "loss")
 
     # --- Backward ----------------------------------------------------------
     # Differentiate only nodes downstream of a trainable parameter: a Gather
@@ -643,7 +656,7 @@ def build_policy_step(
             normalizer: ((1,), onnx.TensorProto.FLOAT),
             **{t: (tuple(inits[t].dims), onnx.TensorProto.FLOAT) for t in trainable},
         },
-        outputs=[(loss, (1,))],
+        outputs=[(surrogate, (1,))],
         weights=False,
     )
     for name, shape in _shape_map(tmp).items():
@@ -656,7 +669,7 @@ def build_policy_step(
     else:
         targets = list(trainable)
     grads = graph_grad.build_backward(
-        b, slice_nodes, all_shapes, {loss: seed}, targets, rules=_gradient_rules()
+        b, slice_nodes, all_shapes, {surrogate: seed}, targets, rules=_gradient_rules()
     )
 
     # Gradients in the layout the optimizer consumes.
@@ -1278,7 +1291,19 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         max_grad_norm=args.max_grad_norm,
         simplify=True if args.simplify else None,
     )
-    onnx.save(step.model, args.output, save_as_external_data=args.external_data)
+    if args.external_data:
+        # Name the data file after the model, not a random UUID.
+        location = os.path.basename(args.output) + ".data"
+        data_path = os.path.join(
+            os.path.dirname(os.path.abspath(args.output)), location
+        )
+        if os.path.exists(data_path):
+            os.remove(data_path)  # onnx appends to an existing data file
+        onnx.save(
+            step.model, args.output, save_as_external_data=True, location=location
+        )
+    else:
+        onnx.save(step.model, args.output)
     print(
         f"wrote {args.output}: {len(step.projected)} projected weights, {len(step.small)} small params, "
         f"{len(step.model.graph.node)} nodes"

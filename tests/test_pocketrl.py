@@ -16,7 +16,7 @@ ort = pytest.importorskip("onnxruntime")
 V, T, B, D, H = 11, 6, 4, 8, 16
 
 
-def _model(seed: int = 0) -> onnx.ModelProto:
+def _model(seed: int = 0, hidden: int = H) -> onnx.ModelProto:
     """A minimal causal-LM-shaped graph: tokens -> embedding -> LN -> MLP -> lm_head."""
     model = parser.parse_model(
         f"""
@@ -37,8 +37,10 @@ def _model(seed: int = 0) -> onnx.ModelProto:
         "wte": rng.standard_normal((V, D)).astype(np.float32),
         "ln_scale": (1 + 0.1 * rng.standard_normal(D)).astype(np.float32),
         "ln_bias": (0.1 * rng.standard_normal(D)).astype(np.float32),
-        "w_up": (rng.standard_normal((D, H)) / math.sqrt(D)).astype(np.float32),
-        "w_down": (rng.standard_normal((H, D)) / math.sqrt(H)).astype(np.float32),
+        "w_up": (rng.standard_normal((D, hidden)) / math.sqrt(D)).astype(np.float32),
+        "w_down": (rng.standard_normal((hidden, D)) / math.sqrt(hidden)).astype(
+            np.float32
+        ),
         "lm_head": (rng.standard_normal((D, V)) / math.sqrt(D)).astype(np.float32),
     }
     model.graph.initializer.extend(
@@ -135,6 +137,8 @@ def test_dense_gradient_matches_finite_differences():
     rollout = out["logprobs"]
     out, _ = run(rollout)
     _, _, mask, adv = _batch()
+    # Reported in PocketRL's ratio form (ratio = 1, correction = 1 here).
+    np.testing.assert_allclose(out["loss"], [-(adv * mask).sum() / 8.0], rtol=1e-6)
 
     def loss(state):
         o, _ = run(rollout, state=state)
@@ -457,3 +461,40 @@ def test_large_model_path_matches(monkeypatch):
     np.testing.assert_allclose(
         big_logits, small.forward(_batch()[0])["logits"], rtol=1e-6, atol=1e-6
     )
+
+
+def test_cli_names_external_data_after_output(tmp_path):
+    model_path = tmp_path / "fwd.onnx"
+    # Trained weights are step-graph inputs; only frozen ones are initializers.
+    # A frozen w_up of 8x64 floats is above onnx's 1 KiB external-data threshold.
+    onnx.save(_model(hidden=64), str(model_path))
+    out = tmp_path / "step.onnx"
+    for _ in range(2):  # a second run replaces the data file, not appends
+        pocketrl.main(
+            [
+                str(model_path),
+                "-o",
+                str(out),
+                "--batch",
+                str(B),
+                "--seq",
+                str(T),
+                "--rank",
+                "4",
+                "--frozen",
+                "lm_head",
+                "--frozen",
+                "w_up",
+                "--external-data",
+            ]
+        )
+    assert sorted(p.name for p in tmp_path.iterdir()) == [
+        "fwd.onnx",
+        "step.onnx",
+        "step.onnx.data",
+    ]
+    onnx.checker.check_model(str(out))
+    step = onnx.load(str(out), load_external_data=False)
+    w_up = next(t for t in step.graph.initializer if t.name == "w_up")
+    assert w_up.data_location == onnx.TensorProto.EXTERNAL
+    assert {e.key: e.value for e in w_up.external_data}["location"] == "step.onnx.data"
