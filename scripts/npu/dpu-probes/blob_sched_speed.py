@@ -6,7 +6,7 @@ shortcut instead (ResNet50's first stages): our single blob, the compiler's sing
 --mlp does the same for runs of int8 transformer MLP blocks (mlp_block.py); --linear times streamed linear layers
 (blob_sched.linear) against the compiler's blob of the same layer.
 
-Usage: NPU_COMPILER_SRC=... python blob_sched_speed.py [--runs | --mlp | --linear [--big]]
+Usage: NPU_COMPILER_SRC=... python blob_sched_speed.py [--runs | --mlp | --linear [--big | --split]]
 """
 import json
 import os
@@ -32,6 +32,7 @@ def build_linear(work):
     import blob_sched as sched
     import blob_sched_linear_verify as LV
     import chain_decode as C
+    import linear_block as LB
     layouts = C.load_layouts(os.environ["NPU_COMPILER_SRC"])
     templates = LV.Templates(work)
     jobs = []
@@ -39,12 +40,15 @@ def build_linear(work):
     shapes = ((4, 3072, 2560), (4, 2560, 4096), (1, 2560, 2560), (4, 2560, 2560), (32, 2560, 2560), (4, 2048, 2048))
     if "--big" in sys.argv:  # past 32 tasks: PLaMo 3's gate/up (2560 -> 20480) among them
         shapes = ((4, 2560, 10240), (4, 2560, 20480), (16, 2560, 20480))
+    if "--split" in sys.argv:  # K cut in two: PLaMo 3's down projection
+        shapes = ((1, 10240, 2560), (4, 10240, 2560), (16, 10240, 2560))
     for n, (S, K, N_) in enumerate(shapes):
         q = LV.quantized(K, N_, 900 + n)
         template = templates.get(K, N_)
         t = time.perf_counter()
         one = os.path.join(work, "lin%d.blob" % n)
-        open(one, "wb").write(sched.linear(template, S, layouts, q))
+        build = sched.linear_split if LB.split_chunk(K, N_) else sched.linear
+        open(one, "wb").write(build(template, S, layouts, q))
         build_ms = 1e3 * (time.perf_counter() - t)
         t = time.perf_counter()
         whole = LV.compile_linear(work, "linwhole%d" % n, S, q)

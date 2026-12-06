@@ -74,3 +74,48 @@ def test_check_pushes():
         S.check_pushes(early, 62, pushes)
     with pytest.raises(AssertionError, match="push is missing"):
         S.check_pushes({"task.dma.1.0": [entry(62, 63)]}, 62, pushes)
+
+
+def test_k_split_rule_and_add_fields():
+    import linear_block as LB
+    import numpy as np
+
+    # the compiler gives a task at most 8192 inputs; past that it cuts K in two (probed 8704 to 12288)
+    assert LB.split_chunk(8192, 1024) is None
+    assert (
+        LB.split_chunk(10240, 2560) == 80
+    )  # PLaMo 3's down projection, as the compiler chunks it
+    assert LB.split_chunk(10240, 1024) == 64
+    assert LB.split_chunk(9216, 1024) == 128
+    with pytest.raises(ValueError):
+        LB.split_chunk(20480, 1024)  # three parts: not done
+    fields = LB.add_values(
+        4, 2560, {"p0": 0x20000, "p1": 0x30000, "out": 0x40000}, 0.6566625833511353, 160
+    )
+    inv = fields[(LB.INV, 0)]
+    # read from the compiler's add of [4, 10240] x [10240, 80] with this output quantization
+    assert (
+        inv["ppe_fp_scale.ppe_fp_scale"] == 0x3FC2ECD2
+        and inv["ppe_cfg.ppe_g8_bias_c"] == 160
+    )
+    assert (
+        inv["ppe_scale_hclamp.ppe_fp_scale_hclamp"] == 0x42BE0000
+        and inv["ppe_scale_lclamp.ppe_fp_scale_lclamp"] == 0xC3200000
+    )
+    assert fields[(LB.VAR, 0)]["weight_size.weight_size"] == 4 * 2560
+    mult, bias = LB.partial_records(
+        {"x_scale": 0.5, "w_scale": np.array([0.25, 0.125]), "bias": np.array([3, -7])},
+        0,
+        2,
+        last=True,
+    )
+    assert mult.tolist() == [0.125, 0.0625] and bias.tolist() == [3.0, -7.0]
+    assert (
+        LB.partial_records(
+            {"x_scale": 0.5, "w_scale": np.array([0.25]), "bias": np.array([3])},
+            0,
+            1,
+            False,
+        )[1][0]
+        == 0
+    )
