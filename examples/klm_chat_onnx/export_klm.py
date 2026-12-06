@@ -10,6 +10,7 @@ Single document per sequence (no <eos> inside the prompt), which is how chat use
 Usage: python export_klm.py <model dir> <output .onnx>
 (<model dir> is a local download of MinimaLabs/KLM-1.6-Chat; see README.md.)
 """
+
 import math
 import sys
 from pathlib import Path
@@ -23,7 +24,9 @@ sys.path.insert(0, str(MODEL_DIR))
 
 from transformers import AutoModelForCausalLM  # noqa: E402
 
-hf = AutoModelForCausalLM.from_pretrained(str(MODEL_DIR), trust_remote_code=True, dtype=torch.float32).eval()
+hf = AutoModelForCausalLM.from_pretrained(
+    str(MODEL_DIR), trust_remote_code=True, dtype=torch.float32
+).eval()
 klm = hf.model
 cfg = hf.config
 CONV = 4
@@ -38,10 +41,16 @@ class Step(torch.nn.Module):
     def __init__(self):
         super().__init__()
         self.m = klm
-        self.att_layers = [i for i in range(cfg.num_hidden_layers) if cfg.is_attention(i)]
-        self.gdn_layers = [i for i in range(cfg.num_hidden_layers) if not cfg.is_attention(i)]
+        self.att_layers = [
+            i for i in range(cfg.num_hidden_layers) if cfg.is_attention(i)
+        ]
+        self.gdn_layers = [
+            i for i in range(cfg.num_hidden_layers) if not cfg.is_attention(i)
+        ]
         mod = sys.modules[type(klm).__module__]
-        freqs, scale = mod.rope_frequencies(*klm.blocks[self.att_layers[0]].mixer.rope_args)
+        freqs, scale = mod.rope_frequencies(
+            *klm.blocks[self.att_layers[0]].mixer.rope_args
+        )
         self.register_buffer("freqs", freqs)
         self.rope_scale = float(scale)
         mem = klm.memory
@@ -63,7 +72,10 @@ class Step(torch.nn.Module):
         prev2 = torch.where(reset | (prev2 == eos), zero, prev2)
         bi = self.lookup(self.bigram_keys, prev1 * v + tok)
         tri = self.lookup(self.trigram_keys, (prev2 * v + prev1) * v + tok)
-        return (mem.bigram_proj(mem.bigram.weight[bi]) + mem.trigram_proj(mem.trigram.weight[tri])).view(1, 1, -1)
+        return (
+            mem.bigram_proj(mem.bigram.weight[bi])
+            + mem.trigram_proj(mem.trigram.weight[tri])
+        ).view(1, 1, -1)
 
     def rope(self, x, position):
         angles = position.float()[:, None] * self.freqs
@@ -94,13 +106,15 @@ class Step(torch.nn.Module):
         inner = g.heads * g.head_dim
         proj = torch.cat([g.q_proj(x), g.k_proj(x), g.v_proj(x)], -1)  # (1,1,3*inner)
         ext = torch.cat([conv, proj], 1)  # (1,4,3*inner), oldest first
-        w = torch.cat([g.q_conv1d.weight, g.k_conv1d.weight, g.v_conv1d.weight], 0).view(3 * inner, CONV)
+        w = torch.cat(
+            [g.q_conv1d.weight, g.k_conv1d.weight, g.v_conv1d.weight], 0
+        ).view(3 * inner, CONV)
         mixed = F.silu((ext[0].transpose(0, 1) * w).sum(-1)).view(1, 1, 3 * inner)
         new_conv = ext[:, 1:]
         q, k, v = mixed.split(inner, -1)
         heads = lambda t: t.view(1, g.heads, g.head_dim)  # noqa: E731
         l2 = lambda t: t * torch.rsqrt((t * t).sum(-1, keepdim=True) + 1e-6)  # noqa: E731
-        q, k, v = l2(heads(q)) * g.head_dim ** -0.5, l2(heads(k)), heads(v)
+        q, k, v = l2(heads(q)) * g.head_dim**-0.5, l2(heads(k)), heads(v)
         decay = g.log_decay(x)[:, 0]  # (1,H,K)
         b = torch.sigmoid(heads(g.b_proj(x)))
         wr = torch.sigmoid(heads(g.w_proj(x)))
@@ -135,13 +149,17 @@ class Step(torch.nn.Module):
             h = rms(mix(queries[2 * i]), block.mixer_norm.weight, eps)
             if block.is_attention:
                 pk, pv = next(st), next(st)
-                out, v_first, k, v = self.attention(block.mixer, h, v_first, position, pk, pv)
+                out, v_first, k, v = self.attention(
+                    block.mixer, h, v_first, position, pk, pv
+                )
                 new_states += [k, v]
             else:
                 s, c = next(st), next(st)
                 out, s, c = self.gdn(block.mixer, h, s, c)
                 new_states += [s, c]
-            ffn = block.ffn(rms(mix(queries[2 * i + 1], out), block.ffn_norm.weight, eps))
+            ffn = block.ffn(
+                rms(mix(queries[2 * i + 1], out), block.ffn_norm.weight, eps)
+            )
             values.append(out + ffn)
             normed.append(rms(out + ffn, None, eps))
         x = rms(mix(queries[-1]), m.norm.weight, eps)
@@ -151,17 +169,26 @@ class Step(torch.nn.Module):
 
 
 step = Step().eval()
-names_in, names_out, init = ["input_id", "position", "history"], ["logits", "history_out"], []
+names_in, names_out, init = (
+    ["input_id", "position", "history"],
+    ["logits", "history_out"],
+    [],
+)
 for i in range(cfg.num_hidden_layers):
     if cfg.is_attention(i):
         names_in += [f"past_k_{i}", f"past_v_{i}"]
         names_out += [f"present_k_{i}", f"present_v_{i}"]
-        init += [torch.zeros(1, cfg.num_key_value_heads, 0, 64), torch.zeros(1, cfg.num_key_value_heads, 0, 64)]
+        init += [
+            torch.zeros(1, cfg.num_key_value_heads, 0, 64),
+            torch.zeros(1, cfg.num_key_value_heads, 0, 64),
+        ]
     else:
         names_in += [f"state_{i}", f"conv_{i}"]
         names_out += [f"state_out_{i}", f"conv_out_{i}"]
-        init += [torch.zeros(1, cfg.gdn_heads, cfg.gdn_head_dim, cfg.gdn_head_dim),
-                 torch.zeros(1, CONV - 1, 3 * cfg.gdn_heads * cfg.gdn_head_dim)]
+        init += [
+            torch.zeros(1, cfg.gdn_heads, cfg.gdn_head_dim, cfg.gdn_head_dim),
+            torch.zeros(1, CONV - 1, 3 * cfg.gdn_heads * cfg.gdn_head_dim),
+        ]
 
 
 def run_steps(ids):
@@ -175,21 +202,41 @@ def run_steps(ids):
 
 # 1) Check the step wrapper against the reference HF forward over a whole chat prompt.
 from tokenizers import Tokenizer  # noqa: E402
+
 tok = Tokenizer.from_file(str(MODEL_DIR / "tokenizer.json"))
 prompt = "<|im_start|>system\n/no_think<|im_end|>\n<|im_start|>user\nExplain why the sky looks blue.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
 ids = tok.encode(prompt).ids
 with torch.no_grad():
     ref = hf(torch.tensor([ids])).logits[0]
     mine, hist, states = run_steps(ids)
-print("tokens", len(ids), "step-vs-HF max abs diff", (ref - mine).abs().max().item(),
-      "argmax match", (ref.argmax(-1) == mine.argmax(-1)).float().mean().item())
+print(
+    "tokens",
+    len(ids),
+    "step-vs-HF max abs diff",
+    (ref - mine).abs().max().item(),
+    "argmax match",
+    (ref.argmax(-1) == mine.argmax(-1)).float().mean().item(),
+)
 
 # 2) Export with a non-empty past so the dynamic KV length is traced generally.
 args = (torch.tensor([[ids[-1]]]), torch.tensor([len(ids)]), hist, *states)
 P = torch.export.Dim("past", min=1, max=32767)
-dyn = (None, None, None, tuple(({2: P} if n.startswith("past") else None) for n in names_in[3:]))
+dyn = (
+    None,
+    None,
+    None,
+    tuple(({2: P} if n.startswith("past") else None) for n in names_in[3:]),
+)
 with torch.no_grad():
-    prog = torch.onnx.export(step, args, input_names=names_in, output_names=names_out,
-                             dynamic_shapes=dyn, dynamo=True, opset_version=21, external_data=False)
+    prog = torch.onnx.export(
+        step,
+        args,
+        input_names=names_in,
+        output_names=names_out,
+        dynamic_shapes=dyn,
+        dynamo=True,
+        opset_version=21,
+        external_data=False,
+    )
 prog.save(str(OUT))
 print("saved", OUT)

@@ -2,6 +2,7 @@
 
 Usage: python run_klm.py <model .onnx> <tokenizer.json> "<question>" [--think] [--temperature 0.7]
 """
+
 import argparse
 import time
 
@@ -36,7 +37,9 @@ def init_state():
         if i.name.startswith("past"):
             st[i.name] = np.zeros((1, 4, 0, 64), np.float32)
         else:
-            st[i.name] = np.zeros([d if isinstance(d, int) else 1 for d in i.shape], np.float32)
+            st[i.name] = np.zeros(
+                [d if isinstance(d, int) else 1 for d in i.shape], np.float32
+            )
     return st
 
 
@@ -45,7 +48,12 @@ state, hist = init_state(), np.zeros((1, 2), np.int64)
 
 def step(t, pos):
     global state, hist
-    feed = {"input_id": np.array([[t]], np.int64), "position": np.array([pos], np.int64), "history": hist, **state}
+    feed = {
+        "input_id": np.array([[t]], np.int64),
+        "position": np.array([pos], np.int64),
+        "history": hist,
+        **state,
+    }
     outs = sess.run(None, feed)
     hist = outs[1]
     state = {n_in: o for n_in, o in zip(in_names[3:], outs[2:])}
@@ -53,8 +61,10 @@ def step(t, pos):
 
 
 flag = "/think" if args.think else "/no_think"
-prompt = (f"<|im_start|>system\n{flag}<|im_end|>\n<|im_start|>user\n{args.prompt}<|im_end|>\n<|im_start|>assistant\n"
-          + ("<think>\n" if args.think else "<think>\n\n</think>\n\n"))
+prompt = (
+    f"<|im_start|>system\n{flag}<|im_end|>\n<|im_start|>user\n{args.prompt}<|im_end|>\n<|im_start|>assistant\n"
+    + ("<think>\n" if args.think else "<think>\n\n</think>\n\n")
+)
 ids = tok.encode(prompt).ids
 rng = np.random.default_rng(args.seed)
 
@@ -87,5 +97,7 @@ for _ in range(args.max_new):
     pos += 1
 t2 = time.time()
 print(tok.decode(out, skip_special_tokens=False))
-print(f"\n[prompt {len(ids)} tok in {t1 - t0:.2f}s | generated {len(out)} tok in {t2 - t1:.2f}s "
-      f"= {len(out) / max(t2 - t1, 1e-9):.1f} tok/s]")
+print(
+    f"\n[prompt {len(ids)} tok in {t1 - t0:.2f}s | generated {len(out)} tok in {t2 - t1:.2f}s "
+    f"= {len(out) / max(t2 - t1, 1e-9):.1f} tok/s]"
+)
