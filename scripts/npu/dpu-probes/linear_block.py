@@ -55,10 +55,11 @@ def check_shape(S, K, N_):
 
 
 def values(S, K, c, p, post):
-    """{(section, 0): fields} of a chunk's task. `p` holds on-chip addresses of "in", "out" and "w"."""
+    """{(section, 0): fields} of a chunk's task. `p` holds on-chip addresses of "in", "out" and "w"; `post` the input and
+    output zero points of a uint8 layer, or None for fp16 activations (whose output fields the template keeps)."""
     x, y = view(S)
     one = T.dpu_values(K, c, 1, y, x, 1, dict(inp=p["in"], mid=p["in"], out=p["out"], w=p["w"]))
-    inv = dict(one[(INV, 1)], **I.post_values(post[0], post[1], False)[(INV, 1)])
+    inv = dict(one[(INV, 1)], **(I.post_values(post[0], post[1], False)[(INV, 1)] if post is not None else {}))
     inv.update({"odu_cfg.mode": 0, "odu_cfg.permutation": 0})
     return {(INV, 0): inv, (VAR, 0): one[(VAR, 1)]}
 
@@ -105,7 +106,12 @@ class Template:
         check_shape(self.S, self.K, self.c)
         self.old = {"in": t["act_offset0.act_offset0"], "out": t["odu_ac_base.ac_base"] << 4,
                     "w": var[0]["weight_start.weight_start"]}
-        post = (t["mpe_cfg.mpe_actbias"], t["ppe_cfg.ppe_g8_bias_c"])
+        # fp16 activations and output (odu dtype 4) with int8 weights, as the compiler builds PLaMo's layers: no zero
+        # points, the weight records' multiplier is the weight scale, and the weights are stored as they are (uint8
+        # layers store them offset by 0x80)
+        self.fp16 = t["odu_cfg.dtype"] == 4
+        self.e = 2 if self.fp16 else 1  # bytes an activation
+        post = None if self.fp16 else (t["mpe_cfg.mpe_actbias"], t["ppe_cfg.ppe_g8_bias_c"])
         for (section, _), fields in values(self.S, self.K, self.c, self.old, post).items():
             have = inv[0] if section == INV else var[0]
             for key, value in fields.items():
@@ -117,16 +123,39 @@ class Template:
         start, _ = sections[VAR + ".0.0"]
         self.var = data[start:start + VAR_BYTES]
         self.block = weight_pieces(data, dec, sections, self.old["w"], N.weight_bytes(self.K, self.c, 1))
-        # the transfers: the input load follows the DPU FIFO write, the weights head list 1.0, the output ends list 0.1
-        self.dmas = {"inp": ("task.dma.0.0", 5), "const": ("task.dma.1.0", 0)}
-        out = [k for k in dec if k[0] == "task.dma.0.1"]
-        self.dmas["output"] = ("task.dma.0.1", max(i for _, i in out))
+        # the transfers, by what they move: the input load (from the graph's input), a weight load (to the task's
+        # weights) and the output (to the graph's output); in a blob of the DPU task alone the input follows the DPU FIFO
+        # write, the weights head list 1.0 and the output ends list 0.1
+        def io(table, at):
+            for name in ("task.dma.0.0", "task.dma.1.0", "task.dma.0.1", "task.dma.1.1"):
+                o = sections.get("rela.%s.%s" % (name, table))
+                if o:
+                    for j in range(o[1] // 24):
+                        r = struct.unpack_from("<Q", data, o[0] + 24 * j)[0]
+                        if r % T.DMA_BYTES == at:
+                            return name, r // T.DMA_BYTES
+            raise ValueError("the template has no transfer of the graph's %s" % table)
+        weights = sorted(k for k, v in dec.items() if k[0].startswith("task.dma.")
+                         and v.get("dma_dst_addr.dma_dst", 0) - T.CMX == self.old["w"])
+        self.dmas = {"inp": io("symtab.io.NetworkInput", 40), "const": weights[0], "output": io("symtab.io.NetworkOutput", 48)}
 
     def weight_block(self, q, lo, hi, at):
         """The weight block of output channels lo..hi of `q` (weights [N, K, 1, 1]), its records pointing at `at`."""
         part = dict(q, weights=q["weights"][lo:hi], w_scale=q["w_scale"][lo:hi],
                     bias=None if q.get("bias") is None else q["bias"][lo:hi])
-        return W.fill_weights(self.block, part, hi - lo, self.K, self.old["w"], at)
+        if not self.fp16:
+            return W.fill_weights(self.block, part, hi - lo, self.K, self.old["w"], at)
+        block, cout, old = bytearray(self.block), hi - lo, self.old["w"]
+        bias = np.zeros(cout, np.float32) if part["bias"] is None else np.asarray(part["bias"], np.float32)
+        for o in range(cout):
+            word = struct.unpack_from("<I", block, 16 * o)[0]
+            if not old <= word < old + len(block):
+                raise ValueError("weight record %d does not point into its block: 0x%x" % (o, word))
+            struct.pack_into("<I", block, 16 * o, word - old + at)
+            block[16 * o + 8:16 * o + 16] = np.float32(part["w_scale"][o]).tobytes() + bias[o].tobytes()
+        raw = np.ascontiguousarray(np.asarray(part["weights"]).reshape(cout, self.K)).astype(np.int8).tobytes()
+        block[256 * (cout // 16):256 * (cout // 16) + len(raw)] = raw
+        return bytes(block)
 
 
 # K split: a layer of more than MAX_K inputs (PLaMo 3's down projection, 10240 -> 2560), which the compiler cuts

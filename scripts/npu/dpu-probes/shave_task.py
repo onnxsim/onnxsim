@@ -51,7 +51,7 @@ def memrefs(elf):
 class ElementwiseTemplate:
     """A one-kernel blob whose invocations each run the kernel on a share of the tokens of [1, S, N] fp16 tensors."""
 
-    def __init__(self, path, layouts):
+    def __init__(self, path, layouts, alone=True):
         self.path = path
         self.elf = B.Elf(open(path, "rb").read())
         dec = C.decode(path, layouts)
@@ -176,7 +176,7 @@ class TokenKernel:
     """The first invocation of a one-kernel blob, whose tensors are either [H, tokens] (per token) or [H, 1] (one row,
     the same for every token, such as RMSNorm's gain): its argument block, records and transfers, for program()."""
 
-    def __init__(self, path, layouts):
+    def __init__(self, path, layouts, alone=True):
         self.path = path
         self.elf = elf = B.Elf(open(path, "rb").read())
         self.layouts = layouts
@@ -198,7 +198,7 @@ class TokenKernel:
         if any(h != self.H for _, h in self.roles):
             raise ValueError("the kernel's tensors are not all [H, tokens] or [H, 1]")
         dec = C.decode(path, layouts)
-        if any(k[0].startswith("task.dpu") for k in dec):
+        if alone and any(k[0].startswith("task.dpu") for k in dec):
             raise ValueError("the template has DPU tasks: give a blob of the kernel alone")
         dma = {k: f for k, f in dec.items() if k[0].startswith("task.dma.")}
         # what each transfer of list 0.0 loads, by its source relocation
@@ -237,10 +237,12 @@ class TokenKernel:
     def record(self, section, index):
         return bytearray(self.elf.section(section)[index * B.DMA:(index + 1) * B.DMA])
 
-    def program(self, S, tile, constants=None):
-        """The blob running the kernel on a tensor [S, H] (one graph input, one output, fp16) in tiles of `tile` tokens,
-        one invocation each, alternately on the two units. `constants` gives the row tensors' values (fp16 arrays of H),
-        in the kernel's order of row tensors; None keeps the template's."""
+    def attach(self, elf, regs, S, tile, x_at, y_at, constant, constants, row_place, wait, post):
+        """Write the kernel's invocations on [S, H] in tiles of `tile` tokens into `elf` (argument blocks, ranges and
+        invocations with their relocations), reading the tensor at on-chip `x_at` and writing `y_at`; the row tensors'
+        values (`constants`) are appended to `constant` and go to on-chip `row_place`[i]. Every invocation waits for
+        barrier `wait` and signals `post`. Returns the transfers to add (descriptor loads, doorbells, row loads), the
+        doorbell words ({offset in the constant buffer: word}) and the invocations' barrier uses for finish()."""
         import numpy as np
 
         H = self.H
@@ -250,24 +252,11 @@ class TokenKernel:
         per_unit = [list(range(u, tiles, UNITS)) for u in range(UNITS)]
         if max(len(p) for p in per_unit) > MAX_INVOCATIONS:
             raise ValueError("more than %d invocations on a unit" % MAX_INVOCATIONS)
-        regs = B.Registers(self.layouts)
-        elf = B.Elf(open(self.path, "rb").read())
-        # on chip: the input, the output, the row tensors
-        size, row = S * H * 2, H * 2
-        at, place = T.HEAP, {}
-        nrows = sum(r == "row" for r, _ in self.roles)
-        for name, n in [("out", size), ("in", size)] + [("row%d" % i, row) for i in range(nrows)]:
-            place[name] = at
-            at += -(-n // 0x800) * 0x800
-        end = at
-        if end > T.MAX_END:
-            raise ValueError("needs on-chip memory up to 0x%x" % end)
-        # argument blocks: one per tile
-        params, prelocs = bytearray(), []
+        row = H * 2
         per_token = [i for i, (r, _) in enumerate(self.roles) if r == "tokens"]
         if len(per_token) != 2:
             raise ValueError("only kernels of one input and one output of [H, tokens] are built")
-        blocks = {}
+        params, prelocs, blocks = bytearray(), [], {}
         for t in range(tiles):
             base = len(params)
             blocks[t] = base
@@ -276,13 +265,11 @@ class TokenKernel:
             for i, (m, (da, sa)) in enumerate(sorted(self.refs.items())):
                 rank = struct.unpack_from("<I", b, m + 12)[0]
                 if self.roles[i][0] == "tokens":
-                    which = "in" if i == per_token[0] else "out"
-                    struct.pack_into("<I", b, m, T.CMX + place[which] + t * tile * row)
-                    dims = (H, tile) + (1,) * (rank - 2)
-                    struct.pack_into("<%dI" % rank, b, da, *dims)
+                    struct.pack_into("<I", b, m, T.CMX + (x_at if i == per_token[0] else y_at) + t * tile * row)
+                    struct.pack_into("<%dI" % rank, b, da, *((H, tile) + (1,) * (rank - 2)))
                     struct.pack_into("<%dQ" % rank, b, sa, *([16, 16 * H] + [16 * H * tile] * (rank - 2)))
                 else:
-                    struct.pack_into("<I", b, m, T.CMX + place["row%d" % rows])
+                    struct.pack_into("<I", b, m, T.CMX + row_place[rows])
                     rows += 1
                 prelocs += [(base + m + 16, base + da), (base + m + 20, base + sa)]
             params += b
@@ -292,8 +279,7 @@ class TokenKernel:
         # 64-bit type 0 of the transfers' addresses, which would overwrite the next pointer
         kind = struct.unpack_from("<QQq", self.elf.section("rela.shave.params.symtab"), 0)[1] & 0xFFFFFFFF
         elf.set("rela.shave.params.symtab", b"".join(struct.pack("<QQq", a, symbol << 32 | kind, t) for a, t in prelocs))
-        # ranges and invocations, per unit, right-aligned where the compiler puts them; one range per invocation
-        heads, others, loads = [], [], []
+        heads, others, words = [], [], {}
         for u in range(UNITS):
             n = len(per_unit[u])
             r_at = T.CMX + self.range_end[u] - RANGE_BYTES * n
@@ -306,40 +292,76 @@ class TokenKernel:
                 for key, value in (("range.range", r_at + RANGE_BYTES * j), ("invo_index.invo_index", j),
                                    ("kernel_range_index.kernel_range_index", j),
                                    ("next_aki_wl_addr.next_aki_wl_addr", 0 if j + 1 == n else i_at + INVOCATION_BYTES * (j + 1)),
-                                   ("barriers_wait_mask_lo_act.barriers_wait_mask_lo_act", 1 << 1),
-                                   ("barriers_post_mask_lo_act.barriers_post_mask_lo_act", 1 << 2),
-                                   ("barriers_group_mask_act.group_act", 1), ("barriers_group_mask_act.mask_act", 1 << 1)):
+                                   ("barriers_wait_mask_lo_act.barriers_wait_mask_lo_act", 1 << wait % B.PHYSICAL_BARRIERS),
+                                   ("barriers_post_mask_lo_act.barriers_post_mask_lo_act", 1 << post % B.PHYSICAL_BARRIERS),
+                                   ("barriers_group_mask_act.group_act", 1 << (wait % B.PHYSICAL_BARRIERS) // 8),
+                                   ("barriers_group_mask_act.mask_act", 1 << wait % 8)):
                     regs.set("task.shave.invocation", v, key, value)
                 invs += v
                 irel += [(INVOCATION_BYTES * j + 8, "shave.params", blocks[t]), (INVOCATION_BYTES * j + 16, "shave.data", 0)]
-                others.append((1, 2))
+                others.append((wait, post))
             for name, data, refs in (("task.shave.range.0.%d" % u, ranges, rrel), ("task.shave.invocation.0.%d" % u, invs, irel)):
                 elf.set(name, data)
                 elf.set("rela.%s.symtab" % name, b"".join(struct.pack("<QQq", a, elf.symbol("symtab", sec) << 32, t)
                                                          for a, sec, t in refs))
             heads.append((r_at, len(ranges), i_at, len(invs), u))
-        constant = bytearray(SHAVE_TABLE + B.BARRIER_TABLE)
-        for r_at, _, i_at, _, u in heads:
-            struct.pack_into("<I", constant, DOORBELL_WORD[u], (i_at >> 5) & 0xFFFF)
-        values = list(constants or [])
-        row_at = {}
-        for i in range(nrows):
+            words[DOORBELL_WORD[u]] = (i_at >> 5) & 0xFFFF
+        row_at = []
+        for values in constants:
             constant += bytes(-len(constant) % 64)
-            row_at[i] = len(constant)
-            if values:
-                constant += np.asarray(values[i], np.float16).tobytes()
-            else:
-                raise ValueError("give the row tensors' values")
+            row_at.append(len(constant))
+            constant += np.asarray(values, np.float16).tobytes()
+        if len(row_at) != sum(r == "row" for r, _ in self.roles):
+            raise ValueError("give the values of every row tensor")
         csym = ("symtab", "buffer.Constant.0.constant")
         mk = B.make_entry
-        config = [(self.protos["fifo"], None, None, ((40, *csym, SHAVE_TABLE),), True)]
+        loads = []
         for r_at, rn, i_at, inn, u in reversed(heads):  # unit 1 first, as the compiler has it
-            config += [mk(self.protos["range"], False, rn, 0, r_at, relocs=((40, "symtab", "task.shave.range.0.%d" % u, 0),)) + (False,),
-                       mk(self.protos["invocation"], False, inn, 0, i_at,
-                          relocs=((40, "symtab", "task.shave.invocation.0.%d" % u, 0),)) + (False,)]
-        config += [mk(self.protos["start"], post=0, relocs=((40, "symtab", "buffer.DDR.0", 0), (48, "symtab", "buffer.DDR.0", 0))) + (False,),
-                   mk(self.protos["doorbell"], False, None, 0, DOORBELL[0], wait=0, relocs=((40, *csym, DOORBELL_WORD[0]),)) + (True,),
-                   mk(self.protos["doorbell"], False, None, 0, DOORBELL[1], relocs=((40, *csym, DOORBELL_WORD[1]),)) + (False,)]
+            loads += [mk(self.protos["range"], False, rn, 0, r_at, relocs=((40, "symtab", "task.shave.range.0.%d" % u, 0),)) + (False,),
+                      mk(self.protos["invocation"], False, inn, 0, i_at,
+                         relocs=((40, "symtab", "task.shave.invocation.0.%d" % u, 0),)) + (False,)]
+        doorbells = [mk(self.protos["doorbell"], False, None, 0, DOORBELL[u], relocs=((40, *csym, DOORBELL_WORD[u]),)) + (False,)
+                     for u in range(UNITS)]
+
+        def widths(d, n):
+            for key in ("dma_width.dma_width_src", "dma_width.dma_width_dst", "dma_remote_width_fetch.dma_remote_width_fetch"):
+                regs.set("task.dma.", d, key, n)
+            return d
+
+        row_loads = [mk(widths(bytearray(self.protos["const"]), row), False, None, 0, T.CMX + row_place[i], None, wait,
+                        ((40, *csym, row_at[i]),)) + (False,) for i in range(len(row_at))]
+        return dict(loads=loads, doorbells=doorbells, row_loads=row_loads, words=words, others=others)
+
+    def program(self, S, tile, constants=None):
+        """The blob running the kernel on a tensor [S, H] (one graph input, one output, fp16) in tiles of `tile` tokens,
+        one invocation each, alternately on the two units. `constants` gives the row tensors' values (fp16 arrays of H),
+        in the kernel's order of row tensors."""
+        H = self.H
+        regs = B.Registers(self.layouts)
+        elf = B.Elf(open(self.path, "rb").read())
+        size, row = S * H * 2, H * 2
+        at, place = T.HEAP, {}
+        nrows = sum(r == "row" for r, _ in self.roles)
+        for name, n in [("out", size), ("in", size)] + [("row%d" % i, row) for i in range(nrows)]:
+            place[name] = at
+            at += -(-n // 0x800) * 0x800
+        end = at
+        if end > T.MAX_END:
+            raise ValueError("needs on-chip memory up to 0x%x" % end)
+        constant = bytearray(SHAVE_TABLE + B.BARRIER_TABLE)
+        # barriers: 0 the start, 1 the loads, 2 the invocations, 3 the output (final)
+        parts = self.attach(elf, regs, S, tile, place["in"], place["out"], constant, list(constants or []),
+                            [place["row%d" % i] for i in range(nrows)], 1, 2)
+        for at_, word in parts["words"].items():
+            struct.pack_into("<I", constant, at_, word)
+        csym = ("symtab", "buffer.Constant.0.constant")
+        mk = B.make_entry
+        config = [(self.protos["fifo"], None, None, ((40, *csym, SHAVE_TABLE),), True)] + parts["loads"]
+        config += [mk(self.protos["start"], post=0, relocs=((40, "symtab", "buffer.DDR.0", 0), (48, "symtab", "buffer.DDR.0", 0))) + (False,)]
+        door = parts["doorbells"]
+        d0 = bytearray(door[0][0])
+        struct.pack_into("<QQ", d0, 64, 0, 1)  # the first doorbell waits for the start
+        config += [(d0, 0, None, door[0][3], True), door[1]]
 
         def widths(d, n):
             for key in ("dma_width.dma_width_src", "dma_width.dma_width_dst", "dma_remote_width_fetch.dma_remote_width_fetch"):
@@ -348,14 +370,19 @@ class TokenKernel:
 
         loads = [mk(widths(bytearray(self.protos["input"]), size), False, None, 0, T.CMX + place["in"], None, 1,
                     ((40, "symtab.io.NetworkInput", "io.NetworkInput.0", 0),)) + (False,)]
-        loads += [mk(widths(bytearray(self.protos["const"]), row), False, None, 0, T.CMX + place["row%d" % i], None, 1,
-                     ((40, *csym, row_at[i]),)) + (False,) for i in range(nrows)]
+        loads += [mk(bytearray(r[0]), False, None, None, None, None, 1, r[3]) + (False,) for r in parts["row_loads"]]
         store = mk(widths(bytearray(self.protos["output"]), size), False, None, T.CMX + place["out"], 0, 2, 3,
                    ((48, "symtab.io.NetworkOutput", "io.NetworkOutput.0", 0),)) + (True,)
         lists = {"task.dma.0.0": config + loads, "task.dma.0.1": [store], "task.dma.1.0": [], "task.dma.1.1": []}
-        # work items: one per list that has transfers
+        self.set_work_items(elf, regs, lists)
+        reshape_tokens16(elf, self.template_tokens(), (S, H))
+        return B.finish(elf, regs, lists, 0, 4, constant, b"", b"", end, table_at=SHAVE_TABLE, others=parts["others"])
+
+    def set_work_items(self, elf, regs, lists):
+        """One work item per list that has transfers, and mapped_inference's counts and engine masks to match; the
+        relocation sections of lists left empty are emptied."""
         wi, wrel = bytearray(), []
-        used = [n for n in ("task.dma.0.0", "task.dma.1.0", "task.dma.0.1", "task.dma.1.1") if lists[n]]
+        used = [n for n in ("task.dma.0.0", "task.dma.1.0", "task.dma.0.1", "task.dma.1.1") if lists.get(n)]
         for k, name in enumerate(used):
             wrel.append((64 * k, name))
             wi += self.work_items[name]
@@ -367,13 +394,13 @@ class TokenKernel:
                            ("MMI_dma_from_ddr_used.MMI_dma_from_ddr_used", sum(1 << int(n[9]) for n in used if n[-1] == "0")),
                            ("MMI_dma_from_cmx_used.MMI_dma_from_cmx_used", sum(1 << int(n[9]) for n in used if n[-1] == "1"))):
             regs.set("program.mapped_inference", mi, key, value)
-        for name in ("task.dma.1.0", "task.dma.1.1"):
+        for name in ("task.dma.0.0", "task.dma.1.0", "task.dma.0.1", "task.dma.1.1"):
+            if lists.get(name):
+                continue
+            lists[name] = []
             for table in ("symtab", "symtab.io.NetworkInput", "symtab.io.NetworkOutput"):
                 if "rela.%s.%s" % (name, table) in elf.index:
                     elf.set("rela.%s.%s" % (name, table), b"")
-        reshape_tokens16(elf, self.template_tokens(), (S, H))
-        return B.finish(elf, regs, {k: v for k, v in lists.items() if v} | {n: [] for n in lists if not lists[n]}, 0, 4,
-                        constant, b"", b"", end, table_at=SHAVE_TABLE, others=others)
 
     def template_tokens(self):
         """(S, H) of the template graph's input."""
