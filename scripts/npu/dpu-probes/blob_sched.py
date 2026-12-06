@@ -29,8 +29,10 @@ that slot of the table. Two things keep a use apart from the one before. A load 
 one it posts. And list 0.1, whose output would otherwise look at its barrier from the very start, first walks through the
 program in empty transfers, each waiting for a barrier and posting the next, as the compiler does. barrier_check.py checks
 the result.
-At most 32 tasks (what one descriptor load holds on chip; the compiler alternates and refills past that): seven identity
-blocks chained, six separate.
+Block and MLP programs: at most 32 tasks (one region of the descriptor ring), seven identity blocks chained, six separate.
+linear() goes past that as the compiler does: descriptors in a ring of two 32-task regions (the first two batches loaded at
+the start, each later one reloaded into its region REFILL_AHEAD tasks before it runs), and barriers past the 64 the first
+FIFO write holds pushed into the barrier FIFO half a round at a time (check_pushes() checks nothing touches them before).
 
 Scope: as block_retarget.py and down_block.py, each block reading what the one before writes, with its output quantization
 (zero point 0) as input quantization; identity blocks need height x width a multiple of 16 as block_retarget.py does.
@@ -64,6 +66,13 @@ MAX_TASKS = 32
 WINDOW = 8  # how many barriers below its own a load may wait, and the step of the relays
 TILE_FIFO_BARRIERS = 64  # where the barrier table starts in the constant buffer
 BARRIER_TABLE = PHYSICAL_BARRIERS * SLOTS * 4
+# Past 32 tasks: a ring of 64 descriptor slots in two regions of 32 (A, then B), as the compiler lays them out; region A
+# is where up to 32 tasks have always gone. Invariants: A at 0x3C00, B right after it; variants: A at 0xB000, B at 0xE800.
+REGION = 32
+INV_RING, VAR_RING, VAR_B = INV_END - INV_BYTES * REGION, VAR_END - VAR_BYTES * REGION, 0xE800
+FIFO_REGISTER, FIFO_ROW = 0x2F010000, 0x20  # the barrier FIFO: one row per physical barrier, written 4 words (slots) at a time
+PUSH_BYTES = 8 * SLOTS * 4  # one push: the next 4 slots of 8 physical barriers
+REFILL_AHEAD = 16  # a reload of a batch's descriptors lands before the task this many before the batch starts
 SHT_RELA, SHF_INFO_LINK = 4, 0x40
 FINAL_FLAG = 0x100  # in the final barrier's producer count, in the table only
 
@@ -221,12 +230,26 @@ class Registers:
         record[offset:offset + size] = word.to_bytes(size, "little")
 
 
+def descriptor_slots(ntasks):
+    """On-chip (invariant, variant) offsets of every task's descriptors. Tasks go in batches of 32, alternately to regions
+    A and B of the ring; a batch of fewer than 32 sits at the end of its region (so up to 32 tasks end at INV_END and
+    VAR_END, as they always have; the compiler places 129 tasks so too)."""
+    out = []
+    for task in range(ntasks):
+        batch = task // REGION
+        size = min(REGION, ntasks - REGION * batch)
+        slot = REGION - size + task % REGION
+        region = batch % 2
+        out.append((INV_RING + INV_BYTES * (REGION * region + slot), VAR_RING + VAR_BYTES * slot + (VAR_B - VAR_RING) * region))
+    return out
+
+
 def position(regs, inv, var, task, ntasks):
     """Set everything in task `task`'s descriptors that depends on its place among `ntasks` tasks: barriers, the tables'
     addresses, and the links the compiler writes while serializing (none of these has a relocation in the blob). Applied to
     a compiler blob of a linear sequence of tasks this changes nothing (blob_sched_verify.py --positions)."""
-    inv_at = CMX + INV_END - INV_BYTES * (ntasks - task)
-    var_at = CMX + VAR_END - VAR_BYTES * (ntasks - task)
+    slots = descriptor_slots(ntasks)
+    inv_at, var_at = (CMX + a for a in slots[task])
     # task masks name physical barriers
     wait, post = (1 + task) % PHYSICAL_BARRIERS, (2 + task) % PHYSICAL_BARRIERS
     for key, value in (("barriers_wait_mask_lo_.barriers_wait_mask_lo_", 1 << wait),
@@ -246,7 +269,8 @@ def position(regs, inv, var, task, ntasks):
     # var_cfg: bit 15 says there is a next variant, the upper half is its address
     last = task + 1 == ntasks
     low = struct.unpack_from("<H", var, 0x1C)[0] & 0x7FFF
-    struct.pack_into("<HH", var, 0x1C, low | (0 if last else 0x8000), 0 if last else ((var_at + VAR_BYTES) >> 5) & 0xFFFF)
+    following = 0 if last else ((CMX + slots[task + 1][1]) >> 5) & 0xFFFF
+    struct.pack_into("<HH", var, 0x1C, low | (0 if last else 0x8000), following)
 
 
 class Buffer:
@@ -563,18 +587,20 @@ def make_entry(proto, fifo=False, width=None, src=None, dst=None, wait=None, pos
     return d, wait, post, relocs
 
 
-def finish(elf, regs, lists, ntasks, nbar, constant, invariants, variants, end):
+def finish(elf, regs, lists, ntasks, nbar, constant, invariants, variants, end, pushes=None):
     """Write the DMA lists (entries from entry()), their relocations, the barrier counts and tables, the descriptors and
     the sizes into `elf`; return the blob. DPU task i waits for barrier 1 + i and posts 2 + i; the last barrier is the
-    final one."""
+    final one. An entry may carry a fifth item, whether it is ordered (waits for the transfers before it in its list);
+    otherwise the head of each list and the DPU FIFO write are, as the compiler has them. `pushes` {(round, half): offset
+    in the constant buffer} holds the table words of barriers 64 and up, pushed into the barrier FIFO by the program."""
     final = nbar - 1
     for section, entries in lists.items():
         data, relocs = bytearray(), {}
-        for i, (d, _, _, refs) in enumerate(entries):
+        for i, (d, _, _, refs, *flag) in enumerate(entries):
             d = bytearray(d)
             struct.pack_into("<Q", d, 0, 0)
-            # set by the compiler on the head of each list and on the DPU FIFO write, nowhere else
-            regs.set("task.dma.", d, "dma_cfg_fields.dma_cfg_fields_ord", int(i == 0 or (section == "task.dma.0.0" and i == 4)))
+            ordered = flag[0] if flag else i == 0 or (section == "task.dma.0.0" and i == 4)
+            regs.set("task.dma.", d, "dma_cfg_fields.dma_cfg_fields_ord", int(ordered))
             for at, table, target, addend in refs:
                 struct.pack_into("<Q", d, at, 0)
                 relocs.setdefault(table, []).append((i * DMA + at, elf.symbol(table, target), addend))
@@ -595,7 +621,7 @@ def finish(elf, regs, lists, ntasks, nbar, constant, invariants, variants, end):
     # barrier counts, from the masks of every task and transfer
     producers, consumers = [0] * nbar, [0] * nbar
     for entries in lists.values():
-        for _, wait, post, _ in entries:
+        for _, wait, post, _, *_ in entries:
             if wait is not None:
                 consumers[wait] += 1
             if post is not None:
@@ -611,7 +637,12 @@ def finish(elf, regs, lists, ntasks, nbar, constant, invariants, variants, end):
         word = producers[b] | consumers[b] << 16
         if b == final:  # the host waits for it
             word = (producers[b] | FINAL_FLAG) | (consumers[b] + 1) << 16
-        struct.pack_into("<I", constant, TILE_FIFO_BARRIERS + 4 * (SLOTS * physical + slot), word)
+        if slot < SLOTS:
+            struct.pack_into("<I", constant, TILE_FIFO_BARRIERS + 4 * (SLOTS * physical + slot), word)
+        else:  # in the block pushed for its round and half of the physical barriers
+            half = physical // 8
+            at = pushes[(b // (PHYSICAL_BARRIERS * SLOTS), half)]
+            struct.pack_into("<I", constant, at + 4 * (SLOTS * (physical - 8 * half) + slot % SLOTS), word)
 
     elf.set("buffer.Constant.0.constant", constant)
     elf.set("program.managedBarrier", managed)
@@ -756,6 +787,39 @@ def run(skeleton, h, w, layouts, specs, relays=True, layout=None):
     return finish(elf, regs, lists, ntasks, nbar, constant, invariants, variants, end)
 
 
+def pushed_round(b):
+    """(round, half) of the barrier FIFO push that brings barrier b's counts, or None for the first 64."""
+    table = PHYSICAL_BARRIERS * SLOTS
+    return None if b < table else (b // table, (b % PHYSICAL_BARRIERS) // 8)
+
+
+def check_pushes(lists, ntasks, pushes):
+    """Nothing may touch a barrier of a pushed round before its push lands. A push is followed in its list by an ordered
+    load whose signal (barrier a) then implies it; an entry is safe if it comes after the push in that list, or waits for
+    a barrier not below a (barrier completion follows the chain of tasks). DPU task j waits for 1 + j."""
+    after = {}
+    for section, entries in lists.items():
+        for k, e in enumerate(entries):
+            if len(e) > 4 and e[4] and e[1] is not None and e[2] is None and bytes(e[0][48:52]) != bytes(4) and \
+                    struct.unpack_from("<I", e[0], 48)[0] & 0xFFFF0000 == FIFO_REGISTER:
+                rh = [x for x, at in pushes.items() if any(r[3] == at for r in e[3])][0]
+                after[rh] = (section, k, entries[k + 1][2])
+    assert set(after) == set(pushes), "a push is missing"
+    for section, entries in lists.items():
+        for k, (_, wait, post, _, *_) in enumerate(entries):
+            for b in (wait, post):
+                rh = None if b is None else pushed_round(b)
+                if rh is None:
+                    continue
+                s_, k_, a = after[rh]
+                if not ((section == s_ and k > k_) or (wait is not None and wait >= a)):
+                    raise AssertionError("%s entry %d touches barrier %d before its push" % (section, k, b))
+    for j in range(ntasks):  # task j starts once barrier 1 + j is done, and then signals 2 + j (and its own wait was
+        rh = pushed_round(2 + j)  # signalled by task j - 1, so this covers the barriers tasks wait for too)
+        if rh and 1 + j < after[rh][2]:
+            raise AssertionError("task %d signals barrier %d before its push" % (j, 2 + j))
+
+
 def linear(template, S, layouts, q):
     """The blob of one int8 linear layer on S tokens whose weights are streamed through on-chip memory (linear_block.py):
     one task per chunk of the template's output channels, weights double-buffered and loaded on both DMA lists, each
@@ -768,8 +832,6 @@ def linear(template, S, layouts, q):
     if q["weights"].shape[1] != K or N_ % c:
         raise ValueError("the template's chunk of %d channels does not divide %d, or K is not %d" % (c, N_, K))
     n = N_ // c
-    if n > MAX_TASKS:
-        raise ValueError("%d tasks: one descriptor load holds %d" % (n, MAX_TASKS))
     nbar = n + 3
     final = nbar - 1
     regs = Registers(layouts)
@@ -792,9 +854,12 @@ def linear(template, S, layouts, q):
     end = at
     if end > MAX_END:
         raise ValueError("needs on-chip memory up to 0x%x" % end)
-    variants_at, invariants_at = VAR_END - VAR_BYTES * n, INV_END - INV_BYTES * n
-    constant = bytearray(TILE_FIFO_BARRIERS + BARRIER_TABLE)
-    struct.pack_into("<I", constant, 0, variants_at >> 5)
+    slots = descriptor_slots(n)
+    table = PHYSICAL_BARRIERS * SLOTS  # barriers whose counts the first FIFO write holds
+    halves = [(r, h) for r in range(1, -(-nbar // table)) for h in (0, 1) if table * r + 8 * h < nbar]
+    pushes = {rh: TILE_FIFO_BARRIERS + BARRIER_TABLE + PUSH_BYTES * k for k, rh in enumerate(halves)}
+    constant = bytearray(TILE_FIFO_BARRIERS + BARRIER_TABLE + PUSH_BYTES * len(halves))
+    struct.pack_into("<I", constant, 0, slots[0][1] >> 5)
     invariants, variants, weight_at = bytearray(), bytearray(), []
     post = (int(q["x_zp"]), int(q["y_zp"]))
     for i in range(n):
@@ -823,17 +888,52 @@ def linear(template, S, layouts, q):
         return d, w_, p_, r_
 
     constant_symbol = ("symtab", "buffer.Constant.0.constant")
-    config = [(bytearray(protos["fifo"]), None, None, ((40, *constant_symbol, TILE_FIFO_BARRIERS),)),
-              make_entry(protos["inv"], False, INV_BYTES * n, 0, CMX + invariants_at, relocs=((40, "symtab", INV + ".0.0", 0),)),
-              make_entry(protos["var"], False, VAR_BYTES * n, 0, CMX + variants_at, relocs=((40, "symtab", VAR + ".0.0", 0),)),
-              make_entry(protos["start"], post=0, relocs=((40, "symtab", "buffer.DDR.0", 0), (48, "symtab", "buffer.DDR.0", 0))),
-              make_entry(protos["doorbell"], wait=0, relocs=((40, *constant_symbol, 0),))]
+
+    def descriptors(batch, wait=None):
+        """The loads of one batch of 32 tasks' invariants and variants into their slots."""
+        first, last = REGION * batch, min(n, REGION * (batch + 1))
+        return [make_entry(protos["inv"], False, INV_BYTES * (last - first), 0, CMX + slots[first][0], wait,
+                           relocs=((40, "symtab", INV + ".0.0", INV_BYTES * first),)),
+                make_entry(protos["var"], False, VAR_BYTES * (last - first), 0, CMX + slots[first][1], wait,
+                           relocs=((40, "symtab", VAR + ".0.0", VAR_BYTES * first),))]
+
+    batches = -(-n // REGION)
+    config = ([(bytearray(protos["fifo"]), None, None, ((40, *constant_symbol, TILE_FIFO_BARRIERS),), True)]
+              + [e + (False,) for b in range(min(batches, 2)) for e in descriptors(b)]
+              + [make_entry(protos["start"], post=0, relocs=((40, "symtab", "buffer.DDR.0", 0),
+                                                              (48, "symtab", "buffer.DDR.0", 0))) + (False,),
+                 make_entry(protos["doorbell"], wait=0, relocs=((40, *constant_symbol, 0),)) + (True,)])
+
+    def push(r, h, wait):
+        """The barrier FIFO write of the next four slots of physical barriers 8h..8h+7 (round r), from the constant."""
+        d, w_, p_, r_ = make_entry(protos["fifo"], False, None, 0, FIFO_REGISTER + FIFO_ROW * 8 * h, wait, None,
+                                   ((40, *constant_symbol, pushes[(r, h)]),))
+        for key, value in (("dma_width.dma_width_src", PUSH_BYTES), ("dma_remote_width_fetch.dma_remote_width_fetch", PUSH_BYTES),
+                           ("dma_list_size.dma_list_size_dst", 7), ("dma_dim_size.dma_dim_size_dst_1", 7)):
+            regs.set("task.dma.", d, key, value)
+        return d, w_, p_, r_, True
+
+    # before chunk i's load (and fencing it): batch b's descriptors, REFILL_AHEAD tasks before the batch (its region's
+    # tasks two batches back are done by then), and each barrier FIFO push, before the load that signals the barrier just
+    # under the pushed ones (so nothing touches them before the push; the half's earlier slots are all used by then)
+    before = {}
+    for b in range(2, batches):
+        before.setdefault(REGION * b - REFILL_AHEAD, []).append(("descriptors", b))
+    for r, h in halves:
+        i = min(table * r + 8 * h - 2, n - 1)
+        if i < table * r + 8 * h - 9:  # its wait (barrier i) must follow the half's last barrier of the round before
+            raise ValueError("%d tasks: no load to push barrier round %d half %d before" % (n, r, h))
+        before.setdefault(i, []).append(("push", (r, h)))
 
     def load(i):
         # chunk i's buffer is free once task i - 2 is done; the first chunk heads list 1.0 and waits for the start
         wait = 0 if i == 0 else None if i == 1 else i
-        return entry("const", wait, 1 + i, ((40, "symtab", "buffer.Constant.0.constant", weight_at[i]),),
-                     dst=CMX + place["w%d" % (i % 2)], widths=(wbytes, wbytes))
+        out = []
+        for kind, arg in before.get(i, []):
+            out += [e + (False,) for e in descriptors(arg, wait)] if kind == "descriptors" else [push(*arg, wait)]
+        out.append(entry("const", wait, 1 + i, ((40, "symtab", "buffer.Constant.0.constant", weight_at[i]),),
+                         dst=CMX + place["w%d" % (i % 2)], widths=(wbytes, wbytes)) + (bool(out),))
+        return out
 
     inputs = [entry("inp", None, 1, ((40, "symtab.io.NetworkInput", "io.NetworkInput.0", 0),), dst=CMX + place["in"],
                     widths=(S * K, S * K))]
@@ -841,7 +941,10 @@ def linear(template, S, layouts, q):
     outputs = [entry("output", 2 + i, 3 + i if i + 2 < n else final,
                      ((48, "symtab.io.NetworkOutput", "io.NetworkOutput.0", i * c),), src=CMX + place["o%d" % (i % 2)],
                      widths=(S * c, c), rows=(S, N_) if S > 1 else None) for i in range(n)]
-    lists = {"task.dma.0.0": config + inputs + [load(i) for i in range(1, n, 2)],
-             "task.dma.1.0": [load(i) for i in range(0, n, 2)], "task.dma.0.1": outputs}
-    return finish(elf, regs, lists, n, nbar, constant, invariants, variants, end)
+    lists = {"task.dma.0.0": config + inputs + [e for i in range(1, n, 2) for e in load(i)],
+             "task.dma.1.0": [e for i in range(0, n, 2) for e in load(i)], "task.dma.0.1": outputs}
+    check_pushes(lists, n, pushes)
+    if n <= REGION:  # as before: the compiler's order flags (list heads and the DPU FIFO write), byte for byte
+        lists = {k: [e[:4] for e in v] for k, v in lists.items()}
+    return finish(elf, regs, lists, n, nbar, constant, invariants, variants, end, pushes)
 

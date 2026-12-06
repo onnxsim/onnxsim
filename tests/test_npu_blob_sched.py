@@ -1,0 +1,76 @@
+"""scripts/npu/dpu-probes/blob_sched.py past 32 tasks, without a device: the descriptor ring slots (checked against the
+addresses in the driver compiler's blobs of 64 and 129 tasks), unchanged slots up to 32 tasks, and check_pushes()."""
+
+import os
+import sys
+
+import pytest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.join(HERE, "..", "scripts", "npu", "dpu-probes"))
+import blob_sched as S  # noqa: E402
+
+
+def test_up_to_32_tasks_the_slots_are_unchanged():
+    for n in (1, 7, 32):
+        assert S.descriptor_slots(n) == [
+            (S.INV_END - S.INV_BYTES * (n - t), S.VAR_END - S.VAR_BYTES * (n - t))
+            for t in range(n)
+        ]
+
+
+def test_ring_matches_the_compiler():
+    # (task, invariant, variant) read from the compiler's 2560 -> 20480 blob of 129 tasks
+    seen = {
+        0: (0x3C00, 0xB000),
+        31: (0x66A0, 0xCB20),
+        32: (0x6800, 0xE800),
+        63: (0x92A0, 0x10320),
+        64: (0x3C00, 0xB000),
+        127: (0x92A0, 0x10320),
+        128: (0x66A0, 0xCB20),
+    }
+    slots = S.descriptor_slots(129)
+    assert {t: slots[t] for t in seen} == seen
+    # 64 tasks fill both regions; 50 leave the end of region B to the second batch
+    assert S.descriptor_slots(64)[32:] == slots[32:64]
+    assert S.descriptor_slots(50)[32] == (
+        0x6800 + S.INV_BYTES * 14,
+        0xE800 + S.VAR_BYTES * 14,
+    )
+
+
+def entry(wait, post, ordered=None, fifo_push_at=None):
+    d = bytearray(S.DMA)
+    relocs = ()
+    if fifo_push_at is not None:
+        d[48:52] = (S.FIFO_REGISTER).to_bytes(4, "little")
+        relocs = ((40, "symtab", "buffer.Constant.0.constant", fifo_push_at),)
+    return (d, wait, post, relocs) + (() if ordered is None else (ordered,))
+
+
+def test_check_pushes():
+    pushes = {(1, 0): 0x140}
+    # a load signalling 66 and touching round 1's barrier 64 only after the push (and its ordered load signalling 63)
+    good = {
+        "task.dma.1.0": [
+            entry(61, 62),
+            entry(62, None, True, 0x140),
+            entry(62, 63, True),
+            entry(64, 65),
+        ],
+        "task.dma.0.1": [entry(63, 64)],
+    }
+    S.check_pushes(good, 62, pushes)
+    early = {
+        "task.dma.1.0": [
+            entry(61, 62),
+            entry(62, None, True, 0x140),
+            entry(62, 63, True),
+        ],
+        "task.dma.0.1": [entry(60, 64)],  # signals 64 while only waiting for 60
+    }
+    with pytest.raises(AssertionError, match="touches barrier 64"):
+        S.check_pushes(early, 62, pushes)
+    with pytest.raises(AssertionError, match="push is missing"):
+        S.check_pushes({"task.dma.1.0": [entry(62, 63)]}, 62, pushes)
