@@ -148,3 +148,40 @@ the log-probs. `matmul_dtype` lowers MatMuls on ORT (float16) and OpenVINO CPU
 ```
 python scripts/pocketrl/train_toy.py --backend openvino --device GPU
 ```
+
+## Device memory
+
+On OpenVINO, device memory goes to the compiled models' constants, the state
+buffers, and each model's activations. Two measures cut it:
+
+- **Frozen weights are stored once.** The frozen embedding and `lm_head`, and
+  any other large constant, are inputs of both the step model and the
+  rollout/calibration model. Both bind one shared device buffer. Before, each
+  compiled model held its own copy.
+- **`inplace_state=True`** (CLI `--inplace-state` in `train_toy.py`) keeps one
+  buffer per state tensor, bound as both input and output, instead of two.
+  This saves one full copy of the trainable weights and optimizer state:
+  about 1.7 GB at Qwen2.5-0.5B, 6 GB at 1.5B.
+  - It is safe when every read of a state tensor precedes its write. In the
+    step graph every weight read is upstream of the gradient norm, which
+    every write depends on.
+  - The trainer checks this on the graph (`_inplace_hazards`) and refuses
+    in-place if any reader could run after the write.
+  - The cost: a nonfinite update has already overwritten the state when it
+    is detected.
+
+The step graph also no longer carries dead backward nodes. A gradient helper
+function could take an input its body never reads, and after inlining that
+input's producer stayed in the graph (46 nodes on a 4-layer Qwen2).
+
+OpenVINO CPU, a Qwen2.5-0.5B-shaped model with 4 layers (vocab 151936,
+hidden 896, tied embeddings; B=2, T=256), resident memory after 3 updates:
+
+| | GB |
+|---|---|
+| before | 9.90 |
+| frozen weights shared, dead nodes pruned | 7.06 |
+| + `inplace_state` | 6.81 (this model has only 0.25 GB of state) |
+
+Parity with the two-buffer and ONNX Runtime runs is checked in
+`tests/test_pocketrl.py`.

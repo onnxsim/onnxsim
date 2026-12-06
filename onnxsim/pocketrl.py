@@ -1005,6 +1005,11 @@ def _model_from(
     model.ir_version = _IR_VERSION
     if b.functions:
         model = onnx.inliner.inline_local_functions(model)
+        # A call can take an input its body never reads; once inlined, that
+        # input's producer is dead (46 backward nodes on a 4-layer Qwen2).
+        live = _prune(model.graph.node, [o.name for o in model.graph.output])
+        del model.graph.node[:]
+        model.graph.node.extend(live)
     model.graph.initializer.extend(large)
     return model
 
@@ -1234,16 +1239,79 @@ class _HostRunner:
         return dict(zip(self._fwd_outputs, self._run_forward({**feeds, **params})))
 
 
+def _inplace_hazards(
+    model: onnx.ModelProto, state_outputs: Dict[str, str]
+) -> List[str]:
+    """For updating each state tensor in place (one buffer bound as both the
+    input ``s`` and the output ``o``): the nodes that read ``s`` but are not
+    ancestors of ``o``'s producer. Such a reader could run after the new
+    value has overwritten the buffer. An empty list means every read of
+    every state tensor precedes its write in any schedule that respects the
+    graph's dependencies. In the step graph that holds by construction: every
+    weight read is upstream of the global gradient norm, which every write
+    depends on.
+
+    Ancestor sets are Python ints used as bitsets over the (topologically
+    ordered) node list."""
+    nodes = list(model.graph.node)
+    producer: Dict[str, int] = {}
+    consumers: Dict[str, List[int]] = {}
+    ancestors: List[int] = []
+    for i, node in enumerate(nodes):
+        bits = 0
+        for name in node.input:
+            readers = consumers.setdefault(name, [])
+            if not readers or readers[-1] != i:  # Mul(w, w) reads w once
+                readers.append(i)
+            p = producer.get(name)
+            if p is not None:
+                bits |= ancestors[p] | (1 << p)
+        ancestors.append(bits)
+        for name in node.output:
+            producer[name] = i
+    hazards = []
+    for s, o in state_outputs.items():
+        w = producer.get(o)
+        if w is None:
+            hazards.append(f"{o!r} (next {s!r}) has no producer")
+            continue
+        before = ancestors[w] | (1 << w)
+        for c in consumers.get(s, []):
+            if not (before >> c) & 1:
+                hazards.append(
+                    f"{nodes[c].op_type} {nodes[c].output[0]!r} reads {s!r} "
+                    f"but is not upstream of its update {o!r}"
+                )
+    return hazards
+
+
 class _OpenVINORunner:
     """Weights, optimizer state and bases stay in device memory between
-    updates. Each tensor of the state has two device buffers: an update reads
-    one and writes the next state into the other, then they swap. Only the
-    per-step batch goes in, and only ``loss``/``grad_norm``/``logprobs`` (and
-    the calibration activations a refit asks for) come out; state crosses to
-    the host only when read through ``runner[name]``. On a device without a
-    remote context (CPU) the buffers are host tensors bound the same way."""
+    updates. Only the per-step batch goes in, and only
+    ``loss``/``grad_norm``/``logprobs`` (and the calibration activations a
+    refit asks for) come out; state crosses to the host only when read
+    through ``runner[name]``. On a device without a remote context (CPU) the
+    buffers are host tensors bound the same way.
 
-    def __init__(self, step_model, forward_model, frozen_large, state, device, config):
+    Each state tensor has two device buffers by default: an update reads one
+    and writes the next state into the other, then they swap. With
+    ``inplace=True`` it has one, bound as both input and output, which saves
+    a full copy of the trainable weights and optimizer state;
+    :func:`_inplace_hazards` must find nothing. The frozen weights (and any
+    other large constant) are graph inputs of both compiled models, bound to
+    one shared device buffer, not constants each model keeps its own copy of."""
+
+    def __init__(
+        self,
+        step_model,
+        forward_model,
+        frozen_large,
+        state,
+        state_outputs,
+        device,
+        config,
+        inplace=False,
+    ):
         import tempfile
 
         import openvino as ov
@@ -1255,15 +1323,25 @@ class _OpenVINORunner:
         # (CPUs with AMX/AVX512-BF16), which wrecks Adam's second moment and
         # epsilon. Low precision is opted into per MatMul (``matmul_dtype``).
         config.setdefault("INFERENCE_PRECISION_HINT", "f32")
+        if inplace:
+            hazards = _inplace_hazards(step_model, state_outputs)
+            if hazards:
+                raise ValueError(
+                    "in-place state is unsafe for this step graph: "
+                    + "; ".join(hazards[:5])
+                )
+        # Large constants as inputs: the step graph's (frozen weights the
+        # step graph keeps as initializers) and the forward's (lifted by
+        # _skeleton already). Both models bind the same buffer per name.
+        step_consts = [t for t in step_model.graph.initializer if _is_large(t)]
+        step_shell = _skeleton(step_model)
         self._tmp = tempfile.TemporaryDirectory(prefix="pocketrl_ov_")
         paths = []
-        for sub, model, external in (
-            ("step", step_model, None),
-            ("forward", forward_model, frozen_large),
-        ):
+        for sub, model in (("step", step_shell), ("forward", forward_model)):
             directory = os.path.join(self._tmp.name, sub)
             os.mkdir(directory)
-            paths.append(_save_external(model, directory, external))
+            paths.append(_save_external(model, directory))
+        del step_shell
         self._step = core.compile_model(paths[0], device, config).create_infer_request()
         self._fwd = core.compile_model(paths[1], device, config).create_infer_request()
         self._step_outputs = [o.name for o in step_model.graph.output]
@@ -1275,22 +1353,52 @@ class _OpenVINORunner:
             self._context = core.get_default_context(device)
         except RuntimeError:  # CPU: no remote context, host tensors instead
             self._context = None
-        self._cur = {n: self._alloc(a) for n, a in state.items()}
-        self._next = {
-            n: self._alloc(np.zeros_like(a), upload=False) for n, a in state.items()
-        }
+        self._state_outputs = dict(state_outputs)
+        self._owned: List[np.ndarray] = []
+        self._cur = {n: self._alloc(a, owned=True) for n, a in state.items()}
+        self._next = (
+            self._cur
+            if inplace
+            else {
+                n: self._alloc(np.zeros_like(a), upload=False, owned=True)
+                for n, a in state.items()
+            }
+        )
+        self.inplace = inplace
         self._fixed: Dict[str, object] = {}
+        self._consts: Dict[str, object] = {}
+        for t in list(frozen_large) + step_consts:
+            if t.name not in self._consts:
+                self._consts[t.name] = self._alloc(
+                    onnx.numpy_helper.to_array(t), owned=True
+                )
+        self._step_consts = [t.name for t in step_consts]
+        self._fwd_consts = [t.name for t in frozen_large]
 
-    def _alloc(self, value: np.ndarray, upload: bool = True):
+    def _alloc(self, value: np.ndarray, upload: bool = True, owned: bool = False):
+        """A device buffer holding ``value``. ``owned``: nobody else holds
+        ``value``, so on CPU the buffer can be the array itself, not a copy
+        (it is kept alive in ``self._owned``)."""
         ov = self._ov
-        value = np.ascontiguousarray(value, np.float32)
+        # np.asarray, not np.ascontiguousarray: that one turns a 0-d scalar
+        # into shape (1,), which a [] input rejects.
+        value = np.asarray(
+            value, value.dtype if value.dtype != np.float64 else np.float32
+        )
+        if not value.flags.c_contiguous:
+            value = value.copy()
         if self._context is None:
-            return ov.Tensor(value.copy())
+            if owned and value.flags.writeable:  # to_array may give a read-only view
+                self._owned.append(value)
+                return ov.Tensor(value, shared_memory=True)
+            return ov.Tensor(value)  # copies: the tensor owns its memory
+        # A view for the upload; OpenVINO refuses to share a read-only array.
+        host = ov.Tensor(value, shared_memory=bool(value.flags.writeable))
         tensor = self._context.create_tensor(
-            ov.Type.f32, ov.Shape(list(value.shape)), {}
+            host.get_element_type(), ov.Shape(list(value.shape)), {}
         )
         if upload:
-            tensor.copy_from(ov.Tensor(value))
+            tensor.copy_from(host)
         return tensor
 
     def __getitem__(self, name: str) -> np.ndarray:
@@ -1319,6 +1427,8 @@ class _OpenVINORunner:
     ) -> Dict[str, np.ndarray]:
         req = self._step
         self._bind(req, feeds)
+        for name in self._step_consts:
+            req.set_tensor(name, self._consts[name])
         for name, tensor in {**self._fixed, **self._cur}.items():
             req.set_tensor(name, tensor)
         for name, out in state_outputs.items():
@@ -1333,12 +1443,16 @@ class _OpenVINORunner:
         }
 
     def commit(self) -> None:
-        """Makes the last :meth:`step`'s next state current (swaps buffers)."""
-        self._cur, self._next = self._next, self._cur
+        """Makes the last :meth:`step`'s next state current (swaps buffers;
+        nothing to do in place)."""
+        if not self.inplace:
+            self._cur, self._next = self._next, self._cur
 
     def forward(self, feeds: Dict[str, np.ndarray]) -> Dict[str, np.ndarray]:
         req = self._fwd
         self._bind(req, feeds)
+        for name in self._fwd_consts:
+            req.set_tensor(name, self._consts[name])
         for name in self._fwd_params:
             req.set_tensor(name, self._cur[name])
         req.start_async()
@@ -1375,13 +1489,16 @@ class ActGRATrainer:
         backend: str = "onnxruntime",
         device: str = "CPU",
         ov_config: Optional[Dict[str, str]] = None,
+        inplace_state: bool = False,
     ) -> None:
         """``backend="openvino"`` runs both graphs with OpenVINO on
         ``device`` (e.g. ``"GPU"``) and keeps weights, optimizer state and
         bases in device memory between updates (see :class:`_OpenVINORunner`);
         ``"onnxruntime"`` (default) passes numpy arrays every call.
         ``matmul_dtype``/``loss_scale`` go to :func:`build_policy_step` (the
-        rollout forward stays float32)."""
+        rollout forward stays float32). ``inplace_state`` (OpenVINO only)
+        keeps one device buffer per state tensor instead of two, updated in
+        place; a nonfinite update then has already overwritten the state."""
         if backend not in ("onnxruntime", "openvino"):
             raise ValueError("backend must be 'onnxruntime' or 'openvino'")
         self.step_graph = build_policy_step(
@@ -1432,9 +1549,18 @@ class ActGRATrainer:
         self.state: Union[_HostRunner, _OpenVINORunner]
         if backend == "openvino":
             self.state = _OpenVINORunner(
-                sg.model, shell, frozen_large, state, device, ov_config
+                sg.model,
+                shell,
+                frozen_large,
+                state,
+                sg.state,
+                device,
+                ov_config,
+                inplace=inplace_state,
             )
         else:
+            if inplace_state:
+                raise ValueError("inplace_state needs backend='openvino'")
             self.state = _HostRunner(sg.model, shell, frozen_large, state, providers)
 
     def _with_param_inputs(self, model: onnx.ModelProto) -> onnx.ModelProto:
@@ -1538,6 +1664,11 @@ class ActGRATrainer:
         }
         values = self.state.step(feeds, sg.state)
         if not np.isfinite(values[sg.outputs["grad_norm"]]).all():
+            if getattr(self.state, "inplace", False):
+                raise FloatingPointError(
+                    "gradient norm is nonfinite; with inplace_state the state "
+                    "has already been overwritten by this update"
+                )
             raise FloatingPointError("gradient norm is nonfinite")
         self.state.commit()
         self.step_number = t

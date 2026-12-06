@@ -543,7 +543,12 @@ def test_float16_matmuls_and_loss_scale_track_float32():
         np.testing.assert_allclose(s_state[name], r_state[name], rtol=1e-6, atol=1e-9)
 
 
-def test_openvino_backend_matches_onnxruntime():
+@pytest.mark.parametrize(
+    "inplace, lift_constants",
+    [(False, False), (True, False), (True, True)],
+    ids=["two-buffers", "inplace", "inplace-shared-constants"],
+)
+def test_openvino_backend_matches_onnxruntime(monkeypatch, inplace, lift_constants):
     pytest.importorskip("openvino")
     forward = _model()
     tokens, onehot, mask, adv = _batch()
@@ -570,7 +575,13 @@ def test_openvino_backend_matches_onnxruntime():
         return trainer, np.array(logs)
 
     ort_trainer, ort_logs = train()
-    ov_trainer, ov_logs = train(backend="openvino", device="CPU")
+    if lift_constants:
+        # Every float initializer counts as large: the frozen lm_head and the
+        # step graph's constants become inputs shared by both OpenVINO models.
+        monkeypatch.setattr(pocketrl, "_LARGE_TENSOR_BYTES", 0)
+    ov_trainer, ov_logs = train(backend="openvino", device="CPU", inplace_state=inplace)
+    if lift_constants:
+        assert "lm_head" in ov_trainer.state._consts
     np.testing.assert_allclose(ov_logs, ort_logs, rtol=1e-5)
     for name in ort_trainer.state.keys():
         np.testing.assert_allclose(
@@ -582,3 +593,39 @@ def test_openvino_backend_matches_onnxruntime():
         rtol=1e-5,
         atol=1e-5,
     )
+
+
+def test_inplace_hazards():
+    step = pocketrl.build_policy_step(
+        _model(), batch=B, seq=T, rank=4, frozen=["lm_head"]
+    )
+    assert pocketrl._inplace_hazards(step.model, step.state) == []
+    # A reader of `w` that its update does not depend on could run after the
+    # update has overwritten w's buffer.
+    unsafe = parser.parse_model(
+        """
+        <ir_version: 8, opset_import: ["" : 17]>
+        g (float[2] w, float[2] g) => (float[2] w_next, float[2] late) {
+            w_next = Sub (w, g)
+            late = Mul (w, w)
+        }
+        """
+    )
+    hazards = pocketrl._inplace_hazards(unsafe, {"w": "w_next"})
+    assert len(hazards) == 1 and "'late'" in hazards[0]
+    with pytest.raises(ValueError, match="inplace_state needs"):
+        pocketrl.ActGRATrainer(
+            _model(), batch=B, seq=T, rank=4, frozen=["lm_head"], inplace_state=True
+        )
+
+
+def test_step_graph_has_no_dead_nodes():
+    # graph_grad's helper functions can take inputs their bodies never read;
+    # after inlining, those inputs' producers must be pruned too.
+    step = pocketrl.build_policy_step(
+        _model(), batch=B, seq=T, rank=4, frozen=["lm_head"]
+    )
+    used = {i for n in step.model.graph.node for i in n.input}
+    used |= {o.name for o in step.model.graph.output}
+    dead = [n.output[0] for n in step.model.graph.node if not set(n.output) & used]
+    assert dead == []
