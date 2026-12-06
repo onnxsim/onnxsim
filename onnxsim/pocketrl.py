@@ -315,7 +315,11 @@ def _gradient_rules() -> Dict[str, "graph_grad.Rule"]:
 def _fix_input_shapes(
     model: onnx.ModelProto, tokens: str, batch: int, seq: int
 ) -> onnx.ModelProto:
-    model = onnx.ModelProto.FromString(model.SerializeToString())
+    # CopyFrom instead of a SerializeToString round-trip: serialization fails past
+    # protobuf's 2 GB limit, which an inlined >0.5B checkpoint exceeds.
+    copied = onnx.ModelProto()
+    copied.CopyFrom(model)
+    model = copied
     for vi in model.graph.input:
         if vi.name == tokens:
             dims = vi.type.tensor_type.shape.dim
