@@ -87,3 +87,64 @@ device memory, which is slower than ORT on the CPU (6.3 s) and not yet
 profiled. Its per-layer `P` matches an FP32 torch-xpu run of PocketRL's
 ActGRA hook math to a median relative error of 8e-5, and `grad_norm` matches
 to 2e-5.
+
+## Faster updates: low-precision MatMuls and device-resident state
+
+Two options attack the two remaining costs of an update: f32 GEMMs, and the
+weight/state copies between host and device.
+
+- `build_policy_step(..., matmul_dtype="bfloat16" | "float16")` (CLI
+  `--matmul-dtype`) runs every float `MatMul` of the forward in that type,
+  including attention and `lm_head`. The matching backward MatMuls follow
+  automatically. Operands are cast down and products cast back to float32.
+  Weights, Adam state, norms, softmax, the loss, ActGRA's rank-`r` products
+  (`X Qᵀ`, `P`, the lift) and the update stay float32. This is PocketRL's own
+  split: bf16 compute with an fp32 master copy. With `float16`, pass a
+  `loss_scale` (e.g. 1024) so small gradients don't flush to zero. ORT's CPU
+  provider has no bfloat16 MatMul, so bfloat16 needs OpenVINO or a GPU
+  provider.
+- `ActGRATrainer(..., backend="openvino", device="GPU")` keeps weights,
+  optimizer state and bases in device memory (OpenVINO remote tensors). Each
+  state tensor has two buffers: an update reads one and writes the next state
+  into the other, then they swap. Only the batch goes in, and only
+  `loss`/`grad_norm`/`logprobs` come out. State crosses to the host only when
+  read through `trainer.state[name]`, and refits move only momentum and bases.
+  `INFERENCE_PRECISION_HINT=f32` is set by default: without it OpenVINO runs
+  float32 graphs in f16 on GPU, or bf16 on CPUs that support it.
+
+Checked on CPU:
+- The OpenVINO backend matches the ORT one to 4e-7 over 7 updates and 3 refits.
+- fp16 MatMuls (loss scale 1024) keep gradients within 1e-3 relative of fp32.
+- bf16 MatMuls (OpenVINO CPU) keep `grad_norm` within 3e-3.
+
+On the toy `max` task (200 updates, lr 1e-2, seeds 1-4), the mean final
+reward was 0.47 for fp32, 0.42 for bf16 and 0.39 for fp16. Seed-to-seed spread
+(0.19 to 0.73) is larger than those gaps.
+
+The step graph takes int64 `target_ids [B, T]` and builds the one-hot
+itself. Before, it took a `[B, T, V]` float one-hot, which was 311 MB per
+update at Qwen's vocabulary.
+
+On the Intel Arc B60 (OpenVINO GPU, f32 hint), with Qwen2.5-0.5B (B=2, T=256,
+rank 128):
+
+| | warm update | device memory |
+|---|---|---|
+| host numpy feeds | 4.22 s | 7.7 GB |
+| device-resident state (`backend="openvino"`) | 0.71 s | 14.2 GB |
+
+Device time fell from 2.96 s to 0.21 s: weights fed from host memory had made
+the GEMMs read across PCIe. Memory roughly doubles because every state tensor
+has two buffers. Parity against the CPU f32 step: `grad_norm` 1.5e-5, per-layer
+`P` median 7e-5.
+
+**`matmul_dtype` has no effect on the B60.** Under the `f32` precision hint,
+OpenVINO's GPU plugin promotes the Cast-MatMul-Cast pattern back to f32. The
+results are bit-identical to f32 and the kernels are f32. With an `f16` hint,
+the plugin also runs its fused RMSNorm, RoPE and Softmax in f16, which breaks
+the log-probs. `matmul_dtype` lowers MatMuls on ORT (float16) and OpenVINO CPU
+(bfloat16) only.
+
+```
+python scripts/pocketrl/train_toy.py --backend openvino --device GPU
+```
