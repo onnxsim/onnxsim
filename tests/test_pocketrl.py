@@ -581,7 +581,11 @@ def test_openvino_backend_matches_onnxruntime(monkeypatch, inplace, lift_constan
         monkeypatch.setattr(pocketrl, "_LARGE_TENSOR_BYTES", 0)
     ov_trainer, ov_logs = train(backend="openvino", device="CPU", inplace_state=inplace)
     if lift_constants:
+        # One shared lm_head buffer for the forwards; the step model reads
+        # only its transposed constant (the backward's dX = dY @ lm_head^T)
+        # and its forward MatMul reads the shared buffer.
         assert "lm_head" in ov_trainer.state._consts
+        assert "lm_head" in ov_trainer.state._step_consts
     np.testing.assert_allclose(ov_logs, ort_logs, rtol=1e-5)
     for name in ort_trainer.state.keys():
         np.testing.assert_allclose(
@@ -662,3 +666,30 @@ def test_fold_transposed_matmuls():
     after = ort.InferenceSession(model.SerializeToString()).run(None, feeds)
     for x, y in zip(before, after):
         np.testing.assert_allclose(x, y, rtol=1e-6, atol=1e-6)
+
+
+def test_pretranspose_constants():
+    shell = parser.parse_model(
+        """
+        <ir_version: 8, opset_import: ["" : 17]>
+        g (float[3, 4] x, float[4, 5] w, float[4, 5] v, float[2, 5] dy)
+            => (float[3, 5] y, float[2, 4] dx, float[2, 4] dv) {
+            y = MatMul (x, w)
+            wt = Transpose <perm = [1, 0]> (w)
+            dx = MatMul (dy, wt)
+            vt = Transpose <perm = [1, 0]> (v)
+            dv = MatMul (dy, vt)
+        }
+        """
+    )
+    rng = np.random.default_rng(0)
+    w = rng.standard_normal((4, 5)).astype(np.float32)
+    v = rng.standard_normal((4, 5)).astype(np.float32)
+    consts = [numpy_helper.from_array(w, "w"), numpy_helper.from_array(v, "v")]
+    # w is still read by the forward MatMul; v only through its transpose.
+    assert pocketrl._pretranspose_constants(shell, consts) == ["w"]
+    assert [n.op_type for n in shell.graph.node] == ["MatMul"] * 3
+    assert {i.name for i in shell.graph.input} == {"x", "w", "dy"}
+    inits = {t.name: numpy_helper.to_array(t) for t in shell.graph.initializer}
+    np.testing.assert_array_equal(inits["wt"], w.T)
+    np.testing.assert_array_equal(inits["vt"], v.T)

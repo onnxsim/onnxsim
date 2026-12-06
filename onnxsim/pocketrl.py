@@ -1345,6 +1345,42 @@ def _inplace_hazards(
     return hazards
 
 
+def _pretranspose_constants(
+    shell: onnx.ModelProto, consts: Sequence[onnx.TensorProto]
+) -> List[str]:
+    """In ``shell`` (a skeleton, where ``consts`` are graph inputs), replaces
+    each ``Transpose`` of one of ``consts`` by a constant initializer holding
+    the transposed values, in place. Returns the names of ``consts`` that are
+    still read as inputs.
+
+    The backward reads a frozen MatMul weight transposed (``dX = dY @ Wᵀ``).
+    Bound as an input, OpenVINO's GPU plugin transposes it on every update:
+    0.25 s per update for Qwen2.5-0.5B's ``lm_head``, on its reference permute
+    kernel. As a constant it is transposed once, at compile time, for one
+    extra copy of the weight. The forward still reads the shared buffer."""
+    by_name = {t.name: t for t in consts}
+    kept: List[onnx.NodeProto] = []
+    for node in shell.graph.node:
+        t = by_name.get(node.input[0]) if node.op_type == "Transpose" else None
+        if t is None:
+            kept.append(node)
+            continue
+        value = onnx.numpy_helper.to_array(t)
+        perm = next((list(a.ints) for a in node.attribute if a.name == "perm"), None)
+        shell.graph.initializer.append(
+            onnx.numpy_helper.from_array(
+                np.ascontiguousarray(value.transpose(perm)), node.output[0]
+            )
+        )
+    del shell.graph.node[:]
+    shell.graph.node.extend(kept)
+    read = {i for n in kept for i in n.input}
+    inputs = [i for i in shell.graph.input if i.name not in by_name or i.name in read]
+    del shell.graph.input[:]
+    shell.graph.input.extend(inputs)
+    return [t.name for t in consts if t.name in read]
+
+
 class _OpenVINORunner:
     """Weights, optimizer state and bases stay in device memory between
     updates. Only the per-step batch goes in, and only
@@ -1395,6 +1431,7 @@ class _OpenVINORunner:
         # _skeleton already). Both models bind the same buffer per name.
         step_consts = [t for t in step_model.graph.initializer if _is_large(t)]
         step_shell = _skeleton(step_model)
+        step_inputs = _pretranspose_constants(step_shell, step_consts)
         self._tmp = tempfile.TemporaryDirectory(prefix="pocketrl_ov_")
         paths = []
         for sub, model in (("step", step_shell), ("forward", forward_model)):
@@ -1427,12 +1464,13 @@ class _OpenVINORunner:
         self.inplace = inplace
         self._fixed: Dict[str, object] = {}
         self._consts: Dict[str, object] = {}
+        bound = set(step_inputs) | {t.name for t in frozen_large}
         for t in list(frozen_large) + step_consts:
-            if t.name not in self._consts:
+            if t.name in bound and t.name not in self._consts:
                 self._consts[t.name] = self._alloc(
                     onnx.numpy_helper.to_array(t), owned=True
                 )
-        self._step_consts = [t.name for t in step_consts]
+        self._step_consts = step_inputs
         self._fwd_consts = [t.name for t in frozen_large]
 
     def _alloc(self, value: np.ndarray, upload: bool = True, owned: bool = False):
