@@ -498,3 +498,87 @@ def test_cli_names_external_data_after_output(tmp_path):
     w_up = next(t for t in step.graph.initializer if t.name == "w_up")
     assert w_up.data_location == onnx.TensorProto.EXTERNAL
     assert {e.key: e.value for e in w_up.external_data}["location"] == "step.onnx.data"
+
+
+@pytest.mark.parametrize("dtype", ["float16", "bfloat16"])
+def test_low_precision_matmuls_cover_forward_and_backward(dtype):
+    forward = _model()
+    step = pocketrl.build_policy_step(
+        forward, batch=B, seq=T, rank=4, frozen=["lm_head"], matmul_dtype=dtype
+    )
+    types = pocketrl._value_types(step.model)
+    low = pocketrl._LOW_PRECISION[dtype]
+    matmuls = [n for n in step.model.graph.node if n.op_type == "MatMul"]
+    lowered = [n for n in matmuls if types[n.output[0]] == low]
+    # 3 forward MatMuls and their 3 input-gradient MatMuls; the rank-r
+    # products (X Q^T, dY^T (X Q^T) and the lift, per projected layer) stay
+    # float32.
+    assert len(lowered) == 6
+    assert len(matmuls) - len(lowered) == 3 * len(step.projected)
+    for p in step.projected:  # X and Y of a projected layer stay float32
+        assert types[p.x] == types[p.y] == onnx.TensorProto.FLOAT
+
+
+def test_float16_matmuls_and_loss_scale_track_float32():
+    forward = _model()
+    kw = dict(batch=B, seq=T, rank=4, frozen=["lm_head"], emit_gradients=True)
+    ref = pocketrl.build_policy_step(forward, **kw)
+    scaled = pocketrl.build_policy_step(forward, loss_scale=1024.0, **kw)
+    half = pocketrl.build_policy_step(
+        forward, matmul_dtype="float16", loss_scale=1024.0, **kw
+    )
+    rollout = np.full((B, T), -2.0, np.float32)
+    bases = _random_bases(ref)
+    r, r_state = _Runner(ref, forward)(rollout, bases=bases)
+    s, s_state = _Runner(scaled, forward)(rollout, bases=bases)
+    h, _ = _Runner(half, forward)(rollout, bases=bases)
+    for name in r:
+        if name.startswith("grad:"):
+            # The scale is undone exactly (a power of two) in float32 ...
+            np.testing.assert_allclose(s[name], r[name], rtol=1e-6, atol=1e-9)
+            # ... and float16 MatMuls stay close to float32.
+            err = np.linalg.norm(h[name] - r[name]) / np.linalg.norm(r[name])
+            assert err < 5e-3, (name, err)
+    for name in r_state:
+        np.testing.assert_allclose(s_state[name], r_state[name], rtol=1e-6, atol=1e-9)
+
+
+def test_openvino_backend_matches_onnxruntime():
+    pytest.importorskip("openvino")
+    forward = _model()
+    tokens, onehot, mask, adv = _batch()
+
+    def train(**kw):
+        trainer = pocketrl.ActGRATrainer(
+            forward,
+            batch=B,
+            seq=T,
+            rank=4,
+            refresh=3,
+            lr=1e-2,
+            frozen=["lm_head"],
+            **kw,
+        )
+        logs = []
+        for _ in range(7):  # three refits, so momentum is read and written back
+            if trainer.needs_refit:
+                trainer.calibrate(tokens, np.ones((B, T), bool))
+            out = trainer.update(
+                tokens, onehot, np.full((B, T), -2.0), mask, adv, normalizer=8.0
+            )
+            logs.append(out["grad_norm"][0])
+        return trainer, np.array(logs)
+
+    ort_trainer, ort_logs = train()
+    ov_trainer, ov_logs = train(backend="openvino", device="CPU")
+    np.testing.assert_allclose(ov_logs, ort_logs, rtol=1e-5)
+    for name in ort_trainer.state.keys():
+        np.testing.assert_allclose(
+            ov_trainer.state[name], ort_trainer.state[name], rtol=1e-4, atol=1e-6
+        )
+    np.testing.assert_allclose(
+        ov_trainer.forward(tokens)["logits"],
+        ort_trainer.forward(tokens)["logits"],
+        rtol=1e-5,
+        atol=1e-5,
+    )

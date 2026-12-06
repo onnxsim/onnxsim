@@ -407,12 +407,86 @@ def _grad_pow_constant_exponent(
     return [ctx.b.mul(g, local), None]
 
 
-def _gradient_rules() -> Dict[str, "graph_grad.Rule"]:
+def _gradient_rules(
+    widened: Optional[Dict[str, int]] = None,
+) -> Dict[str, "graph_grad.Rule"]:
+    """``widened``: outputs of the Casts :func:`_lower_matmuls` inserts,
+    mapped to the type their gradient is cast to (the Cast's input type).
+    ``graph_grad``'s Cast rule cannot recover an input type (it refuses a Cast
+    to float32 and does not know bfloat16); here the type is known."""
     rules = dict(
         graph_grad._RULES, **graph_grad._PYTHON_ONLY_RULES, **graph_grad._CUSTOM_RULES
     )
     rules.setdefault("Pow", _grad_pow_constant_exponent)
+    if widened:
+        base_cast = rules["Cast"]
+
+        def cast_rule(ctx, node, g):
+            src = widened.get(node.output[0])
+            if src is None:
+                return base_cast(ctx, node, g)
+            return [ctx.b.op("Cast", [g], "dlowp", to=src)]
+
+        rules["Cast"] = cast_rule
     return rules
+
+
+_LOW_PRECISION = {
+    "bfloat16": onnx.TensorProto.BFLOAT16,
+    "float16": onnx.TensorProto.FLOAT16,
+}
+
+
+def _lower_matmuls(
+    model: onnx.ModelProto, nodes: List[onnx.NodeProto], dtype: str
+) -> Tuple[List[onnx.NodeProto], Dict[str, int]]:
+    """Rewrites each float32 ``MatMul(A, B) -> Y`` in ``nodes`` as
+    ``Cast(MatMul(Cast(A), Cast(B))) -> Y`` in ``dtype``. Tensor names other
+    than the new ones are unchanged, so a projected layer's ``X`` and ``Y``
+    stay float32. Each operand is cast once however many MatMuls read it (a
+    shared attention input feeds Q, K and V). Returns the new node list and
+    every inserted Cast's output mapped to its input type, for
+    :func:`_gradient_rules`."""
+    if dtype not in _LOW_PRECISION:
+        raise ValueError(f"matmul_dtype must be one of {sorted(_LOW_PRECISION)}")
+    low = _LOW_PRECISION[dtype]
+    types = _value_types(model)
+    out: List[onnx.NodeProto] = []
+    narrowed: Dict[str, str] = {}
+    widened: Dict[str, int] = {}
+
+    def narrow(name: str) -> str:
+        if name not in narrowed:
+            narrowed[name] = f"{name}__{dtype}"
+            out.append(
+                onnx.helper.make_node(
+                    "Cast", [name], [narrowed[name]], name=f"{name}__to_{dtype}", to=low
+                )
+            )
+            widened[narrowed[name]] = onnx.TensorProto.FLOAT
+        return narrowed[name]
+
+    for node in nodes:
+        if node.op_type != "MatMul" or any(
+            types.get(i) != onnx.TensorProto.FLOAT for i in node.input
+        ):
+            out.append(node)
+            continue
+        y = node.output[0]
+        low_y = f"{y}__{dtype}"
+        mm = onnx.NodeProto()
+        mm.CopyFrom(node)
+        del mm.input[:]
+        mm.input.extend(narrow(i) for i in node.input)
+        mm.output[0] = low_y
+        out.append(mm)
+        out.append(
+            onnx.helper.make_node(
+                "Cast", [low_y], [y], name=f"{y}__to_float", to=onnx.TensorProto.FLOAT
+            )
+        )
+        widened[y] = low
+    return out, widened
 
 
 def _fix_input_shapes(
@@ -470,6 +544,8 @@ def build_policy_step(
     max_grad_norm: float = 1.0,
     emit_gradients: bool = False,
     simplify: Optional[bool] = None,
+    matmul_dtype: Optional[str] = None,
+    loss_scale: float = 1.0,
 ) -> PolicyStep:
     """Builds one Dr. GRPO + ActGRA training update as an ONNX graph.
 
@@ -492,6 +568,16 @@ def build_policy_step(
     :param emit_gradients: also output the raw gradients (projected ``P`` for
         ActGRA, ``dW`` for dense, ``dp`` for small parameters) -- for tests and
         parity checks.
+    :param matmul_dtype: ``"bfloat16"`` or ``"float16"`` runs every float
+        ``MatMul`` of the forward -- and so the matching backward MatMuls -- in
+        that type: operands are cast down, the product is cast back to
+        float32. Weights, optimizer state, norms, softmax, the loss, ``P`` and
+        the lift stay float32 (PocketRL's bf16 compute with an fp32 master
+        copy). ``None`` (default) keeps everything float32.
+    :param loss_scale: static loss scale: the backward is seeded with this
+        instead of 1 and the gradients divided by it before clipping, so small
+        ``float16`` gradients do not flush to zero. Leave it at 1 for float32
+        and bfloat16.
 
     Step-graph inputs, besides the state: ``tokens`` (int64 ``[B, T]``),
     ``target_onehot`` (``[B, T, V]``: row ``t`` is the one-hot of token
@@ -575,13 +661,17 @@ def build_policy_step(
                 "(torch.onnx.export does this); freeze it or export distinct values"
             )
     trainable = [p.weight for p in projected] + small
+    forward_nodes = list(forward.graph.node)
+    widened: Dict[str, int] = {}
+    if matmul_dtype is not None:
+        forward_nodes, widened = _lower_matmuls(forward, forward_nodes, matmul_dtype)
 
     b = qat_graph.GraphBuilder(prefix="prl_")
     # Fixed (non-trainable) initializers of the forward model stay initializers.
     b.initializer.extend(
         t for t in forward.graph.initializer if t.name not in trainable
     )
-    b.nodes.extend(forward.graph.node)
+    b.nodes.extend(forward_nodes)
 
     # --- Dr. GRPO loss -----------------------------------------------------
     onehot, rollout_lp, mask, adv = (
@@ -629,7 +719,7 @@ def build_policy_step(
     # over a frozen embedding table, the detached correction, etc. stay out.
     grad_tensors = set(trainable)
     slice_nodes: List[onnx.NodeProto] = []
-    for node in forward.graph.node:
+    for node in forward_nodes:
         if any(i in grad_tensors for i in node.input):
             slice_nodes.append(node)
             grad_tensors.update(node.output)
@@ -663,13 +753,20 @@ def build_policy_step(
         # Keep shapes already resolved concretely (see _resolve_unknown_shapes).
         all_shapes.setdefault(name, shape)
 
-    seed = b.const(np.ones((1,), np.float32), "dloss")
+    if loss_scale <= 0:
+        raise ValueError("loss_scale must be positive")
+    seed = b.const(np.full((1,), loss_scale, np.float32), "dloss")
     if method == "actgra":
         targets = [p.y for p in projected] + small
     else:
         targets = list(trainable)
     grads = graph_grad.build_backward(
-        b, slice_nodes, all_shapes, {surrogate: seed}, targets, rules=_gradient_rules()
+        b,
+        slice_nodes,
+        all_shapes,
+        {surrogate: seed},
+        targets,
+        rules=_gradient_rules(widened),
     )
 
     # Gradients in the layout the optimizer consumes.
@@ -684,6 +781,9 @@ def build_policy_step(
             opt_grads[p.weight] = grads[p.weight]  # [d_in, d_out]
     for s in small:
         opt_grads[s] = grads[s]
+    if loss_scale != 1.0:
+        inv_scale = b.const(1.0 / loss_scale, "inv_loss_scale")
+        opt_grads = {k: b.mul(g, inv_scale) for k, g in opt_grads.items()}
 
     # Global-norm clip over everything that trains.
     # One Concat + ReduceSum rather than a chain of scalar Adds: OpenVINO's GPU
@@ -1071,6 +1171,165 @@ def _save_external(
     return path
 
 
+class _HostRunner:
+    """Weights and optimizer state as numpy arrays, fed to ORT every call."""
+
+    def __init__(self, step_model, forward_model, frozen_large, state, providers):
+        self._state: Dict[str, np.ndarray] = state
+        self._fixed: Dict[str, np.ndarray] = {}
+        self._pending: Dict[str, np.ndarray] = {}
+        self._run_step = _session(step_model, providers)
+        self._step_outputs = [o.name for o in step_model.graph.output]
+        self._run_forward = _session(forward_model, providers, external=frozen_large)
+        self._fwd_outputs = [o.name for o in forward_model.graph.output]
+        self._fwd_params = [
+            i.name for i in forward_model.graph.input if i.name in state
+        ]
+
+    def __getitem__(self, name: str) -> np.ndarray:
+        return self._state[name]
+
+    def __setitem__(self, name: str, value: np.ndarray) -> None:
+        self._state[name] = np.ascontiguousarray(value, np.float32)
+
+    def keys(self):
+        return self._state.keys()
+
+    def set_fixed(self, name: str, value: np.ndarray) -> None:
+        self._fixed[name] = np.ascontiguousarray(value, np.float32)
+
+    def step(
+        self, feeds: Dict[str, np.ndarray], state_outputs: Dict[str, str]
+    ) -> Dict[str, np.ndarray]:
+        values = dict(
+            zip(
+                self._step_outputs,
+                self._run_step({**feeds, **self._fixed, **self._state}),
+            )
+        )
+        self._pending = {name: values.pop(out) for name, out in state_outputs.items()}
+        return values
+
+    def commit(self) -> None:
+        """Makes the last :meth:`step`'s next state current."""
+        self._state.update(self._pending)
+        self._pending = {}
+
+    def forward(self, feeds: Dict[str, np.ndarray]) -> Dict[str, np.ndarray]:
+        params = {n: self._state[n] for n in self._fwd_params}
+        return dict(zip(self._fwd_outputs, self._run_forward({**feeds, **params})))
+
+
+class _OpenVINORunner:
+    """Weights, optimizer state and bases stay in device memory between
+    updates. Each tensor of the state has two device buffers: an update reads
+    one and writes the next state into the other, then they swap. Only the
+    per-step batch goes in, and only ``loss``/``grad_norm``/``logprobs`` (and
+    the calibration activations a refit asks for) come out; state crosses to
+    the host only when read through ``runner[name]``. On a device without a
+    remote context (CPU) the buffers are host tensors bound the same way."""
+
+    def __init__(self, step_model, forward_model, frozen_large, state, device, config):
+        import tempfile
+
+        import openvino as ov
+
+        self._ov = ov
+        core = ov.Core()
+        config = dict(config or {})
+        # OpenVINO's default runs float32 graphs in float16 (GPU) or bfloat16
+        # (CPUs with AMX/AVX512-BF16), which wrecks Adam's second moment and
+        # epsilon. Low precision is opted into per MatMul (``matmul_dtype``).
+        config.setdefault("INFERENCE_PRECISION_HINT", "f32")
+        self._tmp = tempfile.TemporaryDirectory(prefix="pocketrl_ov_")
+        paths = []
+        for sub, model, external in (
+            ("step", step_model, None),
+            ("forward", forward_model, frozen_large),
+        ):
+            directory = os.path.join(self._tmp.name, sub)
+            os.mkdir(directory)
+            paths.append(_save_external(model, directory, external))
+        self._step = core.compile_model(paths[0], device, config).create_infer_request()
+        self._fwd = core.compile_model(paths[1], device, config).create_infer_request()
+        self._step_outputs = [o.name for o in step_model.graph.output]
+        self._fwd_outputs = [o.name for o in forward_model.graph.output]
+        self._fwd_params = [
+            i.name for i in forward_model.graph.input if i.name in state
+        ]
+        try:
+            self._context = core.get_default_context(device)
+        except RuntimeError:  # CPU: no remote context, host tensors instead
+            self._context = None
+        self._cur = {n: self._alloc(a) for n, a in state.items()}
+        self._next = {
+            n: self._alloc(np.zeros_like(a), upload=False) for n, a in state.items()
+        }
+        self._fixed: Dict[str, object] = {}
+
+    def _alloc(self, value: np.ndarray, upload: bool = True):
+        ov = self._ov
+        value = np.ascontiguousarray(value, np.float32)
+        if self._context is None:
+            return ov.Tensor(value.copy())
+        tensor = self._context.create_tensor(
+            ov.Type.f32, ov.Shape(list(value.shape)), {}
+        )
+        if upload:
+            tensor.copy_from(ov.Tensor(value))
+        return tensor
+
+    def __getitem__(self, name: str) -> np.ndarray:
+        tensor = self._cur[name]
+        if self._context is None:
+            return tensor.data.copy()
+        host = self._ov.Tensor(self._ov.Type.f32, tensor.get_shape())
+        tensor.copy_to(host)
+        return host.data.copy()
+
+    def __setitem__(self, name: str, value: np.ndarray) -> None:
+        self._cur[name] = self._alloc(value)
+
+    def keys(self):
+        return self._cur.keys()
+
+    def set_fixed(self, name: str, value: np.ndarray) -> None:
+        self._fixed[name] = self._alloc(value)
+
+    def _bind(self, request, feeds):
+        for name, value in feeds.items():
+            request.set_tensor(name, self._ov.Tensor(np.ascontiguousarray(value)))
+
+    def step(
+        self, feeds: Dict[str, np.ndarray], state_outputs: Dict[str, str]
+    ) -> Dict[str, np.ndarray]:
+        req = self._step
+        self._bind(req, feeds)
+        for name, tensor in {**self._fixed, **self._cur}.items():
+            req.set_tensor(name, tensor)
+        for name, out in state_outputs.items():
+            req.set_tensor(out, self._next[name])
+        req.infer()
+        skip = set(state_outputs.values())
+        return {
+            o: req.get_tensor(o).data.copy()
+            for o in self._step_outputs
+            if o not in skip
+        }
+
+    def commit(self) -> None:
+        """Makes the last :meth:`step`'s next state current (swaps buffers)."""
+        self._cur, self._next = self._next, self._cur
+
+    def forward(self, feeds: Dict[str, np.ndarray]) -> Dict[str, np.ndarray]:
+        req = self._fwd
+        self._bind(req, feeds)
+        for name in self._fwd_params:
+            req.set_tensor(name, self._cur[name])
+        req.infer()
+        return {o: req.get_tensor(o).data.copy() for o in self._fwd_outputs}
+
+
 class ActGRATrainer:
     """Host-side loop around a :class:`PolicyStep`: holds the weights and
     optimizer state as numpy arrays, refits bases on schedule, and feeds one
@@ -1095,7 +1354,20 @@ class ActGRATrainer:
         frozen: Sequence[str] = (),
         seed: int = 42,
         providers: Optional[Sequence] = None,
+        matmul_dtype: Optional[str] = None,
+        loss_scale: float = 1.0,
+        backend: str = "onnxruntime",
+        device: str = "CPU",
+        ov_config: Optional[Dict[str, str]] = None,
     ) -> None:
+        """``backend="openvino"`` runs both graphs with OpenVINO on
+        ``device`` (e.g. ``"GPU"``) and keeps weights, optimizer state and
+        bases in device memory between updates (see :class:`_OpenVINORunner`);
+        ``"onnxruntime"`` (default) passes numpy arrays every call.
+        ``matmul_dtype``/``loss_scale`` go to :func:`build_policy_step` (the
+        rollout forward stays float32)."""
+        if backend not in ("onnxruntime", "openvino"):
+            raise ValueError("backend must be 'onnxruntime' or 'openvino'")
         self.step_graph = build_policy_step(
             forward,
             batch=batch,
@@ -1104,6 +1376,8 @@ class ActGRATrainer:
             method=method,
             frozen=frozen,
             max_grad_norm=max_grad_norm,
+            matmul_dtype=matmul_dtype,
+            loss_scale=loss_scale,
         )
         self.refresh = refresh
         self.lr = lr
@@ -1113,17 +1387,13 @@ class ActGRATrainer:
         self._refitted_at = -1
         inits = _initializers(forward)
         sg = self.step_graph
-        self.state: Dict[str, np.ndarray] = {}
+        state: Dict[str, np.ndarray] = {}
         for name, shape in sg.state_shapes.items():
             if name in inits:
-                self.state[name] = onnx.numpy_helper.to_array(inits[name]).astype(
-                    np.float32
-                )
+                state[name] = onnx.numpy_helper.to_array(inits[name]).astype(np.float32)
             else:
-                self.state[name] = np.zeros(shape, np.float32)
+                state[name] = np.zeros(shape, np.float32)
         self.bases: Dict[str, np.ndarray] = {}
-        self._run_step = _session(sg.model, providers)
-        self._step_outputs = [o.name for o in sg.model.graph.output]
         # Forward models (policy + calibration) read the *current* weights,
         # so trainable initializers are lifted to inputs.
         # Build the rollout/calibration model from the weight-free skeleton:
@@ -1143,8 +1413,13 @@ class ActGRATrainer:
             for t in forward.graph.initializer
             if _is_large(t) and t.name not in params
         ]
-        self._run_forward = _session(shell, providers, external=frozen_large)
-        self._fwd_outputs = [o.name for o in shell.graph.output]
+        self.state: Union[_HostRunner, _OpenVINORunner]
+        if backend == "openvino":
+            self.state = _OpenVINORunner(
+                sg.model, shell, frozen_large, state, device, ov_config
+            )
+        else:
+            self.state = _HostRunner(sg.model, shell, frozen_large, state, providers)
 
     def _with_param_inputs(self, model: onnx.ModelProto) -> onnx.ModelProto:
         """Turns the trainable initializers of ``model`` (a copy this class
@@ -1174,8 +1449,7 @@ class ActGRATrainer:
         return {n: self.state[n] for n in names}
 
     def forward(self, tokens: np.ndarray) -> Dict[str, np.ndarray]:
-        feeds = {self.step_graph.tokens: tokens.astype(np.int64), **self.params}
-        return dict(zip(self._fwd_outputs, self._run_forward(feeds)))
+        return self.state.forward({self.step_graph.tokens: tokens.astype(np.int64)})
 
     @property
     def needs_refit(self) -> bool:
@@ -1211,6 +1485,7 @@ class ActGRATrainer:
                 self.state[p.momentum],
             )
             self.bases[p.weight] = basis
+            self.state.set_fixed(p.basis, basis)
             if moved is not None:
                 self.state[p.momentum] = moved
         self._refitted_at = self.step_number
@@ -1229,7 +1504,7 @@ class ActGRATrainer:
             raise RuntimeError("call calibrate() before this update (refit is due)")
         sg = self.step_graph
         t = self.step_number + 1
-        feeds = {
+        feeds: Dict[str, np.ndarray] = {
             sg.tokens: tokens.astype(np.int64),
             "target_onehot": target_onehot.astype(np.float32),
             "rollout_logprobs": rollout_logprobs.astype(np.float32),
@@ -1239,16 +1514,11 @@ class ActGRATrainer:
             "lr": np.array([self.lr], np.float32),
             "bias_correction1": np.array([1 - BETAS[0] ** t], np.float32),
             "bias_correction2": np.array([1 - BETAS[1] ** t], np.float32),
-            **self.state,
         }
-        for p in sg.projected:
-            if sg.method == "actgra":
-                feeds[p.basis] = self.bases[p.weight]
-        values = dict(zip(self._step_outputs, self._run_step(feeds)))
+        values = self.state.step(feeds, sg.state)
         if not np.isfinite(values[sg.outputs["grad_norm"]]).all():
             raise FloatingPointError("gradient norm is nonfinite")
-        for name, out in sg.state.items():
-            self.state[name] = values[out]
+        self.state.commit()
         self.step_number = t
         return {k: values[v] for k, v in sg.outputs.items() if v in values}
 
@@ -1286,6 +1556,14 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         action="store_true",
         help="save weights as external data (>2 GB models)",
     )
+    parser.add_argument(
+        "--matmul-dtype",
+        choices=sorted(_LOW_PRECISION),
+        help="run the forward/backward MatMuls in this type (weights stay float32)",
+    )
+    parser.add_argument(
+        "--loss-scale", type=float, default=1.0, help="static loss scale (float16)"
+    )
     args = parser.parse_args(argv)
     forward = onnx.load(args.model)
     step = build_policy_step(
@@ -1297,6 +1575,8 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         frozen=args.frozen,
         max_grad_norm=args.max_grad_norm,
         simplify=True if args.simplify else None,
+        matmul_dtype=args.matmul_dtype,
+        loss_scale=args.loss_scale,
     )
     if args.external_data:
         # Name the data file after the model, not a random UUID.

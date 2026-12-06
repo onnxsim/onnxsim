@@ -116,6 +116,10 @@ def train(
     task: str = "max",
     save_step: Optional[str] = None,
     log: bool = True,
+    backend: str = "onnxruntime",
+    device: str = "CPU",
+    matmul_dtype: Optional[str] = None,
+    loss_scale: float = 1.0,
 ) -> List[Dict[str, float]]:
     rng = np.random.default_rng(seed)
     seq = PROMPT_LEN + max_new_tokens
@@ -123,7 +127,8 @@ def train(
     forward = build_tiny_lm(VOCAB, seq, d_model=d_model, n_layer=n_layer, seed=seed)
     trainer = pocketrl.ActGRATrainer(
         forward, batch=batch, seq=seq, rank=rank, refresh=refresh, lr=lr,
-        method=method, frozen=["lm_head"], seed=seed,
+        method=method, frozen=["lm_head"], seed=seed, backend=backend, device=device,
+        matmul_dtype=matmul_dtype, loss_scale=loss_scale,
     )
     if save_step:
         import onnx
@@ -191,12 +196,18 @@ def main() -> None:
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--task", choices=sorted(TASKS), default="max")
     p.add_argument("--save-step", default=None, help="write the step graph here")
+    p.add_argument("--backend", choices=["onnxruntime", "openvino"], default="onnxruntime",
+                   help="openvino keeps weights/state on the device between updates")
+    p.add_argument("--device", default="CPU", help="OpenVINO device, e.g. GPU")
+    p.add_argument("--matmul-dtype", choices=["bfloat16", "float16"], default=None)
+    p.add_argument("--loss-scale", type=float, default=1.0)
     args = p.parse_args()
     history = train(
         updates=args.updates, prompts=args.prompts, samples=args.samples,
         max_new_tokens=args.max_new_tokens, rank=args.rank, refresh=args.refresh,
         lr=args.lr, method=args.method, d_model=args.d_model, n_layer=args.n_layer,
-        seed=args.seed, task=args.task, save_step=args.save_step,
+        seed=args.seed, task=args.task, save_step=args.save_step, backend=args.backend,
+        device=args.device, matmul_dtype=args.matmul_dtype, loss_scale=args.loss_scale,
     )
     k = max(1, len(history) // 5)
     first = np.mean([h["reward"] for h in history[:k]])

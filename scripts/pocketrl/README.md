@@ -87,3 +87,40 @@ device memory, which is slower than ORT on the CPU (6.3 s) and not yet
 profiled. Its per-layer `P` matches an FP32 torch-xpu run of PocketRL's
 ActGRA hook math to a median relative error of 8e-5, and `grad_norm` matches
 to 2e-5.
+
+## Faster updates: low-precision MatMuls and device-resident state
+
+Two options attack the two remaining costs of an update: f32 GEMMs, and the
+weight/state copies between host and device.
+
+- `build_policy_step(..., matmul_dtype="bfloat16" | "float16")` (CLI
+  `--matmul-dtype`) runs every float `MatMul` of the forward in that type,
+  including attention and `lm_head`. The matching backward MatMuls follow
+  automatically. Operands are cast down and products cast back to float32.
+  Weights, Adam state, norms, softmax, the loss, ActGRA's rank-`r` products
+  (`X Qᵀ`, `P`, the lift) and the update stay float32. This is PocketRL's own
+  split: bf16 compute with an fp32 master copy. With `float16`, pass a
+  `loss_scale` (e.g. 1024) so small gradients don't flush to zero. ORT's CPU
+  provider has no bfloat16 MatMul, so bfloat16 needs OpenVINO or a GPU
+  provider.
+- `ActGRATrainer(..., backend="openvino", device="GPU")` keeps weights,
+  optimizer state and bases in device memory (OpenVINO remote tensors). Each
+  state tensor has two buffers: an update reads one and writes the next state
+  into the other, then they swap. Only the batch goes in, and only
+  `loss`/`grad_norm`/`logprobs` come out. State crosses to the host only when
+  read through `trainer.state[name]`, and refits move only momentum and bases.
+  `INFERENCE_PRECISION_HINT=f32` is set by default: without it OpenVINO runs
+  float32 graphs in f16 on GPU, or bf16 on CPUs that support it.
+
+Checked on CPU:
+- The OpenVINO backend matches the ORT one to 4e-7 over 7 updates and 3 refits.
+- fp16 MatMuls (loss scale 1024) keep gradients within 1e-3 relative of fp32.
+- bf16 MatMuls (OpenVINO CPU) keep `grad_norm` within 3e-3.
+
+On the toy `max` task (200 updates, lr 1e-2, seeds 1-4), the mean final
+reward was 0.47 for fp32, 0.42 for bf16 and 0.39 for fp16. Seed-to-seed spread
+(0.19 to 0.73) is larger than those gaps.
+
+```
+python scripts/pocketrl/train_toy.py --backend openvino --device GPU --matmul-dtype bfloat16
+```
