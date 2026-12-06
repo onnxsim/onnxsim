@@ -11,7 +11,8 @@ import decode_dpu as D
 
 SECTIONS = (("task.dpu.invariant", "DpuInvariantRegister"), ("task.dpu.variant", "DpuVariantRegister"),
             ("task.dma.", "DMARegister"), ("program.managedBarrier", "VpuTaskBarrierMap"), ("program.workItem", "WorkItem"),
-            ("program.mapped_inference", "VpuManagedMappedInference"))
+            ("program.mapped_inference", "VpuManagedMappedInference"), ("task.shave.range", "VpuActKernelRange"),
+            ("task.shave.invocation", "VpuActKernelInvocation"))
 ORDER = ("barrier", "tb_", "start_after", "clean_after", "wi_", "next_workitem", "desc_ptr", "variant_count", "invariant_index",
          "Count", "dma_link", "dma_width", "dma_src_addr", "dma_dst_addr")
 
