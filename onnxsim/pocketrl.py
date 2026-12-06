@@ -1,0 +1,949 @@
+"""PocketRL-style RLVR training (Dr. GRPO + ActGRA) as plain ONNX step graphs.
+
+`PocketRL <https://github.com/dualverse-ai/pocketrl>`_ (arXiv 2611.37942)
+trains a 7B language model with reinforcement learning from verifiable
+rewards on one 32 GB GPU. Its memory win comes from **ActGRA**, a gradient
+compression for every ``nn.Linear`` inside the decoder layers:
+
+* Each layer's weight gradient is ``dW = dYᵀ X`` -- a sum of outer products
+  with the layer's *input activations* ``X`` -- and those activations
+  concentrate in a few directions. So ActGRA fits a rank-``r`` orthonormal
+  basis ``Q`` (``[r, d_in]``) to a random sketch of ``X`` with a QR
+  factorization, refreshed every ``refresh`` updates.
+* The backward pass never materializes ``dW``: it accumulates the projected
+  gradient ``P = dYᵀ (X Qᵀ)`` (``[d_out, r]``) directly.
+* Adam runs on ``P`` alone, *row-wise*: momentum ``[d_out, r]``, one variance
+  per output row ``[d_out, 1]`` -- instead of two ``[d_out, d_in]`` moments.
+* The normalized update is lifted back into the full matrix,
+  ``W += -lr * sqrt(d_in / r) * normalized @ Q``.
+* When the basis is refit, the momentum is transported into the new basis
+  (``M <- M (Q_old Q_newᵀ)``) rather than reset.
+
+Everything else -- norm scales, biases -- trains with ordinary AdamW, and the
+embedding/``lm_head`` stay frozen. The policy objective is Dr. GRPO:
+group-centered (not std-normalized) rewards as advantages, a token-wise
+clipped surrogate with one optimizer update per rollout, a capped
+importance correction ``min(exp(logp_train - logp_rollout), 2)`` for
+rollout/training drift, and a sum divided by ``rollouts * max_new_tokens``.
+
+This module reproduces that algorithm with :mod:`onnxsim.graph_grad` doing
+the differentiation, so one training update is **one ONNX graph** -- the
+forward pass, the policy loss, the projected backward, global-norm clipping,
+the row-wise Adam and the lift -- that runs on any ONNX runtime/execution
+provider (CPU, CUDA, OpenVINO on an Intel Arc GPU, WebGPU, ...). The host
+only samples rollouts, scores them and, every ``refresh`` updates, refits the
+bases from activations the forward model itself reports
+(:func:`build_calibration_model`).
+
+**How the projected gradient is obtained without ``dW``.** For every
+projected ``MatMul(X, W) -> Y`` the backward slice is seeded at the loss and
+asked for ``dL/dY`` (a target like any other). ``P`` is then two small
+matmuls on tensors the step graph already holds. :func:`onnxsim.graph_grad.
+build_backward`'s MatMul rule also emits ``dL/dW``, but nothing consumes it,
+so :func:`_prune` removes it before the graph ships -- the dense gradient is
+never computed at run time.
+
+**Deliberate differences from the PyTorch reference**, all on the storage
+side rather than the algorithm:
+
+* Weights and optimizer state are float32 graph inputs/outputs. PocketRL
+  keeps BF16 weights shared with its rollout engine plus a 4/8-bit
+  stochastic-rounding remainder, and BF16 momentum -- a storage format, not
+  a change to the update rule, and one ONNX runtimes do not share across
+  sessions anyway.
+* The activation sketch uses numpy's RNG, so a basis is not bit-identical to
+  one PyTorch's generator would draw; it is the same distribution and the
+  same QR/sign-fix/jitter procedure.
+* PocketRL's PPO ratio is ``exp(logp - stop_grad(logp))`` -- identically 1 in
+  value with gradient ``dlogp`` -- because it takes one optimizer update per
+  rollout, so the clip never binds. The step graph therefore writes the
+  surrogate's gradient directly as ``-A * correction * dlogp``, which is what
+  the reference computes.
+"""
+
+from __future__ import annotations
+
+import argparse
+import math
+from dataclasses import dataclass, field
+from typing import Dict, Iterable, List, Optional, Sequence, Tuple
+
+import numpy as np
+import onnx
+import onnx.inliner
+import onnx.shape_inference
+
+from onnxsim import graph_grad, qat_graph
+
+BETAS = (0.9, 0.95)
+EPSILON = 1e-8
+_OPSET = 17
+_IR_VERSION = 8
+
+__all__ = [
+    "BETAS",
+    "EPSILON",
+    "ProjectedLayer",
+    "PolicyStep",
+    "group_advantages",
+    "build_policy_step",
+    "build_calibration_model",
+    "ActivationSketch",
+    "refit_basis",
+    "ActGRATrainer",
+]
+
+
+# --------------------------------------------------------------------------
+# Rewards -> advantages
+# --------------------------------------------------------------------------
+
+
+def group_advantages(rewards: Sequence[float], objective: str = "dr-grpo") -> List[float]:
+    """Advantages for one group of samples drawn from the same prompt.
+
+    ``dr-grpo`` (PocketRL's default) only centers the rewards; ``grpo``
+    additionally divides by their standard deviation (+1e-4).
+    """
+    if objective not in ("dr-grpo", "grpo"):
+        raise ValueError("objective must be 'dr-grpo' or 'grpo'")
+    mean = math.fsum(rewards) / len(rewards)
+    centered = [r - mean for r in rewards]
+    if objective == "grpo":
+        deviation = math.sqrt(math.fsum(v * v for v in centered) / len(centered))
+        return [v / (deviation + 1e-4) for v in centered]
+    return centered
+
+
+# --------------------------------------------------------------------------
+# Step graph construction
+# --------------------------------------------------------------------------
+
+
+@dataclass
+class ProjectedLayer:
+    """One ``MatMul(x, weight) -> y`` whose weight ActGRA trains.
+
+    ``weight`` is ``[d_in, d_out]`` (ONNX MatMul layout -- the transpose of
+    ``nn.Linear.weight``); the projected gradient, momentum and variance are
+    laid out per *output row* exactly as PocketRL's are: ``[d_out, rank]``,
+    ``[d_out, rank]`` and ``[d_out, 1]``.
+    """
+
+    weight: str
+    x: str
+    y: str
+    d_in: int
+    d_out: int
+    rank: int
+
+    @property
+    def basis(self) -> str:
+        return f"{self.weight}.actgra_basis"
+
+    @property
+    def momentum(self) -> str:
+        return f"{self.weight}.actgra_momentum"
+
+    @property
+    def variance(self) -> str:
+        return f"{self.weight}.actgra_variance"
+
+
+@dataclass
+class PolicyStep:
+    """A built step graph plus everything a driver needs to feed it.
+
+    ``state`` maps every state input to the output holding its next value
+    (weights, optimizer moments). Bases are inputs but *not* state -- the
+    graph reads them, the host refits them.
+    """
+
+    model: onnx.ModelProto
+    method: str
+    projected: List[ProjectedLayer]
+    small: List[str]
+    state: Dict[str, str]
+    state_shapes: Dict[str, Tuple[int, ...]]
+    tokens: str
+    batch: int
+    seq: int
+    vocab: int
+    outputs: Dict[str, str] = field(default_factory=dict)
+
+
+def _initializers(model: onnx.ModelProto) -> Dict[str, onnx.TensorProto]:
+    return {t.name: t for t in model.graph.initializer}
+
+
+def _shape_map(model: onnx.ModelProto) -> Dict[str, Tuple[int, ...]]:
+    inferred = onnx.shape_inference.infer_shapes(model, strict_mode=True, data_prop=True)
+    shapes: Dict[str, Tuple[int, ...]] = {}
+    for vi in (
+        list(inferred.graph.input)
+        + list(inferred.graph.value_info)
+        + list(inferred.graph.output)
+    ):
+        dims = vi.type.tensor_type.shape.dim
+        shapes[vi.name] = tuple(
+            d.dim_value if d.HasField("dim_value") else d.dim_param for d in dims
+        )
+    for t in model.graph.initializer:
+        shapes[t.name] = tuple(t.dims)
+    return shapes
+
+
+def _simplify_forward(model: onnx.ModelProto) -> onnx.ModelProto:
+    from onnxsim.onnx_simplifier import simplify as _simplify
+
+    simplified, ok = _simplify(
+        model,
+        skipped_optimizers=["fuse_matmul_add_bias_into_gemm", "fuse_transpose_into_gemm"],
+        import_custom_schemas=False,
+    )
+    if not ok:
+        raise RuntimeError("onnxsim.simplify could not verify the simplified forward model")
+    return _strip_noop_casts(_constants_to_initializers(simplified))
+
+
+def _resolve_unknown_shapes(
+    model: onnx.ModelProto, shapes: Dict[str, Tuple], tokens: str, batch: int, seq: int
+) -> None:
+    """Fills in shapes static inference left symbolic (an exporter's
+    attention-mask plumbing often defeats it) by running the forward once on
+    dummy tokens and reading the concrete shapes of just those tensors."""
+    unknown = [
+        n for n, shape in shapes.items()
+        if any(not isinstance(d, int) for d in shape)
+    ]
+    produced = {o for node in model.graph.node for o in node.output}
+    unknown = [n for n in unknown if n in produced]
+    if not unknown:
+        return
+    inferred = onnx.shape_inference.infer_shapes(model)
+    elem = {vi.name: vi.type.tensor_type.elem_type for vi in inferred.graph.value_info}
+    probe = onnx.ModelProto()
+    probe.CopyFrom(model)
+    del probe.graph.output[:]
+    for name in unknown:
+        vi = onnx.helper.make_tensor_value_info(name, elem.get(name, onnx.TensorProto.FLOAT), None)
+        vi.type.tensor_type.ClearField("shape")
+        probe.graph.output.append(vi)
+    run = _session(probe)
+    values = run({tokens: np.zeros((batch, seq), np.int64)}, unknown)
+    for name, value in zip(unknown, values):
+        shapes[name] = tuple(np.shape(value))
+
+
+def _prune(nodes: Sequence[onnx.NodeProto], keep: Iterable[str]) -> List[onnx.NodeProto]:
+    """Drops every node no kept output depends on (dead-code elimination).
+
+    This is what removes the dense ``dL/dW`` that the MatMul gradient rule
+    emits for every projected weight: ActGRA never reads it.
+    """
+    needed = set(keep)
+    live: List[onnx.NodeProto] = []
+    for node in reversed(nodes):
+        if any(o in needed for o in node.output):
+            live.append(node)
+            needed.update(i for i in node.input if i)
+    live.reverse()
+    return live
+
+
+def _strip_noop_casts(model: onnx.ModelProto) -> onnx.ModelProto:
+    """Removes ``Cast`` nodes whose target type is the type the input already
+    has -- e.g. the ``.to(float32)`` an RMSNorm does around its variance, which
+    is a no-op in a float32 export but which :mod:`onnxsim.graph_grad`
+    (rightly) refuses to differentiate as a float32 Cast."""
+    inferred = onnx.shape_inference.infer_shapes(model)
+    types = {
+        vi.name: vi.type.tensor_type.elem_type
+        for vi in list(inferred.graph.input) + list(inferred.graph.value_info) + list(inferred.graph.output)
+    }
+    types.update({t.name: t.data_type for t in model.graph.initializer})
+    graph_outputs = {o.name for o in model.graph.output}
+    rename: Dict[str, str] = {}
+    kept: List[onnx.NodeProto] = []
+    for node in model.graph.node:
+        for i, name in enumerate(node.input):
+            if name in rename:
+                node.input[i] = rename[name]
+        if node.op_type == "Cast" and node.output[0] not in graph_outputs:
+            to = next(a.i for a in node.attribute if a.name == "to")
+            if types.get(node.input[0]) == to:
+                rename[node.output[0]] = node.input[0]
+                continue
+        kept.append(node)
+    if rename:
+        del model.graph.node[:]
+        model.graph.node.extend(kept)
+    return model
+
+
+def _grad_pow_constant_exponent(ctx, node: onnx.NodeProto, g: str) -> List[Optional[str]]:
+    """``Pow(x, c)`` with a constant scalar ``c`` (an RMSNorm's ``x ** 2``):
+    ``dx = g * c * x^(c-1)``. Kept local to this module rather than added to
+    :mod:`onnxsim.graph_grad`'s table, which only admits ops its WebGPU/NPU
+    step graphs need; a data-dependent exponent is refused."""
+    exponent = ctx.constant(node.input[1])
+    if exponent is None or onnx.numpy_helper.to_array(exponent).size != 1:
+        raise graph_grad.UnsupportedOpError(
+            f"Pow with a non-constant or non-scalar exponent (node {node.output[0]!r})"
+        )
+    c = float(onnx.numpy_helper.to_array(exponent).reshape(()))
+    x = node.input[0]
+    if c == 2.0:
+        local = ctx.b.mul(x, ctx.b.const(2.0))
+    elif c == 1.0:
+        return [g, None]
+    else:
+        local = ctx.b.mul(ctx.b.op("Pow", [x, ctx.b.const(c - 1.0)]), ctx.b.const(c))
+    return [ctx.b.mul(g, local), None]
+
+
+def _gradient_rules() -> Dict[str, "graph_grad.Rule"]:
+    rules = dict(graph_grad._RULES, **graph_grad._PYTHON_ONLY_RULES, **graph_grad._CUSTOM_RULES)
+    rules.setdefault("Pow", _grad_pow_constant_exponent)
+    return rules
+
+
+def _fix_input_shapes(
+    model: onnx.ModelProto, tokens: str, batch: int, seq: int
+) -> onnx.ModelProto:
+    model = onnx.ModelProto.FromString(model.SerializeToString())
+    for vi in model.graph.input:
+        if vi.name == tokens:
+            dims = vi.type.tensor_type.shape.dim
+            if len(dims) != 2:
+                raise ValueError(f"token input {tokens!r} must be rank 2 [batch, seq]")
+            for d, v in zip(dims, (batch, seq)):
+                d.Clear()
+                d.dim_value = v
+    return _strip_noop_casts(_constants_to_initializers(model))
+
+
+def _constants_to_initializers(model: onnx.ModelProto) -> onnx.ModelProto:
+    """Turns ``Constant(value=...)`` nodes into initializers so gradient rules
+    can read operands (a ``Pow`` exponent, a ``Reshape`` shape) that are not
+    themselves downstream of a trainable parameter."""
+    kept: List[onnx.NodeProto] = []
+    for node in model.graph.node:
+        value = next((a for a in node.attribute if a.name == "value"), None) if node.op_type == "Constant" else None
+        if value is not None and value.type == onnx.AttributeProto.TENSOR:
+            t = onnx.TensorProto()
+            t.CopyFrom(value.t)
+            t.name = node.output[0]
+            model.graph.initializer.append(t)
+        else:
+            kept.append(node)
+    del model.graph.node[:]
+    model.graph.node.extend(kept)
+    return model
+
+
+def build_policy_step(
+    forward: onnx.ModelProto,
+    *,
+    batch: int,
+    seq: int,
+    rank: int = 128,
+    method: str = "actgra",
+    frozen: Sequence[str] = (),
+    tokens: Optional[str] = None,
+    logits: Optional[str] = None,
+    max_grad_norm: float = 1.0,
+    emit_gradients: bool = False,
+    simplify: Optional[bool] = None,
+) -> PolicyStep:
+    """Builds one Dr. GRPO + ActGRA training update as an ONNX graph.
+
+    :param forward: a causal LM: one int64 ``[batch, seq]`` token input and a
+        float ``[batch, seq, vocab]`` logits output (the first input/output
+        unless ``tokens``/``logits`` say otherwise). Its trainable parameters
+        are initializers.
+    :param batch, seq: the static rollout batch shape the step is built for
+        (rows are right-padded to ``seq``; the action mask excludes padding).
+    :param rank: ActGRA rank, clamped per layer to ``min(rank, d_in, d_out)``.
+    :param method: ``"actgra"`` (projected row-wise Adam on every 2-D MatMul
+        weight) or ``"dense"`` (full AdamW on them -- PocketRL's ``dense``
+        baseline).
+    :param frozen: initializer names never trained (PocketRL freezes the
+        embedding and ``lm_head``; a ``Gather`` table is frozen implicitly).
+    :param simplify: constant-fold the forward with
+        :func:`onnxsim.onnx_simplifier.simplify` first (Gemm fusions skipped, so
+        trainable weights stay MatMul operands). ``None`` (default) does so
+        only when the graph computes shapes at run time.
+    :param emit_gradients: also output the raw gradients (projected ``P`` for
+        ActGRA, ``dW`` for dense, ``dp`` for small parameters) -- for tests and
+        parity checks.
+
+    Step-graph inputs, besides the state: ``tokens`` (int64 ``[B, T]``),
+    ``target_onehot`` (``[B, T, V]``: row ``t`` is the one-hot of token
+    ``t+1`` at response positions, zero elsewhere), ``rollout_logprobs`` and
+    ``action_mask`` (``[B, T]``, aligned the same way), ``advantages``
+    (``[B, 1]``), and the ``[1]``-shaped scalars ``normalizer``, ``lr``,
+    ``bias_correction1`` (``1 - beta1^t``) and ``bias_correction2``.
+    Outputs: the next state, ``loss``, ``grad_norm`` and ``logprobs``.
+    """
+    if method not in ("actgra", "dense"):
+        raise ValueError("method must be 'actgra' or 'dense'")
+    tokens = tokens or forward.graph.input[0].name
+    logits = logits or forward.graph.output[0].name
+    forward = _fix_input_shapes(forward, tokens, batch, seq)
+    if simplify is None:
+        # An exporter's runtime shape plumbing (Shape -> ... -> Expand of the
+        # attention mask) has no gradient rule but is constant once [B, T] is.
+        simplify = any(n.op_type in ("Shape", "ConstantOfShape", "Range") for n in forward.graph.node)
+    if simplify:
+        forward = _simplify_forward(forward)
+    shapes = _shape_map(forward)
+    _resolve_unknown_shapes(forward, shapes, tokens, batch, seq)
+    inits = _initializers(forward)
+    frozen_set = set(frozen)
+    vocab = int(shapes[logits][-1])
+    if tuple(shapes[logits]) != (batch, seq, vocab):
+        raise ValueError(f"logits {logits!r} must be [batch, seq, vocab], got {shapes[logits]}")
+
+    # Which initializers train, and how.
+    gather_tables = {n.input[0] for n in forward.graph.node if n.op_type == "Gather"}
+    projected: List[ProjectedLayer] = []
+    small: List[str] = []
+    seen = set()
+    for node in forward.graph.node:
+        if node.op_type != "MatMul" or len(node.input) != 2:
+            continue
+        w = node.input[1]
+        t = inits.get(w)
+        if t is None or w in frozen_set or len(t.dims) != 2:
+            continue
+        if t.data_type != onnx.TensorProto.FLOAT:
+            raise ValueError(f"trainable weight {w!r} must be float32")
+        if w in seen:
+            raise ValueError(f"weight {w!r} is read by more than one MatMul; tie-break unsupported")
+        seen.add(w)
+        d_in, d_out = int(t.dims[0]), int(t.dims[1])
+        projected.append(
+            ProjectedLayer(w, node.input[0], node.output[0], d_in, d_out, min(rank, d_in, d_out))
+        )
+    for t in forward.graph.initializer:
+        if (
+            t.name not in seen
+            and t.name not in frozen_set
+            and t.name not in gather_tables
+            and len(t.dims) == 1
+            and t.data_type == onnx.TensorProto.FLOAT
+            and any(t.name in n.input for n in forward.graph.node)
+        ):
+            small.append(t.name)
+    if not projected:
+        raise ValueError("no trainable 2-D MatMul weights found")
+    trainable = [p.weight for p in projected] + small
+
+    b = qat_graph.GraphBuilder(prefix="prl_")
+    # Fixed (non-trainable) initializers of the forward model stay initializers.
+    b.initializer.extend(t for t in forward.graph.initializer if t.name not in trainable)
+    b.nodes.extend(forward.graph.node)
+
+    # --- Dr. GRPO loss -----------------------------------------------------
+    onehot, rollout_lp, mask, adv = "target_onehot", "rollout_logprobs", "action_mask", "advantages"
+    normalizer, lr, bc1, bc2 = "normalizer", "lr", "bias_correction1", "bias_correction2"
+    logprob_start = len(b.nodes)
+    logsm = b.op("LogSoftmax", [logits], "logsoftmax", axis=-1)
+    lp_all = b.op("Mul", [logsm, onehot], "picked")
+    logprobs = b.op("ReduceSum", [lp_all, _i64(b, [-1])], "logprobs", keepdims=0)
+    logprob_nodes = b.nodes[logprob_start:]
+    # Detached importance correction (not part of the differentiated slice).
+    drift = b.op("Sub", [logprobs, rollout_lp], "drift")
+    drift = b.op("Clip", [drift, b.const(-20.0), b.const(20.0)], "drift_clip")
+    correction = b.op("Min", [b.op("Exp", [drift], "ratio"), b.const(2.0)], "correction")
+    weight = b.mul(b.mul(correction, mask), adv)  # [B, T]
+    loss_nodes_start = len(b.nodes)
+    weighted = b.mul(logprobs, weight)
+    total = b.op("ReduceSum", [weighted], "total", keepdims=1)  # [1, 1]
+    total = b.op("Reshape", [total, _i64(b, [1])], "total_1")
+    loss = b.op("Div", [b.op("Neg", [total], "neg_total"), normalizer], "loss")
+    loss_nodes = b.nodes[loss_nodes_start:]
+
+    # --- Backward ----------------------------------------------------------
+    # Differentiate only nodes downstream of a trainable parameter: a Gather
+    # over a frozen embedding table, the detached correction, etc. stay out.
+    grad_tensors = set(trainable)
+    slice_nodes: List[onnx.NodeProto] = []
+    for node in forward.graph.node:
+        if any(i in grad_tensors for i in node.input):
+            slice_nodes.append(node)
+            grad_tensors.update(node.output)
+    slice_nodes += logprob_nodes + loss_nodes
+
+    all_shapes: Dict[str, Tuple] = dict(shapes)
+    all_shapes.update(
+        {
+            onehot: (batch, seq, vocab),
+            rollout_lp: (batch, seq),
+            mask: (batch, seq),
+            adv: (batch, 1),
+            normalizer: (1,),
+        }
+    )
+    tmp = _model_from(b, [], [], extra_inputs={
+        tokens: ((batch, seq), onnx.TensorProto.INT64),
+        onehot: ((batch, seq, vocab), onnx.TensorProto.FLOAT),
+        rollout_lp: ((batch, seq), onnx.TensorProto.FLOAT),
+        mask: ((batch, seq), onnx.TensorProto.FLOAT),
+        adv: ((batch, 1), onnx.TensorProto.FLOAT),
+        normalizer: ((1,), onnx.TensorProto.FLOAT),
+        **{t: (tuple(inits[t].dims), onnx.TensorProto.FLOAT) for t in trainable},
+    }, outputs=[(loss, (1,))])
+    for name, shape in _shape_map(tmp).items():
+        # Keep shapes already resolved concretely (see _resolve_unknown_shapes).
+        all_shapes.setdefault(name, shape)
+
+    seed = b.const(np.ones((1,), np.float32), "dloss")
+    if method == "actgra":
+        targets = [p.y for p in projected] + small
+    else:
+        targets = list(trainable)
+    grads = graph_grad.build_backward(
+        b, slice_nodes, all_shapes, {loss: seed}, targets, rules=_gradient_rules()
+    )
+
+    # Gradients in the layout the optimizer consumes.
+    opt_grads: Dict[str, str] = {}
+    for p in projected:
+        if method == "actgra":
+            x2 = b.op("Reshape", [p.x, _i64(b, [-1, p.d_in])], "x2")
+            dy2 = b.op("Reshape", [grads[p.y], _i64(b, [-1, p.d_out])], "dy2")
+            xq = b.matmul(x2, b.transpose(p.basis, [1, 0]))  # [N, r]
+            opt_grads[p.weight] = b.matmul(b.transpose(dy2, [1, 0]), xq)  # [d_out, r]
+        else:
+            opt_grads[p.weight] = grads[p.weight]  # [d_in, d_out]
+    for s in small:
+        opt_grads[s] = grads[s]
+
+    # Global-norm clip over everything that trains.
+    sq = [b.op("ReduceSum", [b.mul(g, g)], "sq", keepdims=0) for g in opt_grads.values()]
+    acc = sq[0]
+    for s in sq[1:]:
+        acc = b.add(acc, s)
+    grad_norm = b.op("Reshape", [b.sqrt(acc), _i64(b, [1])], "grad_norm")
+    clip = b.op(
+        "Min",
+        [b.const(np.ones(1, np.float32)), b.div(b.const(float(max_grad_norm)), b.op("Max", [grad_norm, b.const(1e-12)]))],
+        "clip",
+    )
+
+    beta1, beta2 = BETAS
+    c_b1, c_b2 = b.const(beta1, "beta1"), b.const(beta2, "beta2")
+    c_1b1, c_1b2 = b.const(1 - beta1, "one_minus_beta1"), b.const(1 - beta2, "one_minus_beta2")
+    eps = b.const(EPSILON, "eps")
+
+    state: Dict[str, str] = {}
+    state_shapes: Dict[str, Tuple[int, ...]] = {}
+    outputs: Dict[str, str] = {"loss": loss, "grad_norm": grad_norm, "logprobs": logprobs}
+
+    def adam_moments(g: str, m: str, v_in: str, row_wise: bool) -> Tuple[str, str, str]:
+        m_next = b.add(b.mul(c_b1, m), b.mul(c_1b1, g))
+        g2 = b.mul(g, g)
+        if row_wise:
+            g2 = b.op("ReduceMean", [g2], "rowmean", axes=[1], keepdims=1)
+        v_next = b.add(b.mul(c_b2, v_in), b.mul(c_1b2, g2))
+        normalized = b.div(b.div(m_next, bc1), b.add(b.sqrt(b.div(v_next, bc2)), eps))
+        return normalized, m_next, v_next
+
+    for p in projected:
+        g = b.mul(opt_grads[p.weight], clip)
+        if method == "actgra":
+            normalized, m_next, v_next = adam_moments(g, p.momentum, p.variance, row_wise=True)
+            scale = b.mul(lr, b.const(-math.sqrt(p.d_in / p.rank), "lift_scale"))
+            update = b.mul(normalized, scale)  # [d_out, r]
+            delta = b.transpose(b.matmul(update, p.basis), [1, 0])  # [d_in, d_out]
+            state_shapes[p.momentum] = (p.d_out, p.rank)
+            state_shapes[p.variance] = (p.d_out, 1)
+        else:
+            normalized, m_next, v_next = adam_moments(g, p.momentum, p.variance, row_wise=False)
+            delta = b.mul(normalized, b.op("Neg", [lr]))
+            state_shapes[p.momentum] = (p.d_in, p.d_out)
+            state_shapes[p.variance] = (p.d_in, p.d_out)
+        w_next = b.add(p.weight, delta)
+        state[p.weight], state[p.momentum], state[p.variance] = w_next, m_next, v_next
+        state_shapes[p.weight] = (p.d_in, p.d_out)
+    for s in small:
+        g = b.mul(opt_grads[s], clip)
+        m_name, v_name = f"{s}.adam_m", f"{s}.adam_v"
+        normalized, m_next, v_next = adam_moments(g, m_name, v_name, row_wise=False)
+        state[s] = b.add(s, b.mul(normalized, b.op("Neg", [lr])))
+        state[m_name], state[v_name] = m_next, v_next
+        dims = tuple(int(d) for d in inits[s].dims)
+        state_shapes[s] = state_shapes[m_name] = state_shapes[v_name] = dims
+
+    # Name every state output after its input so drivers can close the loop by name.
+    renamed: Dict[str, str] = {}
+    for name, out in state.items():
+        renamed[name] = b.op("Identity", [out], hint=f"{name}.next")
+    state = renamed
+    if emit_gradients:
+        for name, g in opt_grads.items():
+            outputs[f"grad:{name}"] = b.op("Identity", [g], hint=f"{name}.grad")
+
+    inputs: Dict[str, Tuple[Tuple, int]] = {
+        tokens: ((batch, seq), onnx.TensorProto.INT64),
+        onehot: ((batch, seq, vocab), onnx.TensorProto.FLOAT),
+        rollout_lp: ((batch, seq), onnx.TensorProto.FLOAT),
+        mask: ((batch, seq), onnx.TensorProto.FLOAT),
+        adv: ((batch, 1), onnx.TensorProto.FLOAT),
+        normalizer: ((1,), onnx.TensorProto.FLOAT),
+        lr: ((1,), onnx.TensorProto.FLOAT),
+        bc1: ((1,), onnx.TensorProto.FLOAT),
+        bc2: ((1,), onnx.TensorProto.FLOAT),
+    }
+    if method == "actgra":
+        for p in projected:
+            inputs[p.basis] = ((p.rank, p.d_in), onnx.TensorProto.FLOAT)
+    for name, shape in state_shapes.items():
+        inputs[name] = (shape, onnx.TensorProto.FLOAT)
+
+    out_list = [(o, state_shapes[n]) for n, o in state.items()]
+    out_list += [(loss, (1,)), (grad_norm, (1,)), (logprobs, (batch, seq))]
+    if emit_gradients:
+        for p in projected:
+            shape = (p.d_out, p.rank) if method == "actgra" else (p.d_in, p.d_out)
+            out_list.append((outputs[f"grad:{p.weight}"], shape))
+        for s in small:
+            out_list.append((outputs[f"grad:{s}"], state_shapes[s]))
+    keep = [o for o, _ in out_list]
+    b.nodes[:] = _prune(b.nodes, keep)
+    model = _model_from(b, [], [], extra_inputs=inputs, outputs=out_list, name=f"pocketrl_{method}_step")
+    used = {i for n in model.graph.node for i in n.input}
+    kept_inits = [t for t in model.graph.initializer if t.name in used]
+    del model.graph.initializer[:]
+    model.graph.initializer.extend(kept_inits)
+    onnx.checker.check_model(model)
+    return PolicyStep(
+        model=model,
+        method=method,
+        projected=projected,
+        small=small,
+        state=state,
+        state_shapes=state_shapes,
+        tokens=tokens,
+        batch=batch,
+        seq=seq,
+        vocab=vocab,
+        outputs=outputs,
+    )
+
+
+def _i64(b: qat_graph.GraphBuilder, values: Sequence[int]) -> str:
+    name = b.name("i64")
+    b.initializer.append(onnx.numpy_helper.from_array(np.asarray(values, np.int64), name))
+    return name
+
+
+def _model_from(
+    b: qat_graph.GraphBuilder,
+    _unused_a,
+    _unused_b,
+    *,
+    extra_inputs: Dict[str, Tuple[Tuple, int]],
+    outputs: Sequence[Tuple[str, Optional[Tuple]]],
+    name: str = "pocketrl",
+) -> onnx.ModelProto:
+    inputs = [
+        onnx.helper.make_tensor_value_info(n, et, list(shape))
+        for n, (shape, et) in extra_inputs.items()
+    ]
+    outs = [
+        onnx.helper.make_tensor_value_info(n, onnx.TensorProto.FLOAT, None if s is None else list(s))
+        for n, s in outputs
+    ]
+    graph = onnx.helper.make_graph(list(b.nodes), name, inputs, outs, initializer=list(b.initializer))
+    opsets = [onnx.helper.make_opsetid("", _OPSET)]
+    if b.functions:
+        opsets += [onnx.helper.make_opsetid(d, 1) for d in sorted({f.domain for f in b.functions})]
+    model = onnx.helper.make_model(graph, opset_imports=opsets, functions=list(b.functions))
+    model.ir_version = _IR_VERSION
+    if b.functions:
+        model = onnx.inliner.inline_local_functions(model)
+    return model
+
+
+# --------------------------------------------------------------------------
+# Basis fitting
+# --------------------------------------------------------------------------
+
+
+def build_calibration_model(forward: onnx.ModelProto, step: PolicyStep) -> onnx.ModelProto:
+    """The forward model with every projected layer's input activation as an
+    extra output, so the host can sketch it for :func:`refit_basis`."""
+    model = _fix_input_shapes(forward, step.tokens, step.batch, step.seq)
+    existing = {o.name for o in model.graph.output}
+    for p in step.projected:
+        if p.x not in existing:
+            # Rank left unstated: no shape field at all, not a rank-0 one.
+            vi = onnx.helper.make_tensor_value_info(p.x, onnx.TensorProto.FLOAT, None)
+            vi.type.tensor_type.ClearField("shape")
+            model.graph.output.append(vi)
+            existing.add(p.x)
+    return model
+
+
+class ActivationSketch:
+    """``omega @ X`` accumulated over calibration tokens, ``omega ~ N(0, 1)``
+    of shape ``[rank, tokens]`` -- PocketRL's ``_ActivationSketch``."""
+
+    def __init__(self, rank: int, width: int, seed: int) -> None:
+        self.value = np.zeros((rank, width), np.float64)
+        self.seed = seed
+        self.tokens = 0
+        self.sequences = 0
+
+    def add(self, activations: np.ndarray) -> None:
+        x = np.asarray(activations, np.float64).reshape(-1, activations.shape[-1])
+        x = x[np.abs(x).max(axis=-1) > 0]
+        if x.shape[0] == 0:
+            return
+        self.sequences += 1
+        rng = np.random.default_rng((self.seed + 65537 * self.sequences) & 0x7FFFFFFFFFFFFFFF)
+        omega = rng.standard_normal((self.value.shape[0], x.shape[0]))
+        self.value += omega @ x
+        self.tokens += x.shape[0]
+
+
+def refit_basis(
+    sketch: np.ndarray,
+    tokens: int,
+    seed: int,
+    old_basis: Optional[np.ndarray] = None,
+    momentum: Optional[np.ndarray] = None,
+) -> Tuple[np.ndarray, Optional[np.ndarray]]:
+    """QR-fits a ``[rank, width]`` orthonormal basis to an activation sketch
+    and transports ``momentum`` (``[d_out, rank]``) from ``old_basis`` into it.
+
+    Same procedure as PocketRL's ``_ProjectedLinear.refit``: scale by
+    ``1/sqrt(tokens)``, add a tiny ±``1e-3 * mean_row_norm / sqrt(width)``
+    jitter so the QR stays well conditioned, take ``Q`` of ``sketchᵀ`` with
+    the signs fixed so ``diag(R) >= 0``.
+    """
+    sketch = np.asarray(sketch, np.float64) / math.sqrt(max(tokens, 1))
+    rank, width = sketch.shape
+    rng = np.random.default_rng((seed + 7919) & 0x7FFFFFFFFFFFFFFF)
+    signs = np.where(rng.integers(0, 2, sketch.shape) > 0, 1.0, -1.0) / math.sqrt(width)
+    mean_norm = max(float(np.linalg.norm(sketch, axis=1).mean()), 1e-6)
+    sketch = sketch + signs * (1e-3 * mean_norm)
+    q, r = np.linalg.qr(sketch.T, mode="reduced")
+    diag = np.sign(np.diag(r))
+    diag[diag == 0] = 1
+    basis = (q * diag).T.astype(np.float32)
+    moved = None
+    if momentum is not None and old_basis is not None:
+        moved = (momentum.astype(np.float64) @ (old_basis.astype(np.float64) @ basis.T.astype(np.float64))).astype(np.float32)
+    return basis, moved
+
+
+# --------------------------------------------------------------------------
+# Driver
+# --------------------------------------------------------------------------
+
+
+def _session(model: onnx.ModelProto, providers: Optional[Sequence] = None):
+    try:
+        import onnxruntime as ort
+    except ImportError:  # pragma: no cover - exercised only without ORT
+        from onnx.reference import ReferenceEvaluator
+
+        ref = ReferenceEvaluator(model)
+        return lambda feeds, names=None: ref.run(names, feeds)
+    opts = ort.SessionOptions()
+    opts.log_severity_level = 3
+    sess = ort.InferenceSession(
+        model.SerializeToString(), opts, providers=list(providers or ["CPUExecutionProvider"])
+    )
+    return lambda feeds, names=None: sess.run(names, feeds)
+
+
+class ActGRATrainer:
+    """Host-side loop around a :class:`PolicyStep`: holds the weights and
+    optimizer state as numpy arrays, refits bases on schedule, and feeds one
+    update per call to :meth:`update`.
+
+    Mirrors PocketRL's ``ActGRA`` object (``needs_refit``/``calibrate``/
+    ``step``), with the forward/backward/optimizer math living in the graph.
+    """
+
+    def __init__(
+        self,
+        forward: onnx.ModelProto,
+        *,
+        batch: int,
+        seq: int,
+        rank: int = 128,
+        refresh: int = 8,
+        lr: float = 1e-6,
+        max_grad_norm: float = 1.0,
+        min_sketch_tokens: int = 0,
+        method: str = "actgra",
+        frozen: Sequence[str] = (),
+        seed: int = 42,
+        providers: Optional[Sequence] = None,
+    ) -> None:
+        self.step_graph = build_policy_step(
+            forward, batch=batch, seq=seq, rank=rank, method=method,
+            frozen=frozen, max_grad_norm=max_grad_norm,
+        )
+        self.refresh = refresh
+        self.lr = lr
+        self.min_sketch_tokens = min_sketch_tokens
+        self.seed = seed
+        self.step_number = 0
+        self._refitted_at = -1
+        inits = _initializers(forward)
+        sg = self.step_graph
+        self.state: Dict[str, np.ndarray] = {}
+        for name, shape in sg.state_shapes.items():
+            if name in inits:
+                self.state[name] = onnx.numpy_helper.to_array(inits[name]).astype(np.float32)
+            else:
+                self.state[name] = np.zeros(shape, np.float32)
+        self.bases: Dict[str, np.ndarray] = {}
+        self._run_step = _session(sg.model, providers)
+        self._step_outputs = [o.name for o in sg.model.graph.output]
+        # Forward models (policy + calibration) read the *current* weights,
+        # so trainable initializers are lifted to inputs.
+        self._forward = self._with_param_inputs(
+            build_calibration_model(forward, sg) if method == "actgra" else _fix_input_shapes(forward, sg.tokens, batch, seq)
+        )
+        self._run_forward = _session(self._forward, providers)
+        self._fwd_outputs = [o.name for o in self._forward.graph.output]
+
+    def _with_param_inputs(self, model: onnx.ModelProto) -> onnx.ModelProto:
+        params = set(self.step_graph.small) | {p.weight for p in self.step_graph.projected}
+        model = onnx.ModelProto.FromString(model.SerializeToString())
+        kept = []
+        for t in model.graph.initializer:
+            if t.name in params:
+                model.graph.input.append(
+                    onnx.helper.make_tensor_value_info(t.name, onnx.TensorProto.FLOAT, list(t.dims))
+                )
+            else:
+                kept.append(t)
+        del model.graph.initializer[:]
+        model.graph.initializer.extend(kept)
+        return model
+
+    @property
+    def params(self) -> Dict[str, np.ndarray]:
+        names = set(self.step_graph.small) | {p.weight for p in self.step_graph.projected}
+        return {n: self.state[n] for n in names}
+
+    def forward(self, tokens: np.ndarray) -> Dict[str, np.ndarray]:
+        feeds = {self.step_graph.tokens: tokens.astype(np.int64), **self.params}
+        return dict(zip(self._fwd_outputs, self._run_forward(feeds)))
+
+    @property
+    def needs_refit(self) -> bool:
+        return (
+            self.step_graph.method == "actgra"
+            and self.step_number % self.refresh == 0
+            and self._refitted_at != self.step_number
+        )
+
+    def calibrate(self, tokens: np.ndarray, valid: np.ndarray) -> None:
+        """Refits every basis from activations at the ``valid`` (``[B, T]``
+        bool: prompt+response, not padding) positions of ``tokens``."""
+        sg = self.step_graph
+        outs = self.forward(tokens)
+        for i, p in enumerate(sg.projected):
+            layer_seed = self.seed * 10007 + i * 1009 + 17
+            sketch = ActivationSketch(p.rank, p.d_in, layer_seed + 100003 + self.step_number)
+            x = outs[p.x].reshape(sg.batch, sg.seq, p.d_in)
+            budget = max(1, self.min_sketch_tokens)
+            for row in range(sg.batch):
+                if sketch.tokens >= budget and self.min_sketch_tokens:
+                    break
+                sketch.add(x[row][valid[row].astype(bool)])
+            if sketch.tokens == 0:
+                raise RuntimeError(f"no calibration activations for {p.weight}")
+            basis, moved = refit_basis(
+                sketch.value, sketch.tokens, sketch.seed,
+                self.bases.get(p.weight), self.state[p.momentum],
+            )
+            self.bases[p.weight] = basis
+            if moved is not None:
+                self.state[p.momentum] = moved
+        self._refitted_at = self.step_number
+
+    def update(
+        self,
+        tokens: np.ndarray,
+        target_onehot: np.ndarray,
+        rollout_logprobs: np.ndarray,
+        action_mask: np.ndarray,
+        advantages: np.ndarray,
+        normalizer: float,
+    ) -> Dict[str, np.ndarray]:
+        """One Dr. GRPO update. Returns ``loss``, ``grad_norm``, ``logprobs``."""
+        if self.needs_refit:
+            raise RuntimeError("call calibrate() before this update (refit is due)")
+        sg = self.step_graph
+        t = self.step_number + 1
+        feeds = {
+            sg.tokens: tokens.astype(np.int64),
+            "target_onehot": target_onehot.astype(np.float32),
+            "rollout_logprobs": rollout_logprobs.astype(np.float32),
+            "action_mask": action_mask.astype(np.float32),
+            "advantages": advantages.reshape(sg.batch, 1).astype(np.float32),
+            "normalizer": np.array([normalizer], np.float32),
+            "lr": np.array([self.lr], np.float32),
+            "bias_correction1": np.array([1 - BETAS[0] ** t], np.float32),
+            "bias_correction2": np.array([1 - BETAS[1] ** t], np.float32),
+            **self.state,
+        }
+        for p in sg.projected:
+            if sg.method == "actgra":
+                feeds[p.basis] = self.bases[p.weight]
+        values = dict(zip(self._step_outputs, self._run_step(feeds)))
+        if not np.isfinite(values[sg.outputs["grad_norm"]]).all():
+            raise FloatingPointError("gradient norm is nonfinite")
+        for name, out in sg.state.items():
+            self.state[name] = values[out]
+        self.step_number = t
+        return {k: values[v] for k, v in sg.outputs.items() if v in values}
+
+
+# --------------------------------------------------------------------------
+# CLI
+# --------------------------------------------------------------------------
+
+
+def main(argv: Optional[Sequence[str]] = None) -> None:
+    parser = argparse.ArgumentParser(
+        prog="python -m onnxsim.pocketrl",
+        description="Build a PocketRL (Dr. GRPO + ActGRA) training-step graph from a causal-LM ONNX model.",
+    )
+    parser.add_argument("model", help="forward model: int64 [B, T] tokens -> [B, T, V] logits")
+    parser.add_argument("-o", "--output", required=True)
+    parser.add_argument("--batch", type=int, required=True)
+    parser.add_argument("--seq", type=int, required=True)
+    parser.add_argument("--rank", type=int, default=128)
+    parser.add_argument("--method", choices=["actgra", "dense"], default="actgra")
+    parser.add_argument("--frozen", action="append", default=[], help="initializer to keep frozen (repeatable)")
+    parser.add_argument("--max-grad-norm", type=float, default=1.0)
+    parser.add_argument("--simplify", action="store_true", help="always constant-fold the forward first")
+    parser.add_argument("--external-data", action="store_true", help="save weights as external data (>2 GB models)")
+    args = parser.parse_args(argv)
+    forward = onnx.load(args.model)
+    step = build_policy_step(
+        forward, batch=args.batch, seq=args.seq, rank=args.rank, method=args.method,
+        frozen=args.frozen, max_grad_norm=args.max_grad_norm,
+        simplify=True if args.simplify else None,
+    )
+    onnx.save(step.model, args.output, save_as_external_data=args.external_data)
+    print(
+        f"wrote {args.output}: {len(step.projected)} projected weights, {len(step.small)} small params, "
+        f"{len(step.model.graph.node)} nodes"
+    )
+
+
+if __name__ == "__main__":
+    main()
