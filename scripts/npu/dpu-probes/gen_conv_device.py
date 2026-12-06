@@ -7,15 +7,14 @@ NEW weights and biases using only the rules we verified:
 Run 1: no activation. Run 2: lower clamp = 0 (Relu). Compared with numpy. Run on H8 after reloc.py."""
 import os
 import struct
-import subprocess
 import sys
 import numpy as np
 from onnx import helper, numpy_helper, TensorProto
 sys.path.insert(0, os.path.expanduser("~"))
 import reloc as R
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))  # zenpu: the NPU through Level Zero
+import zenpu  # noqa: E402
 
-OV = os.path.expanduser("~/openvino_git/bin/intel64/Release")
-ENV = dict(os.environ, LD_LIBRARY_PATH=os.path.expanduser("~/ze-loader/lib") + ":" + OV)
 D = os.path.expanduser("~/npu-dpu/roadmap/gen_conv"); os.makedirs(D, exist_ok=True)
 CIN, COUT, HW = 16, 32, 16
 
@@ -61,18 +60,10 @@ def build(relu):
 
 
 def infer(buf):
-    path = os.path.join(D, "p.blob"); open(path, "wb").write(bytes(buf))
-    od = os.path.join(D, "out"); os.makedirs(od, exist_ok=True)
-    for f in os.listdir(od):
-        os.remove(os.path.join(od, f))
-    try:
-        r = subprocess.run([os.path.join(OV, "infer_tool"), "-m", path, "-d", "NPU", "-i", os.path.join(D, "in.bin"), "-o", od],
-                           env=ENV, cwd=OV, capture_output=True, text=True, timeout=120)
-    except subprocess.TimeoutExpired:
+    out = zenpu.infer_files(buf, [os.path.join(D, "in.bin")])
+    if out is None:
         return None
-    if r.returncode != 0 or not os.listdir(od):
-        return None
-    return np.fromfile(os.path.join(od, os.listdir(od)[0]), dtype=np.float16).astype(np.float64).reshape(COUT, HW * HW)
+    return out.astype(np.float64).reshape(COUT, HW * HW)
 
 
 xp = np.pad(X.astype(np.float64)[0], ((0, 0), (1, 1), (1, 1)))

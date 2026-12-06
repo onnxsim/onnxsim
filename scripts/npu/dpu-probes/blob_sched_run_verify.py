@@ -5,7 +5,7 @@ check, and declare the graph's input and output as the compiler's blob of the ru
 every DPU field that is not about placement or ordering must equal it too. A health run is the caller's business. Each
 inference holds ~/cache/npu.lock; stops at the first device error.
 
-Usage: NPU_COMPILER_SRC=... LD_LIBRARY_PATH=<level-zero loader>:<openvino bin> python blob_sched_run_verify.py
+Usage: NPU_COMPILER_SRC=... python blob_sched_run_verify.py
     [--held-out] [--no-device] [--cases N...]
 """
 import argparse
@@ -125,15 +125,22 @@ class Templates:
 
 
 def io_differences(ours, theirs):
-    """Names of the sections describing the graph's input and output in which two blobs of one graph differ."""
+    """Names of the sections describing the graph's input and output in which two blobs of one graph differ. The tensor
+    descriptions (MetadataSection, the symbols' sizes) must be equal; an I/O buffer may be smaller than the compiler's,
+    not larger: the driver's compiler (8.3) pads some outputs, e.g. 12640 bytes for a [1, 4, 2560] uint8 one that we
+    declare as its 10240."""
     a, b = D.elf_sections(ours), D.elf_sections(theirs)
     out = []
     for name in ("MetadataSection", "io.NetworkInput.0", "io.NetworkOutput.0", "symtab.io.NetworkInput",
                  "symtab.io.NetworkOutput"):
         (oa, na), (ob, nb) = a[name], b[name]
+        if name.startswith("io."):
+            if na > nb:
+                out.append(name)
+            continue
         if name.startswith("symtab"):  # the symbol's size; its section number depends on which sections a blob has
             oa, ob, na, nb = oa + 40, ob + 40, 8, 8
-        if na != nb or (not name.startswith("io.") and ours[oa:oa + na] != theirs[ob:ob + nb]):
+        if na != nb or ours[oa:oa + na] != theirs[ob:ob + nb]:
             out.append(name)
     return out
 

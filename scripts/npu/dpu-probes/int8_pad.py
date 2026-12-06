@@ -7,7 +7,7 @@ Check: each case against a numpy quantized reference and bit for bit against the
 retargeted blob is also compared with the compiler's blob for the padded shape, and is not run if DPU values differ in a
 same-structure case. Stops at the first device error.
 
-Usage: NPU_COMPILER_SRC=... LD_LIBRARY_PATH=<level-zero loader>:<openvino bin> python int8_pad.py [--held-out] [--no-device]
+Usage: NPU_COMPILER_SRC=... python int8_pad.py [--held-out] [--no-device]
 """
 import os
 import sys

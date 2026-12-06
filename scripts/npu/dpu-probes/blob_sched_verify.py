@@ -3,7 +3,7 @@ quantization chained from block to block, against numpy and bit for bit against 
 one after another. A health run (the compiler's own blob) goes first and after any failure. Each inference holds
 ~/cache/npu.lock; stops at the first device error.
 
-Usage: NPU_COMPILER_SRC=... LD_LIBRARY_PATH=<level-zero loader>:<openvino bin> python blob_sched_verify.py [--blocks 1 2]
+Usage: NPU_COMPILER_SRC=... python blob_sched_verify.py [--blocks 1 2]
     [--held-out] [--no-device] [--cases N...] [--positions BLOB...]
 """
 import argparse

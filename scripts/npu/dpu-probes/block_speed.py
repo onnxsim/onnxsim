@@ -2,7 +2,7 @@
 compiler's block blob, our three-conv chain, and three single-conv launches. The last two do not include the add, which the
 host would have to do. Blobs are made first; only the timing runs under `flock ~/cache/npu.lock` (re-run with --time).
 
-Usage: NPU_COMPILER_SRC=... LD_LIBRARY_PATH=<level-zero loader>:<openvino bin> python block_speed.py
+Usage: NPU_COMPILER_SRC=... python block_speed.py
 """
 import json
 import os
@@ -12,6 +12,9 @@ import tempfile
 import time
 
 import numpy as np
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))  # zenpu: the NPU through Level Zero
+import zenpu  # noqa: E402
 
 CASES = [((256, 64, 64, 256), 56), ((512, 128, 128, 512), 28)]
 NAMES = ("ours block", "compiler block", "ours chain, no add", "three launches, no add")
@@ -44,8 +47,7 @@ def build(work):
 
 
 def timed(path):
-    import openvino as ov
-    core = ov.Core()
+    core = zenpu.Core()
     for job in json.load(open(path)):
         def load(p):
             return core.import_model(open(p, "rb").read(), "NPU").create_infer_request()

@@ -12,6 +12,9 @@ import time
 
 import numpy as np
 
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))  # zenpu: the NPU through Level Zero
+import zenpu  # noqa: E402
+
 CASES = [((16, 16, 16), 64, 64), ((16, 32, 48), 64, 32), ((32, 32, 32), 64, 64), ((64, 64, 64), 32, 32), ((32, 64, 16), 64, 32)]
 ROUNDS, CALLS = 8, 100
 
@@ -36,8 +39,7 @@ def build(work):
 
 
 def timed(path):
-    import openvino as ov
-    core = ov.Core()
+    core = zenpu.Core()
     for job in json.load(open(path)):
         reqs = {k: core.import_model(open(job[k], "rb").read(), "NPU").create_infer_request()
                 for k in ("ours", "compiler", "first", "second")}

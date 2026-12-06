@@ -1,8 +1,8 @@
 """Check split_conv.py on the NPU against numpy, and time it against the compiler's own blob for the same conv.
 
-Usage: NPU_COMPILER_SRC=... LD_LIBRARY_PATH=<level-zero loader>:<openvino bin> python split_verify.py [--shapes | --held-out]
+Usage: NPU_COMPILER_SRC=... python split_verify.py [--shapes | --held-out]
        ... python split_verify.py --resnet ~/models/resnet50_opset17.onnx
-Needs compile_tool (OPENVINO_BIN), numpy, onnx and the OpenVINO Python package. Device sections take an flock on
+Needs the NPU driver (../zenpu.py), numpy and onnx. Device sections take an flock on
 ~/cache/npu.lock.
 """
 import argparse
@@ -14,6 +14,10 @@ import decode_dpu as D
 import numpy as np
 import split_conv as S
 from check_field_names import compile_conv
+import sys
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))  # zenpu: the NPU through Level Zero
+import zenpu  # noqa: E402
 
 # cin, cout, kernel, height, width, stride, bias, relu
 SHAPES = [
@@ -135,9 +139,8 @@ def main():
     ap.add_argument("--repeats", type=int, default=10, help="timed runs per round (4 rounds)")
     ap.add_argument("--only", type=int, help="run only this case")
     args = ap.parse_args()
-    import openvino as ov
 
-    core = ov.Core()
+    core = zenpu.Core()
     layouts = D.load_layouts(os.environ["NPU_COMPILER_SRC"])
     work = tempfile.mkdtemp(prefix="dpu_split_")
     templates = S.Templates(work, layouts)

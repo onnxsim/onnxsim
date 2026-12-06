@@ -22,4 +22,5 @@ Caveats:
   4.1e-4 at the shapes listed in that file.
 
 Reproduce with `dpu_single_op.run(op, inputs, out_shape, attrs, consts)`; see `test_dpu_single_op.py` for examples.
-Requires `OPENVINO_COMPILE_TOOL` (or `compile_tool` on PATH) and the level-zero loader on `LD_LIBRARY_PATH`.
+Requires the NPU driver packages only (compiles and runs through `../zenpu.py`). The census above was made with
+`compile_tool` of an OpenVINO build.

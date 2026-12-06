@@ -2,7 +2,7 @@
 launches of the compiler's blobs and against the fused fp16 chain of the same shape (chain_retarget.py). Blobs are made
 first; only the timing runs under `flock ~/cache/npu.lock` (the script re-runs itself with --time).
 
-Usage: NPU_COMPILER_SRC=... LD_LIBRARY_PATH=<level-zero loader>:<openvino bin> python int8_chain_speed.py
+Usage: NPU_COMPILER_SRC=... python int8_chain_speed.py
 """
 import json
 import os
@@ -12,6 +12,9 @@ import tempfile
 import time
 
 import numpy as np
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))  # zenpu: the NPU through Level Zero
+import zenpu  # noqa: E402
 
 CASES = [((16, 16, 16), 64, 64), ((16, 32, 48), 64, 32), ((32, 32, 32), 64, 64), ((64, 64, 64), 32, 32), ((32, 64, 16), 64, 32)]
 NAMES = ("int8 fused", "int8 fused compiler", "int8 two launches", "fp16 fused")
@@ -44,8 +47,7 @@ def build(work):
 
 
 def timed(path):
-    import openvino as ov
-    core = ov.Core()
+    core = zenpu.Core()
     for job in json.load(open(path)):
         reqs = {k: core.import_model(open(job[k], "rb").read(), "NPU").create_infer_request()
                 for k in ("ours", "compiler", "first", "second", "fp16")}

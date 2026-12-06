@@ -5,7 +5,6 @@ Output: y = Add(p, q). Sweep C in {8, 16, 32, 64}; hold out C = 40.
 Control P0: main chain alone (no side branch). Fit each literal, non-relocated word as a + b*C; check the held-out prediction.
 Compile only. Run on H8 after reloc.py and litdiff.py."""
 import os
-import subprocess
 import sys
 import numpy as np
 import onnx
@@ -13,9 +12,9 @@ from onnx import helper, numpy_helper, TensorProto
 sys.path.insert(0, os.path.expanduser("~"))
 import reloc as R  # noqa: F401  (ELF helpers)
 import litdiff as L
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))  # zenpu: the NPU through Level Zero
+import zenpu  # noqa: E402
 
-OV = os.path.expanduser("~/openvino_git/bin/intel64/Release")
-ENV = dict(os.environ, LD_LIBRARY_PATH=os.path.expanduser("~/ze-loader/lib") + ":" + OV)
 D = os.path.expanduser("~/npu-dpu/roadmap/addr2"); os.makedirs(D, exist_ok=True)
 SWEEP = [8, 16, 32, 64]
 HELD = 40
@@ -43,9 +42,7 @@ def compile_graph(name, C):
     m = helper.make_model(g, opset_imports=[helper.make_opsetid("", 17)]); m.ir_version = 9
     p = os.path.join(D, name + ".onnx"); onnx.save(m, p)
     blob = p[:-5] + ".blob"
-    r = subprocess.run([os.path.join(OV, "compile_tool"), "-m", p, "-d", "NPU", "-o", blob, "-ip", "FP16", "-op", "FP16"],
-                       env=ENV, cwd=OV, capture_output=True, text=True)
-    assert r.returncode == 0, r.stderr[-300:]
+    zenpu.compile_tool(p, blob, "FP16", "FP16")
     return blob
 
 

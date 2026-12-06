@@ -1,9 +1,11 @@
-"""PLaMo 3 Translate 2B on the Intel NPU through OpenVINO's own compiler (the baseline for our own generator).
+"""PLaMo 3 Translate 2B on the Intel NPU through the NPU driver's own compiler, without OpenVINO.
 
 The decoder layers are exported one per graph by scripts/axera/plamo3_onnx.py (build_block: a block of --rows token
-positions, a static KV cache of --cache-len slots), plus an int8 LM head; OpenVINO compiles each for the NPU. Weights are
-int8 per column, or int4 per column from GPTQ codes (--int4 QDIR, from scripts/axera/plamo3_gptq.py --group 2560 and 10240,
-given to OpenVINO as DequantizeLinear of an INT4 initializer so that its NPU compile keeps them packed). The host keeps the
+positions, a static KV cache of --cache-len slots), plus an int8 LM head. `compile` writes each as OpenVINO IR
+(../ov_ir.py) and has the Level Zero driver's compiler build it (../zenpu.py); `run` loads the blobs through Level Zero.
+Only the NPU driver packages are needed (intel-level-zero-npu, intel-driver-compiler-npu). Weights are int8 per column,
+or int4 per column from GPTQ codes (--int4 QDIR, from scripts/axera/plamo3_gptq.py --group 0, written as DequantizeLinear
+of an INT4 initializer so that the NPU compile keeps them packed). The host keeps the
 embedding table (fp16) and the KV caches. The prompt goes in --rows tokens per pass; each generated token is one pass with
 one real row (a pass costs about the same either way: the weights' bandwidth dominates).
 
@@ -29,6 +31,7 @@ import numpy as np
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "..", "..", "axera"))
 sys.path.insert(0, HERE)
+sys.path.insert(0, os.path.join(HERE, ".."))  # zenpu
 
 STOP = (1, 16)  # <|plamo:bos|>, <|plamo:tag|>: the model ends a translation with either
 
@@ -61,7 +64,7 @@ def int4_dequantize(b, name, q, s):
     from onnx import helper as h
 
     if s.shape[0] != 1:
-        raise ValueError("only per-column int4 (one group): OpenVINO's NPU compile expands group-wise int4")
+        raise ValueError("only per-column int4 (one group): the NPU compiler expands group-wise int4")
     K, N = q.shape
     b.inits.append(h.make_tensor(name + "_q4", T.INT4, [K, N], np.asarray(q, np.int8).flatten().tolist()))
     scale = b.const(name + "_s", s[0].astype(np.float32))
@@ -140,47 +143,54 @@ def export(checkpoint, out, cache_len, rows, int4):
               open(os.path.join(out, "meta.json"), "w"))
 
 
-def config(turbo):
-    return {"NPU_TURBO": "YES"} if turbo else {}
-
-
 def compile_all(out, turbo):
-    import openvino as ov
+    """Compile each graph with the NPU driver's own compiler: ONNX -> OpenVINO IR (`../ov_ir.py`) -> Level Zero
+    (`../zenpu.py`). No OpenVINO install is needed; the blobs equal what OpenVINO's NPU plugin compiles."""
+    import onnx
+    import ov_ir
+    import zenpu
 
-    core = ov.Core()
+    dev = zenpu.Device()
     meta = json.load(open(os.path.join(out, "meta.json")))
     for name in ["layer%02d" % i for i in range(meta["layers"])] + ["head"]:
         blob = os.path.join(out, name + ".blob")
         if os.path.exists(blob):
             continue
         t = time.time()
-        compiled = core.compile_model(os.path.join(out, name + ".onnx"), "NPU", config(turbo))
+        xml, weights, io = ov_ir.to_ir(onnx.load(os.path.join(out, name + ".onnx")))
+        graph = dev.compile(xml, weights, ov_ir.build_flags(io, turbo=turbo))
+        del xml, weights
         with open(blob + ".part", "wb") as f:
-            f.write(compiled.export_model().getvalue())
+            f.write(graph.native())
         os.replace(blob + ".part", blob)  # a failed run leaves no blob that looks finished
         print("%s compiled in %.0f s, %.0f MB" % (name, time.time() - t, os.path.getsize(blob) / 2**20), flush=True)
-        del compiled
+        del graph
 
 
 class Npu:
-    def __init__(self, out, turbo):
-        import openvino as ov
+    """The blobs on the NPU through the Level Zero driver (`../zenpu.py`). Each layer's KV cache lives in that layer
+    graph's own input buffers, so a pass copies only the new rows into them."""
 
-        core = ov.Core()
+    def __init__(self, out, turbo):
+        import zenpu
+
         self.meta = dict({"rows": 1}, **json.load(open(os.path.join(out, "meta.json"))))  # one-token exports had no rows
+        dev = zenpu.Device(turbo=turbo)
 
         def load(name):
             with open(os.path.join(out, name + ".blob"), "rb") as f:
-                return core.import_model(f.read(), "NPU", config(turbo)).create_infer_request()
+                return dev.graph(f.read())
 
-        self.layers = [load("layer%02d" % i) for i in range(self.meta["layers"])]
+        L, C, nkv, hd, H, R = (self.meta[k] for k in ["layers", "cache_len", "nkv", "hd", "H", "rows"])
+        self.layers = [load("layer%02d" % i) for i in range(L)]
         self.head = load("head")
         self.embed = np.load(os.path.join(out, "embed.npy"), mmap_mode="r")
-        C, nkv, hd = self.meta["cache_len"], self.meta["nkv"], self.meta["hd"]
-        self.k = np.zeros((self.meta["layers"], nkv, C, hd), np.float32)
-        self.v = np.zeros_like(self.k)
+        self.k = [g.view("past_k_%d" % i, (nkv, C, hd)) for i, g in enumerate(self.layers)]
+        self.v = [g.view("past_v_%d" % i, (nkv, C, hd)) for i, g in enumerate(self.layers)]
+        for a in self.k + self.v:
+            a[...] = 0
         self.pos = 0
-        self.layer_s = np.zeros(self.meta["layers"])
+        self.layer_s = np.zeros(L)
 
     def feed(self, tokens, logits_rows):
         """Feed up to `rows` tokens in one pass; returns the logits after each row in `logits_rows`."""
@@ -192,19 +202,27 @@ class Npu:
         mask[:, :self.pos] = 0
         for r in range(R):
             mask[r, C:C + min(r, n - 1) + 1] = 0  # itself and the real rows before it
-        hidden = np.zeros((R, self.meta["H"]), np.float32)
+        H, nkv, hd = self.meta["H"], self.meta["nkv"], self.meta["hd"]
+        hidden = np.zeros((R, H), np.float32)
         hidden[:n] = self.embed[np.asarray(tokens)]
         pos = np.arange(self.pos, self.pos + R, dtype=np.int64)
-        for i, r in enumerate(self.layers):
+        for i, g in enumerate(self.layers):
+            g.view("hidden", (R, H))[...] = hidden
+            g.view("position_ids", (R,))[...] = pos
+            g.view("attn_mask", (R, C + R))[...] = mask
             t = time.perf_counter()
-            res = r.infer({"hidden": hidden, "position_ids": pos, "attn_mask": mask,
-                           "past_k_%d" % i: self.k[i], "past_v_%d" % i: self.v[i]})
+            g.run()
             self.layer_s[i] += time.perf_counter() - t
-            hidden = np.array(res["hidden_out"])
-            self.k[i][:, self.pos:self.pos + n] = np.array(res["k_new_%d" % i])[:, :n]
-            self.v[i][:, self.pos:self.pos + n] = np.array(res["v_new_%d" % i])[:, :n]
+            hidden = g.view("hidden_out", (R, H))
+            self.k[i][:, self.pos:self.pos + n] = g.view("k_new_%d" % i, (nkv, R, hd))[:, :n]
+            self.v[i][:, self.pos:self.pos + n] = g.view("v_new_%d" % i, (nkv, R, hd))[:, :n]
         self.pos += n
-        return [np.array(self.head.infer({"hidden": hidden[r:r + 1]})["logits"])[0] for r in logits_rows]
+        logits = []
+        for r in logits_rows:
+            self.head.view("hidden", (1, H))[...] = hidden[r:r + 1]
+            self.head.run()
+            logits.append(self.head.view("logits", (-1,)).copy())
+        return logits
 
 
 def reference_logits(checkpoint, ids):

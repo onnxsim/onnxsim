@@ -1,21 +1,22 @@
 """Check add_retarget.py: compare its blobs with the compiler's own for the same shapes, then run them on the NPU against
 numpy. Each run uses one template (with Relu if --relu-template).
 
-Usage: NPU_COMPILER_SRC=... LD_LIBRARY_PATH=<level-zero loader>:<openvino bin> python add_verify.py [--held-out | --bounds]
+Usage: NPU_COMPILER_SRC=... python add_verify.py [--held-out | --bounds]
     [--relu-template] [--no-device]
-Needs compile_tool and infer_tool (OPENVINO_BIN), numpy and onnx. Each device run holds ~/cache/npu.lock.
+Needs the NPU driver (../zenpu.py), numpy and onnx. Each device run holds ~/cache/npu.lock.
 """
 import os
-import subprocess
 import sys
 import tempfile
 
 import add_retarget as A
 import decode_dpu as D
 import numpy as np
-from check_field_names import OV
 from onnx import TensorProto, helper, save
 from verify_retarget import OTHER_STRUCTURE, differing_sections
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))  # zenpu: the NPU through Level Zero
+import zenpu  # noqa: E402
 
 TEMPLATE = (64, 16, 16)  # channels, height, width
 # ResNet50's residual adds are (256, 56, 56), (512, 28, 28), (1024, 14, 14) and (2048, 7, 7)
@@ -43,8 +44,7 @@ def compile_add(work, name, c, h, w, relu):
     path = os.path.join(work, name + ".onnx")
     save(model, path)
     blob = path[:-5] + ".blob"
-    subprocess.run([os.path.join(OV, "compile_tool"), "-m", path, "-d", "NPU", "-o", blob, "-ip", "FP16", "-op", "FP16"],
-                   check=True, capture_output=True, cwd=work)
+    zenpu.compile_tool(path, blob, "FP16", "FP16")
     return blob
 
 
@@ -62,20 +62,11 @@ def dpu_diff(work, mine, ref, layouts):
 
 
 def infer(work, blob, a, b):
-    out = tempfile.mkdtemp(dir=work)
-    a.tofile(os.path.join(out, "a.bin"))
-    b.tofile(os.path.join(out, "b.bin"))
-    open(os.path.join(out, "p.blob"), "wb").write(blob)
-    res = os.path.join(out, "res")
-    os.mkdir(res)
-    inputs = "%s,%s" % (os.path.join(out, "a.bin"), os.path.join(out, "b.bin"))  # in model input order
-    r = subprocess.run(["flock", os.path.expanduser("~/cache/npu.lock"), os.path.join(OV, "infer_tool"), "-m",
-                        os.path.join(out, "p.blob"), "-d", "NPU", "-i", inputs, "-o", res],
-                       capture_output=True, text=True, timeout=600, cwd=out)
-    if r.returncode != 0 or not os.listdir(res):
-        print(r.stdout[-500:], r.stderr[-500:])
+    try:
+        return zenpu.infer_tool(blob, a, b, timeout=600)[0]  # in model input order
+    except zenpu.ZeError as e:
+        print(e)
         return None
-    return np.fromfile(os.path.join(res, os.listdir(res)[0]), np.float16)
 
 
 def main():

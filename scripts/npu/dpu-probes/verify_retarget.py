@@ -2,18 +2,19 @@
 numpy. Templates are compiled at 16x16, or at 32x16 for the held-out set. A template the compiler has already split into
 several transfers is refused (it did so for some of these convs at 32x48).
 
-Usage: NPU_COMPILER_SRC=... LD_LIBRARY_PATH=<level-zero loader>:<openvino bin> python verify_retarget.py [--held-out | --third] [--options] [--rich-templates] [--no-device]
-Needs compile_tool and infer_tool (OPENVINO_BIN), numpy and onnx. Runs one inference at a time.
+Usage: NPU_COMPILER_SRC=... python verify_retarget.py [--held-out | --third] [--options] [--rich-templates] [--no-device]
+Needs the NPU driver (../zenpu.py), numpy and onnx. Runs one inference at a time.
 """
 import os
-import subprocess
 import sys
 import tempfile
 
 import decode_dpu as D
 import numpy as np
 import retarget_conv as T
-from check_field_names import OV, compile_conv
+from check_field_names import compile_conv
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))  # zenpu: the NPU through Level Zero
+import zenpu  # noqa: E402
 
 CONVS = [(16, 32, 3), (32, 32, 3), (16, 64, 1), (64, 48, 5), (48, 16, 3), (16, 32, 1), (32, 96, 3)]  # cin, cout, kernel
 SIZES = [(32, 16), (16, 32), (32, 48), (48, 64), (64, 32), (16, 64), (80, 48)]  # height, width
@@ -75,16 +76,10 @@ def options(rng, cin, cout, k):
 
 
 def infer(work, blob, x):
-    out = tempfile.mkdtemp(dir=work)
-    x.tofile(os.path.join(out, "in.bin"))
-    open(os.path.join(out, "p.blob"), "wb").write(blob)
-    res = os.path.join(out, "res")
-    os.mkdir(res)
-    r = subprocess.run([os.path.join(OV, "infer_tool"), "-m", os.path.join(out, "p.blob"), "-d", "NPU", "-i",
-                        os.path.join(out, "in.bin"), "-o", res], capture_output=True, text=True, timeout=120, cwd=out)
-    if r.returncode != 0 or not os.listdir(res):
+    try:
+        return zenpu.infer_tool(blob, x, timeout=120)[0].astype(np.float64)
+    except zenpu.ZeError:
         return None
-    return np.fromfile(os.path.join(res, os.listdir(res)[0]), np.float16).astype(np.float64)
 
 
 def main():

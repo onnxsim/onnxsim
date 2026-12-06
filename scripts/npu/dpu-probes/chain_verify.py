@@ -1,19 +1,20 @@
 """Check chain_retarget.py: retarget two-conv templates (compiled at 16x16), compare with the compiler's blob for the same
 graph, and run on the NPU against numpy. Each inference is run under `flock ~/cache/npu.lock`.
 
-Usage: NPU_COMPILER_SRC=... LD_LIBRARY_PATH=<level-zero loader>:<openvino bin> python chain_verify.py [--held-out] [--options] [--serialize] [--no-device]
+Usage: NPU_COMPILER_SRC=... python chain_verify.py [--held-out] [--options] [--serialize] [--no-device]
 """
 import os
-import subprocess
 import sys
 import tempfile
 
 import chain_decode as C
 import chain_retarget as R
 import numpy as np
-from check_field_names import OV
 from onnx import TensorProto, helper, numpy_helper, save
 from verify_retarget import differing_sections, numpy_conv
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))  # zenpu: the NPU through Level Zero
+import zenpu  # noqa: E402
 
 CHAINS = [(16, 32, 48, 3, 3), (32, 16, 16, 3, 3), (64, 16, 32, 3, 3), (32, 64, 16, 3, 3), (16, 16, 16, 3, 3), (16, 64, 32, 1, 3)]
 SIZES = [(16, 32), (32, 32), (48, 16), (32, 64), (48, 48), (64, 32)]
@@ -42,8 +43,7 @@ def compile_chain(work, name, c, k, h, w, s, weights, bias, relu):
     path = os.path.join(work, name + ".onnx")
     save(model, path)
     blob = path[:-5] + ".blob"
-    subprocess.run([os.path.join(OV, "compile_tool"), "-m", path, "-d", "NPU", "-o", blob, "-ip", "FP16", "-op", "FP16"],
-                   check=True, capture_output=True, cwd=work)
+    zenpu.compile_tool(path, blob, "FP16", "FP16")
     return blob
 
 
@@ -63,17 +63,10 @@ def options(rng, c, k, h, w):
 
 
 def infer(work, blob, x):
-    out = tempfile.mkdtemp(dir=work)
-    x.tofile(os.path.join(out, "in.bin"))
-    open(os.path.join(out, "p.blob"), "wb").write(blob)
-    res = os.path.join(out, "res")
-    os.mkdir(res)
-    r = subprocess.run(["flock", os.path.expanduser("~/cache/npu.lock"), "timeout", "60", os.path.join(OV, "infer_tool"), "-m",
-                        os.path.join(out, "p.blob"), "-d", "NPU", "-i", os.path.join(out, "in.bin"), "-o", res],
-                       capture_output=True, text=True, cwd=out)
-    if r.returncode != 0 or not os.listdir(res):
-        sys.exit("device error (rc %d): %s" % (r.returncode, r.stderr[-800:]))
-    return np.fromfile(os.path.join(res, os.listdir(res)[0]), np.float16).astype(np.float64)
+    try:
+        return zenpu.infer_tool(blob, x, timeout=60)[0].astype(np.float64)
+    except zenpu.ZeError as e:
+        sys.exit("device error: %s" % e)
 
 
 def main():

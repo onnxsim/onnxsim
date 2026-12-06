@@ -2,7 +2,7 @@
 fp16 conv of the same shape retargeted by retarget_conv.py. Blobs are made first; only the timing runs under
 `flock ~/cache/npu.lock` (the script re-runs itself with --time). Times are of one in-process OpenVINO launch.
 
-Usage: NPU_COMPILER_SRC=... LD_LIBRARY_PATH=<level-zero loader>:<openvino bin> python int8_speed.py
+Usage: NPU_COMPILER_SRC=... python int8_speed.py
 """
 import json
 import os
@@ -12,6 +12,9 @@ import tempfile
 import time
 
 import numpy as np
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))  # zenpu: the NPU through Level Zero
+import zenpu  # noqa: E402
 
 CASES = [(16, 32, 3, 64, 64), (64, 64, 3, 64, 32), (64, 128, 3, 32, 32), (128, 128, 1, 32, 32), (32, 64, 3, 64, 64), (64, 64, 1, 64, 64), (128, 64, 3, 32, 16)]
 ROUNDS, CALLS = 9, 100
@@ -44,8 +47,7 @@ def build(work):
 
 
 def timed(path):
-    import openvino as ov
-    core = ov.Core()
+    core = zenpu.Core()
     names = ("int8", "int8 compiler", "fp16")
     for job in json.load(open(path)):
         reqs = {k: core.import_model(open(job[k], "rb").read(), "NPU").create_infer_request() for k in names}

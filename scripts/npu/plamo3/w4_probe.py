@@ -1,17 +1,21 @@
-"""One decode-step matmul [1, K] x [K, N] (PLaMo 3's gate/up projection) with int8 or int4 weights, given to OpenVINO as
-ONNX DequantizeLinear, compiled for the NPU: blob size, median launch time and error against the dequantized weights.
+"""One decode-step matmul [1, K] x [K, N] (PLaMo 3's gate/up projection) with int8 or int4 weights, written as ONNX
+DequantizeLinear and compiled by the NPU driver's compiler (../zenpu.py): blob size, median launch time and error against
+the dequantized weights.
 
 Usage: python w4_probe.py   (writes its graphs under $W4_PROBE_DIR, default ./w4_probe)
 """
 import os
+import sys
 import time
 
 import numpy as np
 import onnx
-import openvino as ov
 from onnx import TensorProto as T
 from onnx import helper as h
 from onnx import numpy_helper as nh
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))  # zenpu: the NPU through Level Zero
+import zenpu  # noqa: E402
 
 K, N = 2560, 20480
 
@@ -50,7 +54,7 @@ def main():
     rng = np.random.default_rng(0)
     B = (rng.standard_normal((K, N)) * 0.02).astype(np.float32)
     x = rng.standard_normal((1, K)).astype(np.float32)
-    core = ov.Core()
+    core = zenpu.Core()
     for kind in ("int8", "int4col", "int4g128"):
         path, deq = build(kind, B, work)
         compiled = core.compile_model(path, "NPU", {"NPU_TURBO": "YES"})

@@ -3,15 +3,14 @@ row of 16 fp16). Hypothesis: adding 0x40 bytes (two rows) to channel c's word ma
 bias: predicted output[c] = W[c+2] . x + bias[c]. Checked for channels 0 and 5 against the device. Run on H8 after reloc.py."""
 import os
 import struct
-import subprocess
 import sys
 import numpy as np
 from onnx import helper, numpy_helper, TensorProto
 sys.path.insert(0, os.path.expanduser("~"))
 import reloc as R
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))  # zenpu: the NPU through Level Zero
+import zenpu  # noqa: E402
 
-OV = os.path.expanduser("~/openvino_git/bin/intel64/Release")
-ENV = dict(os.environ, LD_LIBRARY_PATH=os.path.expanduser("~/ze-loader/lib") + ":" + OV)
 D = os.path.expanduser("~/npu-dpu/roadmap/record"); os.makedirs(D, exist_ok=True)
 C, K, HW = 8, 16, 16
 inp = helper.make_tensor_value_info("x", TensorProto.FLOAT16, [1, C, HW, HW])
@@ -30,18 +29,10 @@ Bf = B.astype(np.float64)
 
 
 def infer(buf):
-    p = os.path.join(D, "p.blob"); open(p, "wb").write(bytes(buf))
-    od = os.path.join(D, "out"); os.makedirs(od, exist_ok=True)
-    for f in os.listdir(od):
-        os.remove(os.path.join(od, f))
-    try:
-        r = subprocess.run([os.path.join(OV, "infer_tool"), "-m", p, "-d", "NPU", "-i", os.path.join(D, "in.bin"), "-o", od],
-                           env=ENV, cwd=OV, capture_output=True, text=True, timeout=120)
-    except subprocess.TimeoutExpired:
+    out = zenpu.infer_files(buf, [os.path.join(D, "in.bin")])
+    if out is None:
         return None
-    if r.returncode != 0 or not os.listdir(od):
-        return None
-    return np.fromfile(os.path.join(od, os.listdir(od)[0]), dtype=np.float16).astype(np.float64).reshape(K, HW * HW)
+    return out.astype(np.float64).reshape(K, HW * HW)
 
 
 for c in (0, 5):

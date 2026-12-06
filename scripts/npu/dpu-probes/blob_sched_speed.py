@@ -6,7 +6,7 @@ shortcut instead (ResNet50's first stages): our single blob, the compiler's sing
 --mlp does the same for runs of int8 transformer MLP blocks (mlp_block.py); --linear times streamed linear layers
 (blob_sched.linear) against the compiler's blob of the same layer.
 
-Usage: NPU_COMPILER_SRC=... LD_LIBRARY_PATH=<level-zero loader>:<openvino bin> python blob_sched_speed.py [--runs | --mlp | --linear]
+Usage: NPU_COMPILER_SRC=... python blob_sched_speed.py [--runs | --mlp | --linear]
 """
 import json
 import os
@@ -16,6 +16,9 @@ import tempfile
 import time
 
 import numpy as np
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))  # zenpu: the NPU through Level Zero
+import zenpu  # noqa: E402
 
 # (channels, height = width, blocks); ResNet50 has two blocks of 256 channels at 56x56 in a row and three of 512 at 28x28
 CASES = [((64, 16, 16, 64), 28, 2), ((64, 16, 16, 64), 28, 4), ((64, 16, 16, 64), 28, 6), ((256, 64, 64, 256), 56, 2),
@@ -132,8 +135,7 @@ def build(work):
 
 
 def timed(path, turbo):
-    import openvino as ov
-    core = ov.Core()
+    core = zenpu.Core()
     for job in json.load(open(path)):
         def load(p):
             return core.import_model(open(p, "rb").read(), "NPU", {"NPU_TURBO": "YES"} if turbo else {}).create_infer_request()

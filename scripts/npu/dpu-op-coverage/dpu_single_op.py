@@ -1,20 +1,20 @@
 """Run one ONNX op on the Intel NPU through a blob that OpenVINO's compiler produces for that op alone.
 
 Used for ops that the compiler places on the DPU without SHAVE code (see NOTES.md for the census). Each (op, attrs, shapes)
-is compiled once with compile_tool (FP32 I/O) and cached in memory; calls then import the blob and run in-process.
+is compiled once by the NPU driver's compiler (FP32 I/O) and cached in memory; calls then import the blob and run in-process.
 
-Requires OPENVINO_COMPILE_TOOL (or compile_tool on PATH), the OpenVINO Python package, and the level-zero loader on
-LD_LIBRARY_PATH if it is not in the default path.
+Requires the NPU driver packages (../zenpu.py).
 """
 import hashlib
 import os
-import shutil
-import subprocess
 import tempfile
 
 import numpy as np
 import onnx
 from onnx import helper, numpy_helper, TensorProto
+import sys
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))  # zenpu: the NPU through Level Zero
+import zenpu  # noqa: E402
 
 _WORK = os.path.join(tempfile.gettempdir(), "onnxsim_dpu_single_op")
 _CORE = None
@@ -24,8 +24,7 @@ _CACHE = {}
 def _core():
     global _CORE
     if _CORE is None:
-        import openvino as ov
-        _CORE = ov.Core()
+        _CORE = zenpu.Core()
     return _CORE
 
 
@@ -76,10 +75,5 @@ def _compile(key, op_type, names, attrs, graph_inputs, inits, out_shape):
     m = helper.make_model(g, opset_imports=[helper.make_opsetid("", 17)])
     m.ir_version = 9
     onnx.save(m, path)
-    tool = os.environ.get("OPENVINO_COMPILE_TOOL") or shutil.which("compile_tool")
-    if not tool:
-        raise RuntimeError("compile_tool not found: set OPENVINO_COMPILE_TOOL")
-    r = subprocess.run([tool, "-m", path, "-d", "NPU", "-o", blob, "-ip", "FP32", "-op", "FP32"], capture_output=True, text=True)
-    if r.returncode != 0:
-        raise RuntimeError("compile_tool failed for %s: %s" % (op_type, r.stderr[-300:]))
+    zenpu.compile_tool(path, blob, "FP32", "FP32")
     return _core().import_model(open(blob, "rb").read(), "NPU").create_infer_request()

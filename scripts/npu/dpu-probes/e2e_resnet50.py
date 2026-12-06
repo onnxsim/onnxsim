@@ -6,12 +6,12 @@ classifier on the host in numpy. Templates are compiled with random dense weight
 On the first image every conv's output is also compared with a compiler blob of the same conv with the real weights.
 Reports top-1 against the labels for this path and for onnxruntime on the same QDQ model, and the time per image.
 
-Usage: NPU_COMPILER_SRC=... LD_LIBRARY_PATH=<level-zero loader>:<openvino bin> python e2e_resnet50.py MODEL.onnx LIST.txt
+Usage: NPU_COMPILER_SRC=... python e2e_resnet50.py MODEL.onnx LIST.txt
     [--images N] [--blocks] [--turbo]
 --turbo loads every blob, and compiles the whole-model comparison, with NPU_TURBO (see launch_slowdown.py; it may raise
 power draw).
 --blocks runs each identity block it can as one blob made by block_retarget.py (three convs and the add).
-LIST.txt: lines "image-path ImageNet-class-index". Needs PIL, onnx, onnxruntime and the OpenVINO Python package.
+LIST.txt: lines "image-path ImageNet-class-index". Needs PIL, onnx, onnxruntime and the NPU driver (../zenpu.py).
 """
 import argparse
 import os
@@ -20,6 +20,9 @@ import tempfile
 import time
 
 import numpy as np
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))  # zenpu: the NPU through Level Zero
+import zenpu  # noqa: E402
 
 MEAN = np.array([0.485, 0.456, 0.406], np.float32)
 STD = np.array([0.229, 0.224, 0.225], np.float32)
@@ -160,11 +163,10 @@ def main():
     import int8_common as Q
     import int8_group as G
     import onnxruntime as ort
-    import openvino as ov
 
     layouts = C.load_layouts(os.environ["NPU_COMPILER_SRC"])  # the DPU registers, plus the DMA ones blocks need
     work = tempfile.mkdtemp(prefix="e2e_")
-    core = ov.Core()
+    core = zenpu.Core()
     graph = Graph(args.model)
     rows = [line.rsplit(None, 1) for line in open(args.list) if line.strip()]
     rows = rows[:args.images] if args.images else rows

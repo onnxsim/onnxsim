@@ -4,12 +4,13 @@ The graph is uint8 in, uint8 or int8 activations, DequantizeLinear(int8 per-chan
 optional Relu -> QuantizeLinear, with uint8 graph I/O.
 """
 import os
-import subprocess
-import tempfile
 
 import numpy as np
-from check_field_names import OV
 from onnx import TensorProto, helper, numpy_helper, save
+import sys
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))  # zenpu: the NPU through Level Zero
+import zenpu  # noqa: E402
 
 
 def quant_params(rng, cin, cout, k):
@@ -53,8 +54,7 @@ def compile_qconv(work, name, cin, cout, h, w, k, q, stride=1, relu=False):
     path = os.path.join(work, name + ".onnx")
     save(model, path)
     blob = path[:-5] + ".blob"
-    subprocess.run([os.path.join(OV, "compile_tool"), "-m", path, "-d", "NPU", "-o", blob, "-ip", "U8", "-op", "U8"],
-                   check=True, capture_output=True, cwd=work)
+    zenpu.compile_tool(path, blob, "U8", "U8")
     return blob
 
 
@@ -85,16 +85,9 @@ def errors(got, ref):
 
 
 def infer(work, blob_bytes, x):
-    """Run a blob with infer_tool; returns the uint8 output or None."""
-    out = tempfile.mkdtemp(dir=work)
-    x.tofile(os.path.join(out, "in.bin"))
-    open(os.path.join(out, "p.blob"), "wb").write(blob_bytes)
-    res = os.path.join(out, "res")
-    os.mkdir(res)
-    r = subprocess.run(["flock", os.path.expanduser("~/cache/npu.lock"), os.path.join(OV, "infer_tool"), "-m",
-                        os.path.join(out, "p.blob"), "-d", "NPU", "-i", os.path.join(out, "in.bin"), "-o", res, "-ip", "U8",
-                        "-op", "U8"], capture_output=True, text=True, timeout=300, cwd=out)
-    if r.returncode != 0 or not os.listdir(res):
-        print(r.stdout[-1500:], r.stderr[-1500:])
+    """Run a blob once on the NPU (under its lock); returns the uint8 output, flattened, or None if the driver refuses it."""
+    try:
+        return zenpu.infer_tool(blob_bytes, x)[0]
+    except zenpu.ZeError as e:
+        print(e)
         return None
-    return np.fromfile(os.path.join(res, os.listdir(res)[0]), np.uint8)

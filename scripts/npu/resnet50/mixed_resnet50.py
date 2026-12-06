@@ -4,7 +4,6 @@ every other op runs through tinygrad's ONNX op table on the CPU backend. Compare
 Usage: mixed_resnet50.py [npu_ops]   e.g. "Relu,Add" (default). Ops not listed run on tinygrad."""
 import glob
 import os
-import subprocess
 import sys
 import tempfile
 import time
@@ -21,8 +20,6 @@ os.environ.setdefault("DEV", "CPU")
 from tinygrad import Tensor
 from tinygrad.nn.onnx import get_onnx_ops
 
-OV = os.path.expanduser("~/openvino_git/bin/intel64/Release")
-ENV = dict(os.environ, LD_LIBRARY_PATH=os.path.expanduser("~/ze-loader/lib") + ":" + OV)
 MODEL = os.path.expanduser("~/models/resnet50_opset17.onnx")
 # single launches above ~0.4M elements fail on the device (see NOTES), so only sizes up to 401408 are used
 RELU_BLOBS = {int(os.path.basename(p)[5:-5]): p for p in glob.glob(os.path.expanduser("~/npu-tinygrad/blobs/relu_*.blob"))
