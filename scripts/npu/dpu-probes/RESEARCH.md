@@ -1396,3 +1396,44 @@ q/k norm, RoPE, Softmax, SwiGLU) can come out of our programs; what a layer stil
 DPU and DPU layers writing their outputs in the packed layouts these kernels read.
 
 Also fixed on the way: `ov_ir` wrote Neg of an fp16 tensor as a product with an f32 -1, which the compiler refuses.
+
+### Programs of several layers and SHAVE stages: PLaMo's MLP in one program (`layer_program.py`, `mlp_verify.py`)
+
+`layer_program.Program` takes on-chip buffers, SHAVE stages (`ShaveProgram` calls) and fp16 linear layers in any order
+and builds one program, every activation between them staying on chip. A layer is `linear()`'s streaming (one task per
+chunk of output channels, weights double-buffered on both DMA lists, the descriptor ring and barrier FIFO pushes past 32
+tasks and 64 barriers); its output goes to the graph's output or, chunk by chunk, to any on-chip buffer with any row
+stride: gate/up writes the gates of all tokens and then the ups, the packed tensors the SwiGLU kernels need.
+
+Barriers (`plan()`): every item (a SHAVE stage or a DPU task) waits for the barrier the one before signals and signals
+the next; a weight load signals the barrier its task waits for, once the task two before (in the whole program) is done;
+a chunk's output transfer waits for its task and signals the next barrier, so the task two after (reusing its output
+buffer) and, after a layer's last task, the next item (reading the layer's output) wait for it: a layer takes one
+barrier more than its tasks. `position()`, `finish()` and `check_pushes()` take explicit task barriers for this (their
+defaults are the old 1 + i, 2 + i: 48 earlier programs come out byte for byte the same).
+
+One thing found on the device: a SHAVE stage after DPU tasks must not be in its unit's chain from the start. A unit
+given all its invocations at once runs into the later stage's as soon as the earlier ones end and waits on its physical
+barrier, whose earlier use (16 barriers back) is not consumed yet: the launch fails (0x70000001, the device stays
+healthy). Such a stage starts its own chain on each unit, by doorbell writes (`enqueues`) placed in the DMA lists before
+the first weight load waiting for the barrier before the stage's (the compiler's "enqueue" ops do the same). A stage right
+after another stays in the chain: its doorbell written early could reach the unit before the earlier stage's, and both
+would wait.
+
+The compiler's blob of the same graph does only RMSNorm on SHAVE; it makes SwiGLU DPU work (45 DPU tasks at F = 2048).
+
+**Device** (RMSNorm -> gate/up 2560 -> 2F -> Swish, product -> down F -> 2560; relative error against numpy;
+interleaved medians):
+
+| tokens | F | DPU tasks | ours | compiler's | ms, ours | compiler's |
+|---|---|---|---|---|---|---|
+| 4 | 2048 | 32 + 10 | 0.00095 | 0.00091 | 0.503 | 0.492 |
+| 16 | 2048 | 32 + 10 | 0.00112 | 0.00095 | 0.517 | 0.479 |
+| 4 | 4096 | 64 + 20 | 0.00125 | 0.00080 | 0.841 | 0.811 |
+| 16 | 4096 | 64 + 20 | 0.00107 | 0.00110 | 0.863 | 0.849 |
+| 4 | 8192 | 128 + 40 | 0.00078 | 0.00083 | 1.523 | 1.479 |
+| 16 | 8192 | 128 + 40 | 0.00122 | 0.00108 | 1.547 | 1.519 |
+
+Within 2-8 % of the compiler's time. PLaMo 3's own MLP (F = 10240) needs the down layer's K split in a program too
+(`linear_split()`'s partial sums and their add), and its on-chip budget at 16 tokens (gate|up alone 640 KB).
+`mlp_bisect.py` builds the program up stage by stage, one variant a process.

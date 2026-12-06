@@ -252,14 +252,14 @@ def descriptor_slots(ntasks):
     return out
 
 
-def position(regs, inv, var, task, ntasks):
+def position(regs, inv, var, task, ntasks, barriers=None):
     """Set everything in task `task`'s descriptors that depends on its place among `ntasks` tasks: barriers, the tables'
     addresses, and the links the compiler writes while serializing (none of these has a relocation in the blob). Applied to
     a compiler blob of a linear sequence of tasks this changes nothing (blob_sched_verify.py --positions)."""
     slots = descriptor_slots(ntasks)
     inv_at, var_at = (CMX + a for a in slots[task])
-    # task masks name physical barriers
-    wait, post = (1 + task) % PHYSICAL_BARRIERS, (2 + task) % PHYSICAL_BARRIERS
+    # task masks name physical barriers; `barriers` (wait, signal) overrides the chain's 1 + task, 2 + task
+    wait, post = [b % PHYSICAL_BARRIERS for b in (barriers or (1 + task, 2 + task))]
     for key, value in (("barriers_wait_mask_lo_.barriers_wait_mask_lo_", 1 << wait),
                        ("barriers_post_mask_lo_.barriers_post_mask_lo_", 1 << post),
                        # which group of eight the waited barrier is in, and its bit within the group
@@ -596,14 +596,15 @@ def make_entry(proto, fifo=False, width=None, src=None, dst=None, wait=None, pos
 
 
 def finish(elf, regs, lists, ntasks, nbar, constant, invariants, variants, end, pushes=None, table_at=TILE_FIFO_BARRIERS,
-           others=()):
+           others=(), tasks=None):
     """Write the DMA lists (entries from entry()), their relocations, the barrier counts and tables, the descriptors and
     the sizes into `elf`; return the blob. DPU task i waits for barrier 1 + i and posts 2 + i; the last barrier is the
     final one. An entry may carry a fifth item, whether it is ordered (waits for the transfers before it in its list);
     otherwise the head of each list and the DPU FIFO write are, as the compiler has them. `pushes` {(round, half): offset
     in the constant buffer} holds the table words of barriers 64 and up, pushed into the barrier FIFO by the program.
     `table_at` is where the first barrier table sits in the constant buffer; `others` are the (wait, signal) barriers of
-    tasks that are neither DPU tasks nor transfers (SHAVE invocations)."""
+    tasks that are neither DPU tasks nor transfers (SHAVE invocations); `tasks` the DPU tasks' (wait, signal) barriers when
+    they are not 1 + i and 2 + i."""
     final = nbar - 1
     for section, entries in lists.items():
         data, relocs = bytearray(), {}
@@ -637,10 +638,7 @@ def finish(elf, regs, lists, ntasks, nbar, constant, invariants, variants, end, 
                 consumers[wait] += 1
             if post is not None:
                 producers[post] += 1
-    for task in range(ntasks):
-        consumers[1 + task] += 1
-        producers[2 + task] += 1
-    for wait, post in others:
+    for wait, post in list(tasks or [(1 + t, 2 + t) for t in range(ntasks)]) + list(others):
         if wait is not None:
             consumers[wait] += 1
         if post is not None:
@@ -810,7 +808,7 @@ def pushed_round(b):
     return None if b < table else (b // table, (b % PHYSICAL_BARRIERS) // 8)
 
 
-def check_pushes(lists, ntasks, pushes):
+def check_pushes(lists, ntasks, pushes, tasks=None):
     """Nothing may touch a barrier of a pushed round before its push lands. A push is followed in its list by an ordered
     load whose signal (barrier a) then implies it; an entry is safe if it comes after the push in that list, or waits for
     a barrier not below a (barrier completion follows the chain of tasks). DPU task j waits for 1 + j."""
@@ -831,10 +829,12 @@ def check_pushes(lists, ntasks, pushes):
                 s_, k_, a = after[rh]
                 if not ((section == s_ and k > k_) or (wait is not None and wait >= a)):
                     raise AssertionError("%s entry %d touches barrier %d before its push" % (section, k, b))
-    for j in range(ntasks):  # task j starts once barrier 1 + j is done, and then signals 2 + j (and its own wait was
-        rh = pushed_round(2 + j)  # signalled by task j - 1, so this covers the barriers tasks wait for too)
-        if rh and 1 + j < after[rh][2]:
-            raise AssertionError("task %d signals barrier %d before its push" % (j, 2 + j))
+    # task j starts once barrier 1 + j is done, and then signals 2 + j (and its own wait was signalled by task j - 1, so
+    # this covers the barriers tasks wait for too); `tasks` gives other (wait, signal) pairs, SHAVE stages included
+    for j, (wait, post) in enumerate(tasks or [(1 + t, 2 + t) for t in range(ntasks)]):
+        rh = pushed_round(post)
+        if rh and wait < after[rh][2]:
+            raise AssertionError("task %d signals barrier %d before its push" % (j, post))
 
 
 def config_protos(elf, path, layouts):

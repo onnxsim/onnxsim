@@ -127,3 +127,19 @@ def test_softmax_scalars_match_the_compiler():
 
     seen = [0, 0, 1, 3, 271, 271, 1, 1, 192, 192, 271, 271, 1, 1, 0xCB40, 0xCB40]
     assert ST.softmax_scalars(271, 192) == {80 + 4 * i: w for i, w in enumerate(seen)}
+
+
+def test_layer_program_barriers():
+    # RMSNorm (SHAVE), gate/up (3 tasks), Swish and the product (SHAVE), down (2 tasks): every item waits for the
+    # barrier the one before signals; a layer's last output takes one barrier more (5 and 10, the final one)
+    import layer_program as LP
+
+    b0, stages, tasks, nbar, late = LP.plan(
+        [("shave", 0), ("linear", 3), ("shave", 1), ("shave", 2), ("linear", 2)]
+    )
+    assert b0 == 0 and nbar == 11
+    assert stages == {0: (0, 1), 1: (5, 6), 2: (6, 7)}
+    assert tasks == [(1, 2), (2, 3), (3, 4), (7, 8), (8, 9)]
+    assert late == {1}  # Swish starts on its own doorbell; the product follows it
+    # a program starting with a layer: its input signals barrier 1, as blob_sched.linear() has it
+    assert LP.plan([("linear", 2)])[:4] == (1, {}, [(1, 2), (2, 3)], 5)
