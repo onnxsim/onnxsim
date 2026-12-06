@@ -1348,3 +1348,51 @@ waits for anyway. `TokenKernel.attach()` writes a kernel's argument blocks, rang
 The small layer's gap is the fp16 linear's (above); the SHAVE part costs nothing visible. What a PLaMo layer still needs:
 the other kernels (RoPE, Softmax, SwiGLU's product) through the same `attach()`, attention's matmuls on the DPU, and
 programs that chain more than one stage.
+
+### Several kernels and stages in one SHAVE program (`Kernel`, `ShaveProgram`, `shave_multi_verify.py`)
+
+`Kernel` takes one kernel out of any compiler blob: its code (the part of `shave.text` its range points at), its data, one
+argument block with its tensor descriptors, and its range and invocation records. `ShaveProgram` places on-chip buffers
+(the graph's input, its output, constants from the constant buffer, intermediates), takes calls (kernel, unit, stage,
+tensors as address, dims and strides, and scalar words) and builds the program around the transfers of a SHAVE-only
+template: every kernel's code once in `shave.text` (at multiples of 0x800, as the compiler places a blob's second
+kernel), argument blocks in `shave.params`, one range and one invocation per call, each unit's invocations in stage order.
+Stage s waits for barrier 1 + s (1 is the loads) and signals 2 + s; the output store waits for the last stage.
+
+What the compiler makes of PLaMo's other ops (fp16): RoPE in the rotate-half form fuses into one kernel (`rope`,
+tensors x (D, tokens, heads), cos and sin (D, tokens), y; each unit takes half of the heads); SiLU(a) * b is Swish (one
+scalar, beta = 1.0) then an elementwise product; Softmax over the last axis is one kernel whose block also holds shape
+words after its tensors (axis, pad, mode, rank, then each dim and its input and output strides in elements, as the
+compiler's `generateVpuipSoftmaxAttr` writes them; `softmax_scalars()`).
+
+Two rules found on the device:
+
+- These kernels read packed tensors only: with strides that are not the packed ones (a token-major [S, heads, D] read as
+  (D, tokens, heads), or the gate columns of a [S, 2F] gate|up output) the first token is right and the rest are wrong.
+  So data has to be laid out packed by whatever writes it: the gates of all tokens then the ups, head-major RoPE input.
+- Softmax's shape words must be written for the shape the call runs on; with the template's (192 rows a unit) a call on
+  fewer rows still came out right for 271 columns (it ran past its rows) and wrong for 512 and 2048.
+
+**Device** (max error against numpy, the compiler's blob of the same graph, interleaved medians in ms):
+
+| op | shape | calls | ours | compiler's | bit-equal | ours, ms | compiler's, ms |
+|---|---|---|---|---|---|---|---|
+| SwiGLU | 1 x 10240 | 2 + 2 (column tiles) | 0.0145 | 0.0145 | no | 0.081 | 0.110 |
+| SwiGLU | 4 x 10240 | 2 + 2 | 0.0155 | 0.0155 | yes | 0.091 | 0.097 |
+| SwiGLU | 4 x 10240 | 4 + 4 | 0.0249 | 0.0249 | yes | 0.105 | 0.101 |
+| SwiGLU | 16 x 10240 | 2 + 2 | 0.0177 | 0.0177 | yes | 0.145 | 0.145 |
+| SwiGLU | 16 x 10240 | 8 + 8 | 0.0190 | 0.0190 | yes | 0.160 | 0.145 |
+| RoPE | 16 heads, 1 token | 2 | 0.0034 | 0.0034 | yes | 0.084 | 0.085 |
+| RoPE | 16 heads, 4 tokens | 2 | 0.0039 | 0.0039 | yes | 0.087 | 0.087 |
+| RoPE | 16 heads, 16 tokens | 2 | 0.0065 | 0.0065 | yes | 0.095 | 0.093 |
+| Softmax | 16 x 271 | 2 | 0.0015 | 0.0015 | yes | 0.091 | 0.090 |
+| Softmax | 64 x 512 | 2 | 0.0031 | 0.0031 | yes | 0.095 | 0.095 |
+| Softmax | 384 x 271 | 2 | 0.0020 | 0.0020 | yes | 0.252 | 0.251 |
+| Softmax | 32 x 2048 | 2 | 0.0058 | 0.0058 | yes | 0.108 | 0.108 |
+
+(The compiler's SwiGLU graph takes the same packed [2S, F] input.) The one token SwiGLU differs from the compiler's in
+some bits at the same error: the compiler tiles it otherwise. With these, every SHAVE op of a PLaMo layer (RMSNorm,
+q/k norm, RoPE, Softmax, SwiGLU) can come out of our programs; what a layer still needs is attention's matmuls on the
+DPU and DPU layers writing their outputs in the packed layouts these kernels read.
+
+Also fixed on the way: `ov_ir` wrote Neg of an fp16 tensor as a product with an f32 -1, which the compiler refuses.

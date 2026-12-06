@@ -119,3 +119,11 @@ def test_k_split_rule_and_add_fields():
         )[1][0]
         == 0
     )
+
+
+def test_softmax_scalars_match_the_compiler():
+    # the words at 80..143 of the compiler's softmax argument block for [1, 384, 271] (192 rows a SHAVE unit)
+    import shave_task as ST
+
+    seen = [0, 0, 1, 3, 271, 271, 1, 1, 192, 192, 271, 271, 1, 1, 0xCB40, 0xCB40]
+    assert ST.softmax_scalars(271, 192) == {80 + 4 * i: w for i, w in enumerate(seen)}

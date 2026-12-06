@@ -266,3 +266,18 @@ def test_blocked_dequantize():
         else:
             assert ir.types().count("Reshape") == 2
             assert ir.source(mul, 1).find("data").get("shape") == "2, 1, 6"
+
+
+def test_fp16_neg():
+    """Neg of an fp16 tensor multiplies by an fp16 -1 (an f32 constant fails the compiler's element type check)."""
+    model = _model(
+        """
+    g (float16[1, 2, 4] x) => (float16[1, 2, 4] y) {
+        y = Neg(x)
+    }"""
+    )
+    ir = IR(model)
+    (mul,) = ir.of_type("Multiply")
+    c = ir.source(mul, 1)
+    assert c.find("data").get("element_type") == "f16"
+    assert ir.const(c, np.float16).tolist() == [-1.0]

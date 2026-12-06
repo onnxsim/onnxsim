@@ -25,6 +25,7 @@ import sys
 
 import blob_sched as B
 import chain_decode as C
+import numpy as np
 import retarget_conv as T
 
 MEMREF = 40
@@ -406,3 +407,236 @@ class TokenKernel:
         """(S, H) of the template graph's input."""
         size = struct.unpack_from("<Q", self.elf.section("symtab.io.NetworkInput"), 40)[0]
         return size // (2 * self.H), self.H
+
+
+# Programs of several kernels, with tensors of any shape: Kernel takes one kernel (code, one argument block, its range
+# and invocation records) from any compiler blob; ShaveProgram lays out the calls we choose in stages, each stage waiting
+# for the one before, and builds the blob around the transfers of a TokenKernel template (one input, one output).
+TEXT_ALIGN = 0x800  # the compiler's offset of a blob's second kernel text
+
+
+class Kernel:
+    """Invocation `index` of SHAVE unit `unit` in a compiled blob: the kernel it runs and its argument block."""
+
+    def __init__(self, path, layouts, unit=0, index=0):
+        self.path = path
+        elf = B.Elf(open(path, "rb").read())
+        regs_dec = C.decode(path, layouts)
+        inv_name, rng_name = "task.shave.invocation.0.%d" % unit, "task.shave.range.0.%d" % unit
+        f = regs_dec[(inv_name, index)]
+        r = f["kernel_range_index.kernel_range_index"]
+        self.invocation = bytes(elf.section(inv_name)[INVOCATION_BYTES * index:INVOCATION_BYTES * (index + 1)])
+        self.range = bytes(elf.section(rng_name)[RANGE_BYTES * r:RANGE_BYTES * (r + 1)])
+        text = elf.section("shave.text")
+        starts = sorted({a for at, _, a in rela(elf, rng_name) if at % RANGE_BYTES == 16} | {len(text)})
+        start = next(a for at, _, a in rela(elf, rng_name) if at == RANGE_BYTES * r + 16)
+        self.text = bytes(text[start:starts[starts.index(start) + 1]])
+        self.data = bytes(elf.section("shave.data"))
+        links = {at - INVOCATION_BYTES * index: a for at, _, a in rela(elf, inv_name)
+                 if INVOCATION_BYTES * index <= at < INVOCATION_BYTES * (index + 1)}
+        if links.get(16, 0) != 0:
+            raise ValueError("the invocation's data is not at the start of shave.data")
+        params = elf.section("shave.params")
+        blocks = sorted({a for u in range(UNITS) for at, _, a in rela(elf, "task.shave.invocation.0.%d" % u)
+                         if at % INVOCATION_BYTES == 8} | {len(params)})
+        begin = links[8]
+        end = blocks[blocks.index(begin) + 1]
+        self.block = bytes(params[begin:end])
+        self.tensors = []  # (offset of the descriptor, of its dims, of its strides, rank), in the block
+        for m, (da, sa) in sorted(memrefs(elf).items()):
+            if begin <= m < end:
+                self.tensors.append((m - begin, da - begin, sa - begin, struct.unpack_from("<I", params, m + 12)[0]))
+        self.dims = [struct.unpack_from("<%dI" % k, self.block, da) for _, da, _, k in self.tensors]
+
+    def args(self, tensors, scalars=None):
+        """The argument block for `tensors`: [(on-chip address, dims innermost first, strides in elements or None for
+        packed)], in the kernel's order, and `scalars` {offset in the block: u32}; and its pointers [(offset, offset
+        pointed at)] to relocate."""
+        if len(tensors) != len(self.tensors):
+            raise ValueError("the kernel takes %d tensors" % len(self.tensors))
+        b = bytearray(self.block)
+        for at, word in (scalars or {}).items():
+            struct.pack_into("<I", b, at, word)
+        ptrs = []
+        for (m, da, sa, rank), (address, dims, strides) in zip(self.tensors, tensors):
+            dims = tuple(dims) + (1,) * (rank - len(dims))
+            if strides is None:
+                strides, n = [], 1
+                for d in dims:
+                    strides.append(n)
+                    n *= d
+            strides = tuple(strides) + (strides[-1] * dims[len(strides) - 1],) * (rank - len(strides))
+            struct.pack_into("<I", b, m, T.CMX + address)
+            struct.pack_into("<%dI" % rank, b, da, *dims)
+            struct.pack_into("<%dQ" % rank, b, sa, *(FP16_BITS * s for s in strides))
+            ptrs += [(m + 16, da), (m + 20, sa)]
+        return b, ptrs
+
+
+class ShaveProgram:
+    """SHAVE calls we lay out ourselves: `buffer()` places on-chip tensors (the graph's input, its output, constants
+    loaded from the constant buffer, intermediates), `call()` adds an invocation of a Kernel on a unit in a stage, and
+    `build()` writes the blob. Barriers: 0 the start, 1 the loads, 2 + s the end of stage s, the last the output."""
+
+    def __init__(self, base, layouts):
+        self.base = base  # a TokenKernel of a SHAVE-only blob: the transfer records, work items and descriptor room
+        self.layouts = layouts
+        self.places, self.at = {}, T.HEAP
+        self.input = self.output = None
+        self.constants = []
+        self.calls = []
+
+    def buffer(self, name, nbytes, role=None, values=None):
+        """role: "input" (the graph's input, loaded at the start), "output" (stored at the end), "constant" (`values`,
+        fp16, loaded from the constant buffer) or None."""
+        self.places[name] = self.at
+        self.at += -(-nbytes // 0x800) * 0x800
+        if self.at > T.MAX_END:
+            raise ValueError("needs on-chip memory up to 0x%x" % self.at)
+        if role == "input":
+            self.input = (name, nbytes)
+        elif role == "output":
+            self.output = (name, nbytes)
+        elif role == "constant":
+            self.constants.append((name, np.asarray(values, np.float16).tobytes()))
+        return self.places[name]
+
+    def call(self, kernel, unit, stage, tensors, scalars=None):
+        """tensors: [(buffer name, byte offset, dims, strides in elements or None)]; scalars: see Kernel.args."""
+        self.calls.append((kernel, unit, stage, [(self.places[n] + off, dims, st) for n, off, dims, st in tensors], scalars))
+
+    def build(self, io_in, io_out):
+        """The blob; io_in and io_out are the graph's (tokens, width) in fp16 ([1, tokens, width])."""
+        base, regs = self.base, B.Registers(self.layouts)
+        elf = B.Elf(open(base.path, "rb").read())
+        stages = max(c[2] for c in self.calls) + 1
+        nbar = 3 + stages
+        # the kernels' code and data, each once
+        texts, text, datas, data = {}, bytearray(), {}, bytearray()
+        for k, *_ in self.calls:
+            if k.text not in texts:
+                text += bytes(-len(text) % TEXT_ALIGN)
+                texts[k.text] = len(text)
+                text += k.text
+            if k.data not in datas:
+                data += bytes(-len(data) % 64)
+                datas[k.data] = len(data)
+                data += k.data
+        elf.set("shave.text", text)
+        elf.set("shave.data", data)
+        # argument blocks
+        params, prelocs, blocks = bytearray(), [], []
+        for k, _, _, tensors, scalars in self.calls:
+            params += bytes(-len(params) % 64)
+            b, ptrs = k.args(tensors, scalars)
+            blocks.append(len(params))
+            prelocs += [(len(params) + a, len(params) + t) for a, t in ptrs]
+            params += b
+        elf.set("shave.params", params)
+        symbol = elf.symbol("symtab", "shave.params")
+        kind = struct.unpack_from("<QQq", base.elf.section("rela.shave.params.symtab"), 0)[1] & 0xFFFFFFFF
+        elf.set("rela.shave.params.symtab", b"".join(struct.pack("<QQq", a, symbol << 32 | kind, t) for a, t in prelocs))
+        # ranges and invocations, per unit in stage order
+        heads, others, words = [], [], {}
+        for u in range(UNITS):
+            mine = sorted((c[2], i) for i, c in enumerate(self.calls) if c[1] == u)
+            n = len(mine)
+            if not n or n > MAX_INVOCATIONS:
+                raise ValueError("unit %d has %d invocations (1 to %d)" % (u, n, MAX_INVOCATIONS))
+            r_at = T.CMX + base.range_end[u] - RANGE_BYTES * n
+            i_at = T.CMX + base.invocation_end[u] - INVOCATION_BYTES * n
+            ranges, invs, irel, rrel = bytearray(), bytearray(), [], []
+            for j, (s, i) in enumerate(mine):
+                k = self.calls[i][0]
+                ranges += k.range
+                rrel.append((RANGE_BYTES * j + 16, "shave.text", texts[k.text]))
+                v = bytearray(k.invocation)
+                wait, post = 1 + s, 2 + s
+                for key, value in (("range.range", r_at + RANGE_BYTES * j), ("invo_index.invo_index", j),
+                                   ("kernel_range_index.kernel_range_index", j),
+                                   ("next_aki_wl_addr.next_aki_wl_addr", 0 if j + 1 == n else i_at + INVOCATION_BYTES * (j + 1)),
+                                   ("barriers_wait_mask_lo_act.barriers_wait_mask_lo_act", 1 << wait % B.PHYSICAL_BARRIERS),
+                                   ("barriers_post_mask_lo_act.barriers_post_mask_lo_act", 1 << post % B.PHYSICAL_BARRIERS),
+                                   ("barriers_group_mask_act.group_act", 1 << (wait % B.PHYSICAL_BARRIERS) // 8),
+                                   ("barriers_group_mask_act.mask_act", 1 << wait % 8)):
+                    regs.set("task.shave.invocation", v, key, value)
+                invs += v
+                irel += [(INVOCATION_BYTES * j + 8, "shave.params", blocks[i]),
+                         (INVOCATION_BYTES * j + 16, "shave.data", datas[k.data])]
+                others.append((wait, post))
+            for name, d, refs in (("task.shave.range.0.%d" % u, ranges, rrel), ("task.shave.invocation.0.%d" % u, invs, irel)):
+                elf.set(name, d)
+                elf.set("rela.%s.symtab" % name, b"".join(struct.pack("<QQq", a, elf.symbol("symtab", sec) << 32, t)
+                                                         for a, sec, t in refs))
+            heads.append((r_at, len(ranges), i_at, len(invs), u))
+            words[DOORBELL_WORD[u]] = (i_at >> 5) & 0xFFFF
+        # the constant buffer: doorbell words, the barrier table, constants
+        constant = bytearray(SHAVE_TABLE + B.BARRIER_TABLE)
+        for at, word in words.items():
+            struct.pack_into("<I", constant, at, word)
+        const_at = {}
+        for name, values in self.constants:
+            constant += bytes(-len(constant) % 64)
+            const_at[name] = len(constant)
+            constant += values
+        csym = ("symtab", "buffer.Constant.0.constant")
+        mk = B.make_entry
+
+        def widths(d, n):
+            for key in ("dma_width.dma_width_src", "dma_width.dma_width_dst", "dma_remote_width_fetch.dma_remote_width_fetch"):
+                regs.set("task.dma.", d, key, n)
+            return d
+        config = [(base.protos["fifo"], None, None, ((40, *csym, SHAVE_TABLE),), True)]
+        for r_at, rn, i_at, inn, u in reversed(heads):
+            config += [mk(base.protos["range"], False, rn, 0, r_at, relocs=((40, "symtab", "task.shave.range.0.%d" % u, 0),)) + (False,),
+                       mk(base.protos["invocation"], False, inn, 0, i_at,
+                          relocs=((40, "symtab", "task.shave.invocation.0.%d" % u, 0),)) + (False,)]
+        config += [mk(base.protos["start"], post=0, relocs=((40, "symtab", "buffer.DDR.0", 0), (48, "symtab", "buffer.DDR.0", 0))) + (False,)]
+        door = [mk(base.protos["doorbell"], False, None, 0, DOORBELL[u], relocs=((40, *csym, DOORBELL_WORD[u]),)) for u in range(UNITS)]
+        d0 = bytearray(door[0][0])
+        struct.pack_into("<QQ", d0, 64, 0, 1)  # the first doorbell waits for the start
+        config += [(d0, 0, None, door[0][3], True), door[1] + (False,)]
+        name, nbytes = self.input
+        loads = [mk(widths(bytearray(base.protos["input"]), nbytes), False, None, 0, T.CMX + self.places[name], None, 1,
+                    ((40, "symtab.io.NetworkInput", "io.NetworkInput.0", 0),)) + (False,)]
+        for cname, values in self.constants:
+            loads.append(mk(widths(bytearray(base.protos["const"]), len(values)), False, None, 0, T.CMX + self.places[cname],
+                            None, 1, ((40, *csym, const_at[cname]),)) + (False,))
+        name, nbytes = self.output
+        store = mk(widths(bytearray(base.protos["output"]), nbytes), False, None, T.CMX + self.places[name], 0, nbar - 2,
+                   nbar - 1, ((48, "symtab.io.NetworkOutput", "io.NetworkOutput.0", 0),)) + (True,)
+        lists = {"task.dma.0.0": config + loads, "task.dma.0.1": [store], "task.dma.1.0": [], "task.dma.1.1": []}
+        base.set_work_items(elf, regs, lists)
+        reshape_io16(elf, base.template_tokens(), io_in, io_out)
+        return B.finish(elf, regs, lists, 0, nbar, constant, b"", b"", self.at, table_at=SHAVE_TABLE, others=others)
+
+
+def reshape_io16(elf, skeleton, net_in, net_out):
+    """reshape_tokens16 with the input and output of different widths: [1, S, Hin] in, [1, S', Hout] out."""
+    def fields(i, o):
+        out = []
+        for (S, H), bases, hw_at in ((i, T.META_IN, T.META_HW[0]), (o, T.META_OUT, T.META_HW[1])):
+            for b in bases:
+                out += [("MetadataSection", b + off, 8, v) for off, v in ((0, S * H * FP16_BITS), (8, H * FP16_BITS),
+                                                                         (64, 1 | S << 32), (72, H))]
+            out += [("MetadataSection", hw_at - 8, 8, S), ("MetadataSection", hw_at, 8, H)]
+        return out
+
+    for (section, off, nbytes, was), (_, _, _, now) in zip(fields(skeleton, skeleton), fields(net_in, net_out)):
+        data = elf.section(section)
+        if int.from_bytes(data[off:off + nbytes], "little") != was:
+            raise ValueError("the template's metadata at 0x%x is not as expected" % off)
+        data[off:off + nbytes] = now.to_bytes(nbytes, "little")
+    for side, (S, H) in (("Input", net_in), ("Output", net_out)):
+        elf.resize("io.Network%s.0" % side, S * H * 2)
+        struct.pack_into("<Q", elf.section("symtab.io.Network%s" % side), 40, S * H * 2)
+
+
+def softmax_scalars(L, rows):
+    """The softmax kernel's shape words (the compiler's generateVpuipSoftmaxAttr, at offset 80 of its block) for rows of
+    L packed elements: axis 0 (innermost), pad 0, mode inner (1), three dims (L, rows, 1) with their strides in
+    elements, the input's and output's the same."""
+    words = [0, 0, 1, 3]
+    for dim, stride in ((L, 1), (rows, L), (1, L * rows)):
+        words += [dim, dim, stride, stride]
+    return {80 + 4 * i: w for i, w in enumerate(words)}
