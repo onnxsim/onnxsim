@@ -48,6 +48,21 @@ Qwen3-1.7B, 32-row passes, a cache of 256 slots, a 224-token held-out text (fp32
 | int4, two terms | 7 x 4 | 0.400 / 0.325 | 0.363 s | 97.8% | 4.668 |
 | int4, two terms, threaded int4 GEMM (onnxsim/tinygrad#19) | 4 x 7 | **0.254 / 0.221** | 0.220 s | 97.8% | 4.666 |
 
+Single-term attempts on the host's teacher-forced metric, which reproduces the device numbers above. Only the two-term
+weights come close to fp32:
+
+| one int4 term from | top-1 vs fp32 | perplexity |
+|---|---|---|
+| round to nearest | 74.1% | 7.70 |
+| GPTQ | 76.8% | 7.49 |
+| AWQ scales (`awq.py`), round to nearest | 82.6% | 5.68 |
+| AWQ scales, then GPTQ (`gptq.py --weights-dir`) | 79.5% | 7.06 |
+| (AWQ scales, two terms) | 98.2% | 4.763 |
+
+A second term on only some matrices does not help either: the best mixes stay at 86-88% top-1, so the error is spread over all
+of them. `awq.py` folds its per-channel scales into the RMSNorm gains, the `v_proj` rows and the `up_proj` rows, so the graph
+and the kernel are unchanged (`export_blocks.py --weights-dir`).
+
 The device output matches onnxruntime on the same graph (max relative difference 5e-4), so all the error is quantization.
 Layers 2 and 27 and the `down_proj` matrices are the most sensitive to int4. Speculative decoding produced the same tokens as
 greedy decoding. The speculative numbers are for a Python prompt that repeats its own text.
@@ -62,5 +77,13 @@ Where the time went, and what changed it:
 - Each program run costs about 3 ms of fixed time: the FastRPC call, the graph thread, and acquiring VTCM and the HMX. Going
   from 7 programs of 4 layers to 4 programs of 7 layers saves about 20 ms per pass. Each 7-layer program is 379 MB, under the
   512 MB wire cap.
+- The other kernels are about 2.2 ms per layer. A third of that is copies around attention: the `Concat` of cache and block
+  (K transposed for the scores, 213 us; V, 147 us) and the cache write. Writing the block into the caches first and
+  attending over them made it slower (other kernels 2.3 -> 4.0 ms per layer). The updated caches are also graph outputs,
+  and tinygrad does not compute them once. It fuses the update into each consumer: the transposed K pack became 1.1 ms and
+  the V write left the HMX. Scores computed transposed (`K @ q^T`) were slower still (5.2 ms).
+- A K cache kept transposed (`[nkv, hd, C]`) fused RoPE with a transposed store into a kernel with a 605 KB stack frame.
+  That overruns the 192 KB pool-thread stack and kills the DSP process: `tg_graph_run failed: 78`, then 39 for every
+  program until a reboot. The fork's compile now rejects kernels with frames over 160 KB.
 - Over Tailscale, check that the path is direct (`tailscale status`). Through a DERP relay, the transfer per pass went from
   0.02 s to 0.36 s.

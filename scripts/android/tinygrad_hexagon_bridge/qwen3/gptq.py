@@ -3,7 +3,7 @@
 plamo3_gptq.gptq_int4_group. Writes <out>/<layer>.npz with <key>_q (int8 codes [out, in], -8..7) and <key>_s (fp32
 scales [in / 128, out]) for key in q, k, v, o, gate, up, down; export_blocks.py --qdir reads them.
 
-  gptq.py CHECKPOINT OUT_DIR --text FILE [--text FILE ...] [--ncal 4096] [--chunk 256] [--layers 0-27]
+  gptq.py CHECKPOINT OUT_DIR --text FILE [--text FILE ...] [--ncal 4096] [--chunk 256] [--layers 0-27] [--weights-dir AWQ_DIR]
 
 Calibration inputs are the fp32 reference's activations (llm_reference) on the text, in independent chunks; each layer is
 quantized on its own fp32 inputs. Don't calibrate on the prompts you evaluate with.
@@ -60,6 +60,10 @@ def main() -> int:
     ap.add_argument("--ncal", type=int, default=4096)
     ap.add_argument("--chunk", type=int, default=256)
     ap.add_argument("--layers", default=None, help="first-last layer, default all")
+    ap.add_argument(
+        "--weights-dir",
+        help="fp32 layer tensors replacing the checkpoint's (awq.py's output): GPTQ quantizes those",
+    )
     a = ap.parse_args()
     from tokenizers import Tokenizer
 
@@ -74,6 +78,10 @@ def main() -> int:
     chunks = [ids[i : i + a.chunk] for i in range(0, len(ids) - a.chunk + 1, a.chunk)]
     print(f"{len(chunks)} calibration chunks of {a.chunk} tokens", flush=True)
     m = R.Model.load(a.checkpoint, cache_bytes=1 << 30)
+    if a.weights_dir:
+        from export_blocks import override_weights
+
+        override_weights(m, a.weights_dir)
     hs = [m.embed(c) for c in chunks]
     lo, hi = (0, m.L - 1) if a.layers is None else (int(x) for x in a.layers.split("-"))
     os.makedirs(a.out, exist_ok=True)

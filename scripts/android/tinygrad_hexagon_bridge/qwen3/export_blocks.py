@@ -8,7 +8,7 @@ next_past_k_{i} / next_past_v_{i}), output hidden_out [rows, H]. The layer matri
 round to nearest) in plamo3_onnx._qconst4_grouped's form, which the tinygrad fork lowers to its HMX int4 GEMM
 (ONNX_Q4_HMX=1). The host keeps the embedding, the final norm and the (tied) LM head.
 
-  export_blocks.py CHECKPOINT_DIR OUT_DIR [--chunk 4] [--rows 32] [--cache-len 256] [--layers 0-27] [--terms 1|2|0] [--qdir GPTQ_DIR]
+  export_blocks.py CHECKPOINT_DIR OUT_DIR [--chunk 4] [--rows 32] [--cache-len 256] [--layers 0-27] [--terms 1|2|0] [--qdir GPTQ_DIR] [--weights-dir AWQ_DIR]
 """
 
 import argparse
@@ -178,6 +178,20 @@ def build_block(m, layers, out_path, cache_len, rows, terms=1, qdir=None):
     return P._save(proto, out_path, external=False)
 
 
+def override_weights(m, wdir):
+    """m.layer_weights(li) with the tensors in <wdir>/<li>.npz (fp32, llm_reference's layer keys) in place of the checkpoint's"""
+    orig = m.layer_weights
+
+    def layer_weights(li):
+        path = os.path.join(wdir, f"{li:02d}.npz")
+        if not os.path.exists(path):
+            return orig(li)
+        z = np.load(path)
+        return {**orig(li), **{k: z[k].astype(np.float32) for k in z.files}}
+
+    m.layer_weights = layer_weights
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("checkpoint")
@@ -196,8 +210,14 @@ def main() -> int:
         "--qdir",
         help="int4 codes and group scales per layer from gptq.py (<qdir>/<layer>.npz)",
     )
+    ap.add_argument(
+        "--weights-dir",
+        help="per-layer fp32 tensors that replace the checkpoint's (<dir>/<layer>.npz with llm_reference layer keys, e.g. awq.py's)",
+    )
     a = ap.parse_args()
     m = R.Model.load(a.checkpoint, cache_bytes=0)
+    if a.weights_dir:
+        override_weights(m, a.weights_dir)
     if m.model_type != "qwen3":
         sys.exit(f"model_type {m.model_type}: this exporter is for qwen3")
     os.makedirs(a.out, exist_ok=True)
