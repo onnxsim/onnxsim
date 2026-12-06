@@ -505,12 +505,18 @@ class ShaveProgram:
         """tensors: [(buffer name, byte offset, dims, strides in elements or None)]; scalars: see Kernel.args."""
         self.calls.append((kernel, unit, stage, [(self.places[n] + off, dims, st) for n, off, dims, st in tensors], scalars))
 
-    def build(self, io_in, io_out):
-        """The blob; io_in and io_out are the graph's (tokens, width) in fp16 ([1, tokens, width])."""
-        base, regs = self.base, B.Registers(self.layouts)
-        elf = B.Elf(open(base.path, "rb").read())
-        stages = max(c[2] for c in self.calls) + 1
-        nbar = 3 + stages
+    def attach(self, elf, regs, constant, barriers, loaded, enqueue=()):
+        """Write the calls into `elf` (code, data, argument blocks, ranges and invocations with their relocations), their
+        doorbell words and constants into `constant` (which already holds the words' and the table's room). `barriers`
+        (stage) gives a stage's (wait, signal) barriers; constants are loaded signalling `loaded`. Returns the transfers to
+        add: the descriptor loads, the doorbells and the constant loads, and the invocations' barrier uses.
+
+        The stages in `enqueue` start chains of their own on each unit: `enqueues` {stage: doorbell writes} start them, to
+        be placed in the transfer lists once the barriers before the stage's are done (and the unit's earlier stages
+        have been started: a write that reaches the unit before an earlier stage's leaves both waiting). (A unit given its whole chain at the start runs into a later stage's
+        invocation as soon as the earlier ones end, and waits on a physical barrier whose earlier use, 16 barriers back,
+        may not be consumed yet: with a DPU layer between two stages the launch fails.)"""
+        base = self.base
         # the kernels' code and data, each once
         texts, text, datas, data = {}, bytearray(), {}, bytearray()
         for k, *_ in self.calls:
@@ -537,7 +543,7 @@ class ShaveProgram:
         kind = struct.unpack_from("<QQq", base.elf.section("rela.shave.params.symtab"), 0)[1] & 0xFFFFFFFF
         elf.set("rela.shave.params.symtab", b"".join(struct.pack("<QQq", a, symbol << 32 | kind, t) for a, t in prelocs))
         # ranges and invocations, per unit in stage order
-        heads, others, words = [], [], {}
+        heads, others, later = [], [], []
         for u in range(UNITS):
             mine = sorted((c[2], i) for i, c in enumerate(self.calls) if c[1] == u)
             n = len(mine)
@@ -551,10 +557,11 @@ class ShaveProgram:
                 ranges += k.range
                 rrel.append((RANGE_BYTES * j + 16, "shave.text", texts[k.text]))
                 v = bytearray(k.invocation)
-                wait, post = 1 + s, 2 + s
+                wait, post = barriers(s)
+                ends = j + 1 == n or mine[j + 1][0] in enqueue and mine[j + 1][0] != s
                 for key, value in (("range.range", r_at + RANGE_BYTES * j), ("invo_index.invo_index", j),
                                    ("kernel_range_index.kernel_range_index", j),
-                                   ("next_aki_wl_addr.next_aki_wl_addr", 0 if j + 1 == n else i_at + INVOCATION_BYTES * (j + 1)),
+                                   ("next_aki_wl_addr.next_aki_wl_addr", 0 if ends else i_at + INVOCATION_BYTES * (j + 1)),
                                    ("barriers_wait_mask_lo_act.barriers_wait_mask_lo_act", 1 << wait % B.PHYSICAL_BARRIERS),
                                    ("barriers_post_mask_lo_act.barriers_post_mask_lo_act", 1 << post % B.PHYSICAL_BARRIERS),
                                    ("barriers_group_mask_act.group_act", 1 << (wait % B.PHYSICAL_BARRIERS) // 8),
@@ -564,16 +571,14 @@ class ShaveProgram:
                 irel += [(INVOCATION_BYTES * j + 8, "shave.params", blocks[i]),
                          (INVOCATION_BYTES * j + 16, "shave.data", datas[k.data])]
                 others.append((wait, post))
+                if s in enqueue and j and mine[j - 1][0] != s:  # a later stage's chain on this unit: its own doorbell word
+                    later.append((s, u, i_at + INVOCATION_BYTES * j))
             for name, d, refs in (("task.shave.range.0.%d" % u, ranges, rrel), ("task.shave.invocation.0.%d" % u, invs, irel)):
                 elf.set(name, d)
                 elf.set("rela.%s.symtab" % name, b"".join(struct.pack("<QQq", a, elf.symbol("symtab", sec) << 32, t)
                                                          for a, sec, t in refs))
             heads.append((r_at, len(ranges), i_at, len(invs), u))
-            words[DOORBELL_WORD[u]] = (i_at >> 5) & 0xFFFF
-        # the constant buffer: doorbell words, the barrier table, constants
-        constant = bytearray(SHAVE_TABLE + B.BARRIER_TABLE)
-        for at, word in words.items():
-            struct.pack_into("<I", constant, at, word)
+            struct.pack_into("<I", constant, DOORBELL_WORD[u], (i_at >> 5) & 0xFFFF)
         const_at = {}
         for name, values in self.constants:
             constant += bytes(-len(constant) % 64)
@@ -581,34 +586,58 @@ class ShaveProgram:
             constant += values
         csym = ("symtab", "buffer.Constant.0.constant")
         mk = B.make_entry
+        loads = []
+        for r_at, rn, i_at, inn, u in reversed(heads):  # unit 1 first, as the compiler has it
+            loads += [mk(base.protos["range"], False, rn, 0, r_at, relocs=((40, "symtab", "task.shave.range.0.%d" % u, 0),)) + (False,),
+                      mk(base.protos["invocation"], False, inn, 0, i_at,
+                         relocs=((40, "symtab", "task.shave.invocation.0.%d" % u, 0),)) + (False,)]
+        doorbells = [mk(base.protos["doorbell"], False, None, 0, DOORBELL[u], relocs=((40, *csym, DOORBELL_WORD[u]),)) + (False,)
+                     for u in range(UNITS)]
+        const_loads = [mk(widths(regs, bytearray(base.protos["const"]), len(values)), False, None, 0,
+                          T.CMX + self.places[cname], None, loaded, ((40, *csym, const_at[cname]),)) + (False,)
+                       for cname, values in self.constants]
+        enqueues = {}
+        for s, u, at in later:
+            constant += bytes(-len(constant) % 64)
+            word_at = len(constant)
+            constant += struct.pack("<I", (at >> 5) & 0xFFFF)
+            enqueues.setdefault(s, []).append(
+                mk(base.protos["doorbell"], False, None, 0, DOORBELL[u], relocs=((40, *csym, word_at),)))
+        return dict(loads=loads, doorbells=doorbells, const_loads=const_loads, others=others, enqueues=enqueues)
 
-        def widths(d, n):
-            for key in ("dma_width.dma_width_src", "dma_width.dma_width_dst", "dma_remote_width_fetch.dma_remote_width_fetch"):
-                regs.set("task.dma.", d, key, n)
-            return d
-        config = [(base.protos["fifo"], None, None, ((40, *csym, SHAVE_TABLE),), True)]
-        for r_at, rn, i_at, inn, u in reversed(heads):
-            config += [mk(base.protos["range"], False, rn, 0, r_at, relocs=((40, "symtab", "task.shave.range.0.%d" % u, 0),)) + (False,),
-                       mk(base.protos["invocation"], False, inn, 0, i_at,
-                          relocs=((40, "symtab", "task.shave.invocation.0.%d" % u, 0),)) + (False,)]
+    def build(self, io_in, io_out):
+        """The blob; io_in and io_out are the graph's (tokens, width) in fp16 ([1, tokens, width])."""
+        base, regs = self.base, B.Registers(self.layouts)
+        elf = B.Elf(open(base.path, "rb").read())
+        stages = max(c[2] for c in self.calls) + 1
+        nbar = 3 + stages
+        constant = bytearray(SHAVE_TABLE + B.BARRIER_TABLE)  # doorbell words, the barrier table, then constants
+        parts = self.attach(elf, regs, constant, lambda s: (1 + s, 2 + s), 1)
+        csym = ("symtab", "buffer.Constant.0.constant")
+        mk = B.make_entry
+        config = [(base.protos["fifo"], None, None, ((40, *csym, SHAVE_TABLE),), True)] + parts["loads"]
         config += [mk(base.protos["start"], post=0, relocs=((40, "symtab", "buffer.DDR.0", 0), (48, "symtab", "buffer.DDR.0", 0))) + (False,)]
-        door = [mk(base.protos["doorbell"], False, None, 0, DOORBELL[u], relocs=((40, *csym, DOORBELL_WORD[u]),)) for u in range(UNITS)]
+        door = parts["doorbells"]
         d0 = bytearray(door[0][0])
         struct.pack_into("<QQ", d0, 64, 0, 1)  # the first doorbell waits for the start
-        config += [(d0, 0, None, door[0][3], True), door[1] + (False,)]
+        config += [(d0, 0, None, door[0][3], True), door[1]]
         name, nbytes = self.input
-        loads = [mk(widths(bytearray(base.protos["input"]), nbytes), False, None, 0, T.CMX + self.places[name], None, 1,
-                    ((40, "symtab.io.NetworkInput", "io.NetworkInput.0", 0),)) + (False,)]
-        for cname, values in self.constants:
-            loads.append(mk(widths(bytearray(base.protos["const"]), len(values)), False, None, 0, T.CMX + self.places[cname],
-                            None, 1, ((40, *csym, const_at[cname]),)) + (False,))
+        loads = [mk(widths(regs, bytearray(base.protos["input"]), nbytes), False, None, 0, T.CMX + self.places[name], None, 1,
+                    ((40, "symtab.io.NetworkInput", "io.NetworkInput.0", 0),)) + (False,)] + parts["const_loads"]
         name, nbytes = self.output
-        store = mk(widths(bytearray(base.protos["output"]), nbytes), False, None, T.CMX + self.places[name], 0, nbar - 2,
+        store = mk(widths(regs, bytearray(base.protos["output"]), nbytes), False, None, T.CMX + self.places[name], 0, nbar - 2,
                    nbar - 1, ((48, "symtab.io.NetworkOutput", "io.NetworkOutput.0", 0),)) + (True,)
         lists = {"task.dma.0.0": config + loads, "task.dma.0.1": [store], "task.dma.1.0": [], "task.dma.1.1": []}
         base.set_work_items(elf, regs, lists)
         reshape_io16(elf, base.template_tokens(), io_in, io_out)
-        return B.finish(elf, regs, lists, 0, nbar, constant, b"", b"", self.at, table_at=SHAVE_TABLE, others=others)
+        return B.finish(elf, regs, lists, 0, nbar, constant, b"", b"", self.at, table_at=SHAVE_TABLE, others=parts["others"])
+
+
+def widths(regs, d, n):
+    """Transfer record `d` moving `n` bytes."""
+    for key in ("dma_width.dma_width_src", "dma_width.dma_width_dst", "dma_remote_width_fetch.dma_remote_width_fetch"):
+        regs.set("task.dma.", d, key, n)
+    return d
 
 
 def reshape_io16(elf, skeleton, net_in, net_out):
