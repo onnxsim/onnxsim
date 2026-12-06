@@ -544,7 +544,7 @@ class ShaveProgram:
         kind = struct.unpack_from("<QQq", base.elf.section("rela.shave.params.symtab"), 0)[1] & 0xFFFFFFFF
         elf.set("rela.shave.params.symtab", b"".join(struct.pack("<QQq", a, symbol << 32 | kind, t) for a, t in prelocs))
         # ranges and invocations, per unit in stage order
-        heads, others, later = [], [], []
+        heads, others, later, waiting = [], [], [], set()
         for u in range(UNITS):
             mine = sorted((c[2], i) for i, c in enumerate(self.calls) if c[1] == u)
             n = len(mine)
@@ -572,8 +572,10 @@ class ShaveProgram:
                 irel += [(INVOCATION_BYTES * j + 8, "shave.params", blocks[i]),
                          (INVOCATION_BYTES * j + 16, "shave.data", datas[k.data])]
                 others.append((wait, post))
-                if s in enqueue and j and mine[j - 1][0] != s:  # a later stage's chain on this unit: its own doorbell word
+                if s in enqueue and (not j or mine[j - 1][0] != s):  # a later stage's chain on this unit: its own doorbell word
                     later.append((s, u, i_at + INVOCATION_BYTES * j))
+                    if not j:  # the unit's first call is in such a stage: no doorbell at the start
+                        waiting.add(u)
             for name, d, refs in (("task.shave.range.0.%d" % u, ranges, rrel), ("task.shave.invocation.0.%d" % u, invs, irel)):
                 elf.set(name, d)
                 elf.set("rela.%s.symtab" % name, b"".join(struct.pack("<QQq", a, elf.symbol("symtab", sec) << 32, t)
@@ -593,7 +595,7 @@ class ShaveProgram:
                       mk(base.protos["invocation"], False, inn, 0, i_at,
                          relocs=((40, "symtab", "task.shave.invocation.0.%d" % u, 0),)) + (False,)]
         doorbells = [mk(base.protos["doorbell"], False, None, 0, DOORBELL[u], relocs=((40, *csym, DOORBELL_WORD[u]),)) + (False,)
-                     for u in range(UNITS)]
+                     for u in range(UNITS) if u not in waiting]
         const_loads = [mk(widths(regs, bytearray(base.protos["const"]), len(values)), False, None, 0,
                           T.CMX + self.places[cname], None, loaded, ((40, *csym, const_at[cname]),)) + (False,)
                        for cname, values in self.constants]

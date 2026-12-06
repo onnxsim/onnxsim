@@ -1494,3 +1494,51 @@ tokens differs by row and still needs an elementwise add (`Program.add()`) befor
 Not done yet: caches longer than on-chip memory holds (4 heads of k and v^T at C = 2048 are 4 MB; their rows have to be
 streamed like weights, table records pointing into the buffer each head's rows are loaded to), and appending a step's
 k and v to the caches (v^T takes a column per token).
+
+### The attention half of a decoder layer in one program (`attn_layer_verify.py`, `attn_bisect.py`)
+
+RMSNorm -> qkv (2560 -> 4096, 32 tasks) -> q and k RMSNorm per head -> RoPE -> attention over the step's S tokens and C
+cached positions -> o (3072 -> 2560, 20 tasks) -> RMSNorm -> + x, as one program, every activation on chip. The input is
+one tensor holding x, cos and sin of the step's positions, the caches k (after RoPE) and v [4, C, 128], the mask (S > 1)
+and q x k^T's weight table (the host writes it: its bias is the step's mask); the output h1, then the step's k and v
+for the caches. How the pieces fit:
+
+- qkv writes each head's 128 columns (one chunk) head-major, [24, S, 128] q and [4, S, 128] k and v: the packed layout
+  the per-head norm and the RoPE kernels read, and a KV head's queries (6 heads x S tokens) are q x k^T's packed input.
+- Keys need not be in order (a bias masks what is not attended): q x k^T's table points first at the step's k rows
+  where RoPE wrote them, then at the cache's. Nothing is copied into a cache.
+- v^T, which p x v reads through its table, is one more product a KV head: the identity [128, 128] times v's rows (the
+  step's, then the cache's), exact in fp16. So the cache v stays [C, 128] like k.
+- Causality among the step's tokens differs by row: for S > 1 one DPU add a KV head adds the mask to the scores in place.
+- The attention output [24, S, 128] becomes o's input [S, 3072] by 24 on-chip transfers (`Program.copy()`).
+- Buffers whose use begins after another's ends share its place (`Program.alias()`): 1.8 MB at 16 tokens with o's
+  weights double-buffered in chunks of 128 columns.
+
+Three rules the program builder lacked, found by cutting the program after each step (`attn_bisect.py`):
+
+- A SHAVE unit whose first call is in a stage that starts on its own doorbell (one token: the first RMSNorm runs on one
+  unit) must get no doorbell at the start, or it runs into that stage early (launch failure, `ShaveProgram.attach`).
+- The waits along a DMA list must not jump by more than 8 barriers (`relayed()`, the relays blob_sched has): the copies
+  after qkv's last output waited for barrier 49 right after one waiting for 33, the same physical barrier; the first
+  copy passed at once (33 was done) and copied head 0 before p x v had written it, the other 23 waited correctly. A store
+  in the same place hung the launch.
+- A weight load waits for a barrier at most 8 below the one it signals (blob_sched's WINDOW): o's first loads would
+  otherwise wait inside qkv and signal past the whole attention.
+
+And a fourth, of the descriptor ring: batch b's reload must wait until the task two before REFILL_AHEAD tasks before
+the batch is done, as linear() does; placed by task index (before the load of task 32 b - 16) it waited, with tasks
+without weights between, only for task 41 of 68, and the launch failed. All MLP programs stay byte for byte the same.
+
+**Device** (relative error against numpy of h1, the step's k and v; the compiler's blob of the same graph; interleaved
+medians; L = S + C = 128 keys, 40 cache slots in use, the rest masked):
+
+| tokens | DPU tasks | h1, ours | compiler's | k | v | ms, ours | compiler's |
+|---|---|---|---|---|---|---|---|
+| 1 | 32 + 12 + 20 + 1 | 0.00068 | 0.00056 | 0.00092 / 0.00092 | 0.00035 / 0.00042 | 0.581 | 0.576 |
+| 4 | 32 + 16 + 20 + 1 | 0.00074 | 0.00083 | 0.00073 / 0.00118 | 0.00060 / 0.00060 | 0.599 | 0.584 |
+| 16 | 32 + 16 + 20 + 1 | 0.00073 | 0.00072 | 0.00092 / 0.00095 | 0.00061 / 0.00069 | 0.632 | 0.666 |
+
+(A second run: 0.610 / 0.589, 0.614 / 0.601, 0.652 / 0.667.) The attention half of PLaMo 3's layer comes out of our
+scheduler at the compiler's accuracy and speed; with the MLP half, a whole layer is these two programs. Still to do:
+both halves in one program, and caches longer than on-chip memory (rows streamed like weights; PLaMo's window is 2048
+positions, its full-attention layers longer).

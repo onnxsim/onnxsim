@@ -134,28 +134,28 @@ def test_layer_program_barriers():
     # barrier the one before signals; a layer's last output takes one barrier more (5 and 10, the final one)
     import layer_program as LP
 
-    b0, stages, tasks, nbar, late, store = LP.plan(
+    b0, stages, tasks, nbar, late, moves = LP.plan(
         [("shave", 0), ("linear", 3), ("shave", 1), ("shave", 2), ("linear", 2)]
     )
-    assert b0 == 0 and nbar == 11 and store is None
+    assert b0 == 0 and nbar == 11 and moves == []
     assert stages == {0: (0, 1), 1: (5, 6), 2: (6, 7)}
     assert tasks == [(1, 2), (2, 3), (3, 4), (7, 8), (8, 9)]
     assert late == {1}  # Swish starts on its own doorbell; the product follows it
     # a program starting with a layer: its input signals barrier 1, as blob_sched.linear() has it
     assert LP.plan([("linear", 2)])[:4] == (1, {}, [(1, 2), (2, 3)], 5)
     # K split by hand: two layers, an elementwise add (no output transfer of its own), then the store (final)
-    b0, _, tasks, nbar, _, store = LP.plan(
+    b0, _, tasks, nbar, _, moves = LP.plan(
         [("linear", 2), ("linear", 1), ("eltwise", 1), ("store", 0)]
     )
     assert tasks == [(1, 2), (2, 3), (4, 5), (6, 7)]
-    assert store == (7, 8) and nbar == 9
+    assert moves == [(7, 8)] and nbar == 9
     # attention's core: 4 q x k^T tasks, Softmax (SHAVE, after DPU tasks: its own doorbell), 4 p x v tasks, the store
-    b0, stages, tasks, nbar, late, store = LP.plan(
+    b0, stages, tasks, nbar, late, moves = LP.plan(
         [("eltwise", 1)] * 4 + [("shave", 0)] + [("eltwise", 1)] * 4 + [("store", 0)]
     )
     assert b0 == 1 and stages == {0: (5, 6)} and late == {0}
     assert tasks == [(b, b + 1) for b in (1, 2, 3, 4, 6, 7, 8, 9)]
-    assert store == (10, 11) and nbar == 12
+    assert moves == [(10, 11)] and nbar == 12
 
 
 def test_table_task_records():
@@ -180,3 +180,32 @@ def test_table_task_records():
         1.0,
         0.0,
     )
+
+
+def test_layer_program_relays():
+    # a DMA list whose waits jump by more than 8 barriers gets empty transfers waiting every 8 in between (each signals
+    # the next barrier), so its head never looks at a physical barrier whose use 16 before is still open: the copy after
+    # qkv's last output (waiting 33) waits for 49
+    import layer_program as LP
+
+    relay = lambda b: ("relay", b, b + 1)  # noqa: E731
+    entries = [
+        ("load", None, 1),
+        ("out", 2, 3),
+        ("out", 33, 34),
+        ("copy", 49, 50),
+        ("store", 50, 51),
+    ]
+    got = LP.relayed(entries, relay)
+    assert [x[:2] for x in got] == [
+        ("load", None),
+        ("out", 2),
+        ("relay", 10),
+        ("relay", 18),
+        ("relay", 26),
+        ("out", 33),
+        ("relay", 41),
+        ("copy", 49),
+        ("store", 50),
+    ]
+    assert LP.relayed(entries[:2], relay) == entries[:2]

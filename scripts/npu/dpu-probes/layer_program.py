@@ -58,9 +58,20 @@ class Program:
         or (name, byte offset)."""
         self.items.append(("eltwise", dict(task=task, at=at)))
 
-    def store(self, name):
-        """End the program by writing buffer `name` to the graph's output."""
-        self.items.append(("store", name))
+    def store(self, name, at=0, nbytes=None):
+        """Write buffer `name` (or `nbytes` of it) to the graph's output at byte `at`; the program ends with stores (or a
+        layer writing the graph's output)."""
+        self.items.append(("store", dict(name=name, at=at, nbytes=nbytes)))
+
+    def copy(self, moves):
+        """On-chip transfers, all at once: moves [(src, dst, nbytes, rows)], src and dst a name or (name, byte offset);
+        rows None (one block) or (n, stride): n rows of nbytes / n bytes, packed at the source, `stride` bytes apart at
+        the destination."""
+        self.items.append(("copy", moves))
+
+    def alias(self, name, other):
+        """Buffer `name` lies where `other` does (its use begins once `other`'s has ended)."""
+        self.sp.places[name] = self.sp.places[other]
 
     def build(self, S, io_in, io_out):
         regs = B.Registers(self.layouts)
@@ -89,8 +100,8 @@ class Program:
         last = self.items[-1]
         if not (last[0] == "store" or (last[0] == "linear" and last[1]["dst"] == "output")):
             raise ValueError("the program must end with a store or a layer writing the graph's output")
-        counts = {"shave": lambda x: x, "linear": lambda x: x["n"], "eltwise": lambda x: 1, "store": lambda x: 0}
-        b0, stage_bar, steps, nbar, late, store_bar = plan([(kind, counts[kind](x)) for kind, x in self.items])
+        counts = {"shave": lambda x: x, "linear": lambda x: x["n"], "eltwise": lambda x: 1, "store": lambda x: 0, "copy": lambda x: 0}
+        b0, stage_bar, steps, nbar, late, move_bar = plan([(kind, counts[kind](x)) for kind, x in self.items])
         # every DPU task: (item, chunk, wait, signal); weighted ones (the layers') load weights and write outputs, counted
         # by their own index m for the double buffers
         owner = [(kind, x, i) for kind, x in self.items if kind in ("linear", "eltwise") for i in range(counts[kind](x))]
@@ -171,22 +182,26 @@ class Program:
                 regs.set("task.dma.", d, key, value)
             return d, w_, p_, r_, True
 
-        def load_wait(j):  # a layer task's weight buffer is free once the weighted task two before it is done
+        def load_wait(j):
+            """A layer task's weight buffer is free once the weighted task two before it is done; and a load waits for
+            a barrier at most WINDOW below the one it signals (its task's), so that it never signals a use of a
+            physical barrier whose use 16 before is not over (tasks without weights may lie between)."""
             m = m_of[j]
-            return 0 if m == 0 else None if m == 1 else tasks[weighted[m - 2]][4]
+            free = 0 if m == 0 else None if m == 1 else tasks[weighted[m - 2]][4]
+            floor = tasks[j][3] - B.WINDOW
+            return free if floor <= (free or 0) else floor
 
-        # transfers placed before weight loads: descriptor reloads, barrier pushes, later SHAVE stages' doorbells; one
-        # meant for a task without weights goes with the next weight load
+        # transfers placed before weight loads: descriptor reloads, barrier pushes, later SHAVE stages' doorbells
         before = {}
-
-        def put(j, what):
-            later = [k for k in weighted if k >= j]
-            if not later:
-                raise ValueError("no weight load at or after task %d to place %s before" % (j, what[0]))
-            before.setdefault(later[0], []).append(what)
-
+        # batch bt's descriptors go into the region of batch bt - 2 once the task two before REFILL_AHEAD tasks before the
+        # batch is done (as linear() has it): before the first load waiting for that or later. Earlier (a load waiting
+        # less, with tasks without weights between) the launch failed (attention: reloaded after task 41 of 68)
         for bt in range(2, batches):
-            put(B.REGION * bt - B.REFILL_AHEAD, ("descriptors", bt))
+            done = tasks[B.REGION * bt - B.REFILL_AHEAD - 2][4]
+            at = [j for j in weighted if (load_wait(j) or 0) >= done]
+            if not at or at[0] >= B.REGION * bt:
+                raise ValueError("no weight load to reload descriptor batch %d before" % bt)
+            before.setdefault(at[0], []).append(("descriptors", bt))
         for r, h in halves:  # before the load signalling the highest barrier under the pushed ones
             under = table * r + 8 * h - 1
             cands = [j for j in weighted if tasks[j][3] <= under]
@@ -232,14 +247,26 @@ class Program:
                 buf, off, stride = L["dst"](i * c)
                 outputs.append(entry("output", post, post + 1, (), src=src, dst=B.CMX + place[buf] + off,
                                      widths=(S * c * e, c * e), rows=(S, stride) if S > 1 else None))
-        if store_bar:
-            nbytes = io_out[0] * io_out[1] * e
-            outputs.append(entry("output", store_bar[0], store_bar[1], ((48, "symtab.io.NetworkOutput", "io.NetworkOutput.0", 0),),
-                                 src=B.CMX + place[last[1]], widths=(nbytes, nbytes)))
+        for (kind, x), (wait, post) in zip([(k, x) for k, x in self.items if k in ("store", "copy")], move_bar):
+            if kind == "store":
+                nbytes = x["nbytes"] or io_out[0] * io_out[1] * e
+                outputs.append(entry("output", wait, post, ((48, "symtab.io.NetworkOutput", "io.NetworkOutput.0", x["at"]),),
+                                     src=B.CMX + place[x["name"]], widths=(nbytes, nbytes)))
+            else:
+                for src, dst, nbytes, rows in x:
+                    width = nbytes // rows[0] if rows else nbytes
+                    outputs.append(entry("output", wait, post, (), src=B.CMX + addr(src), dst=B.CMX + addr(dst),
+                                         widths=(nbytes, width), rows=rows))
+        outputs.sort(key=lambda x: x[1])  # the list runs in order: by the barrier each waits for
         if outputs[-1][2] != final:
             raise AssertionError("the last output does not signal the final barrier")
         lists = {"task.dma.0.0": config + [x for m, j in enumerate(weighted) if m % 2 for x in load(j)] + tail,
                  "task.dma.1.0": [x for m, j in enumerate(weighted) if not m % 2 for x in load(j)], "task.dma.0.1": outputs}
+
+        def relay(b):  # an empty transfer
+            return B.make_entry(protos["start"], wait=b, post=b + 1,
+                                relocs=((40, "symtab", "buffer.DDR.0", 0), (48, "symtab", "buffer.DDR.0", 0))) + (False,)
+        lists = {name: relayed(entries, relay) for name, entries in lists.items()}
         all_steps = sorted([(w, p_) for *_, w, p_ in tasks] + list(set(stage_bar.values())))
         B.check_pushes(lists, n, pushes, all_steps)
         self.base.set_work_items(elf, regs, lists)
@@ -331,20 +358,36 @@ class TableTask:
         return bytes(out)
 
 
+def relayed(entries, relay):
+    """A DMA list's entries (d, wait, signal, ...) with relays (relay(w): an empty transfer waiting for barrier w and
+    signalling w + 1, as blob_sched has them) wherever its waits jump by more than WINDOW. The head of a list looks at the
+    physical barrier of the barrier it waits for, and must not while that physical barrier's use 16 before is not over:
+    a transfer waiting for barrier 49 right after one waiting for 33 passed at once (33 was done) and copied too early."""
+    out, last = [], 0
+    for x in entries:
+        if x[1] is not None:
+            while x[1] - last > B.WINDOW:
+                last += B.WINDOW
+                out.append(relay(last))
+            last = max(last, x[1])
+        out.append(x)
+    return out
+
+
 def plan(items):
-    """Barriers of a program's items [("shave", stage), ("linear", tasks), ("eltwise", 1) or ("store", 0) last]: (the
+    """Barriers of a program's items [("shave", stage), ("linear", tasks), ("eltwise", 1), ("copy", 0), ("store", 0) last]: (the
     first item's barrier, {stage: (wait, signal)}, the DPU tasks' (wait, signal) in order, the number of barriers, the
     stages that start on their own (those after DPU tasks: see ShaveProgram.attach; a stage right after another follows
-    it in its unit's chain), the store's (wait, signal) or None). A layer's last output transfer signals one barrier more
-    than its tasks; an elementwise task writes its output itself."""
+    it in its unit's chain), the (wait, signal) of each store and copy in order). A layer's last output transfer signals
+    one barrier more than its tasks; an elementwise task writes its output itself."""
     b0 = 0 if items[0][0] == "shave" else 1
-    b, stage_bar, tasks, store = b0, {}, [], None
+    b, stage_bar, tasks, moves = b0, {}, [], []
     for kind, x in items:
         if kind == "shave":
             stage_bar[x] = (b, b + 1)
             b += 1
-        elif kind == "store":
-            store = (b, b + 1)
+        elif kind in ("store", "copy"):
+            moves.append((b, b + 1))
             b += 1
         else:
             for _ in range(x):
@@ -353,6 +396,4 @@ def plan(items):
             if kind == "linear":
                 b += 1  # the layer's last output transfer signals this one
     late = {x for k, (kind, x) in enumerate(items) if kind == "shave" and k and items[k - 1][0] != "shave"}
-    if store:
-        return b0, stage_bar, tasks, b + 1, late, store
-    return b0, stage_bar, tasks, b + 1, late, None
+    return b0, stage_bar, tasks, b + 1, late, moves
