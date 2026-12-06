@@ -10,10 +10,15 @@ The program, as read off compiler blobs of one to six convs and a block:
   DMA list 0.0  barrier table -> barrier FIFO; DPU invariants and variants -> on-chip, each ending at a fixed address; an
                 empty transfer posting the start barrier; the variants' start offset / 32 -> DPU FIFO; input loads
   DMA list 1.0  weight loads
-  DMA list 0.1  output
+  DMA list 0.1  relays (see below), then the output
   barriers      0 = start, 1 + i = "task i may run", n + 1 = last task done, n + 2 = final. DPU task i waits for barrier 1 + i
                 and posts barrier 2 + i; a load posts the barrier of the task that reads what it loads.
-At most 16 barriers (the physical ones; reusing them is not implemented), so at most 13 tasks, which is two blocks.
+There are 16 physical barriers and masks name those: barrier b is use b // 16 of physical barrier b % 16, its counts in
+that slot of the table. Two things keep a use apart from the one before. A load waits for a barrier at most WINDOW below the
+one it posts. And list 0.1, whose output would otherwise look at its barrier from the very start, first walks through the
+program in empty transfers, each waiting for a barrier and posting the next, as the compiler does. barrier_check.py checks
+the result.
+At most 32 tasks (what one descriptor load holds on chip; the compiler alternates and refills past that), so six blocks.
 
 Scope: as block_retarget.py, and all blocks with the same channels, kernels and size; each block's input quantization is the
 output quantization of the one before (zero point 0).
@@ -37,8 +42,11 @@ INV, VAR = R.INV, R.VAR
 INV_BYTES, VAR_BYTES = 352, 224
 INV_END, VAR_END = 0x6800, 0xCC00  # on-chip offsets the descriptor loads end at
 PHYSICAL_BARRIERS, SLOTS = 16, 4
+MAX_TASKS = 32
+WINDOW = 8  # how many barriers below its own a load may wait, and the step of the relays
 TILE_FIFO_BARRIERS = 64  # where the barrier table starts in the constant buffer
 BARRIER_TABLE = PHYSICAL_BARRIERS * SLOTS * 4
+SHT_RELA, SHF_INFO_LINK = 4, 0x40
 FINAL_FLAG = 0x100  # in the final barrier's producer count, in the table only
 
 
@@ -70,6 +78,20 @@ class Elf:
     def resize(self, name, size):
         """For a section without contents."""
         self.headers[self.index[name]][5] = size
+
+    def add_rela(self, name, table, target):
+        """An empty relocation section for `target` against symbol table `table`, appended (so no index changes)."""
+        shstr = struct.unpack_from("<H", self.head, 0x3E)[0]
+        offset = len(self.data[shstr])
+        self.data[shstr] += name.encode() + b"\0"
+        self.headers[shstr][5] = len(self.data[shstr])
+        # name, type, flags, address, offset, size, link, info, alignment, entry size
+        self.headers.append([offset, SHT_RELA, SHF_INFO_LINK, 0, 1, 0, self.index[table], self.index[target], 4, 24])
+        self.data.append(bytearray())
+        self.index[name] = len(self.headers) - 1
+        head = bytearray(self.head)
+        struct.pack_into("<H", head, 0x3C, len(self.headers))
+        self.head = bytes(head)
 
     def symbol(self, table, section):
         """Index of the symbol of `section` in symbol table `table`."""
@@ -226,11 +248,11 @@ def plan(c, k, h, w, n):
         raise ValueError("activations do not fit on chip")
     names[0]["b"] = second
     loads = [Load(names[0]["inp"], "input"), Load(second, "input")]
-    # weights: each loaded as early as it fits
+    # weights: each loaded as early as it fits, but not more than WINDOW barriers before it is needed
     for j in range(n):
         for i in range(3):
             task, bytes_ = 5 * j + 1 + i, R.N.weight_bytes(c[i], c[i + 1], k[i])
-            for load_at in range(task):
+            for load_at in range(max(0, task - WINDOW + 1), task):
                 buf = Buffer("w%d.%d" % (i, j), bytes_, load_at, task)
                 if assign([buf], placed):
                     break
@@ -242,14 +264,18 @@ def plan(c, k, h, w, n):
     return names, loads, max(b.addr + b.size for b in placed)
 
 
-def blocks(path, h, w, layouts, quants):
-    """The blob running the blocks given as [(three conv quantization dicts, output scale)] one after another on a template
+def blocks(path, h, w, layouts, quants, relays=True):
+    """`relays` False leaves the relays out, which is unsafe once barriers are reused: only for showing that
+    barrier_check.py notices.
+
+    The blob running the blocks given as [(three conv quantization dicts, output scale)] one after another on a template
     one-block blob of the same channels and kernels."""
     n = len(quants)
     ntasks = 5 * n
     nbar = ntasks + 3
-    if nbar > PHYSICAL_BARRIERS:
-        raise ValueError("%d barriers needed, reusing the %d physical ones is not implemented" % (nbar, PHYSICAL_BARRIERS))
+    if ntasks > MAX_TASKS:
+        raise ValueError("%d tasks: one descriptor load holds %d" % (ntasks, MAX_TASKS))
+    assert nbar <= PHYSICAL_BARRIERS * SLOTS
     for j in range(1, n):
         if np.float32(quants[j][0][0]["x_scale"]) != np.float32(quants[j - 1][1]):
             raise ValueError("block %d's input scale must be block %d's output scale" % (j + 1, j))
@@ -322,7 +348,8 @@ def blocks(path, h, w, layouts, quants):
         if dst is not None:
             struct.pack_into("<Q", d, 48, dst)
         if kind != "fifo":
-            struct.pack_into("<QQ", d, 64, 0 if post is None else 1 << post, 0 if wait is None else 1 << wait)
+            mask = lambda b: 0 if b is None else 1 << b % PHYSICAL_BARRIERS  # noqa: E731
+            struct.pack_into("<QQ", d, 64, mask(post), mask(wait))
         return d, wait, post, relocs
 
     def load(x):
@@ -348,8 +375,11 @@ def blocks(path, h, w, layouts, quants):
     weights = sorted((x for x in loads if x.source == "const"), key=lambda x: x.wait)
     final = nbar - 1
     lists = {"task.dma.0.0": config + [load(x) for x in inputs], "task.dma.1.0": [load(x) for x in weights],
-             "task.dma.0.1": [entry("output", names[-1]["o3"].size, CMX + names[-1]["o3"].addr, 0, ntasks + 1, final,
-                                    ((48, "symtab.io.NetworkOutput", "io.NetworkOutput.0", 0),))]}
+             "task.dma.0.1": [entry("start", wait=b, post=b + 1, relocs=((40, "symtab", "buffer.DDR.0", 0),
+                                                                          (48, "symtab", "buffer.DDR.0", 0)))
+                              for b in range(WINDOW, ntasks + 1, WINDOW) if relays and ntasks + 1 >= PHYSICAL_BARRIERS]
+             + [entry("output", names[-1]["o3"].size, CMX + names[-1]["o3"].addr, 0, ntasks + 1, final,
+                      ((48, "symtab.io.NetworkOutput", "io.NetworkOutput.0", 0),))]}
 
     for section, entries in lists.items():
         data, relocs = bytearray(), {}
@@ -367,6 +397,8 @@ def blocks(path, h, w, layouts, quants):
         elf.set(section, data)
         for table in ("symtab", "symtab.io.NetworkInput", "symtab.io.NetworkOutput"):
             name = "rela.%s.%s" % (section, table)
+            if table in relocs and name not in elf.index:
+                elf.add_rela(name, table, section)
             if name in elf.index:
                 elf.set(name, b"".join(struct.pack("<QQq", at, symbol << 32, addend)
                                        for at, symbol, addend in sorted(relocs.pop(table, []))))
@@ -386,11 +418,13 @@ def blocks(path, h, w, layouts, quants):
         producers[2 + task] += 1
     managed = bytearray()
     for b in range(nbar):
-        managed += struct.pack("<IHHHxxIII", 0xFFFFFFFF, producers[b], consumers[b], b, 0, 0, 0)
+        following = b + PHYSICAL_BARRIERS if b + PHYSICAL_BARRIERS < nbar else 0xFFFFFFFF
+        physical, slot = b % PHYSICAL_BARRIERS, b // PHYSICAL_BARRIERS
+        managed += struct.pack("<IHHHxxIII", following, producers[b], consumers[b], physical, 0, 0, 0)
         word = producers[b] | consumers[b] << 16
         if b == final:  # the host waits for it
             word = (producers[b] | FINAL_FLAG) | (consumers[b] + 1) << 16
-        struct.pack_into("<I", constant, TILE_FIFO_BARRIERS + 16 * b, word)
+        struct.pack_into("<I", constant, TILE_FIFO_BARRIERS + 4 * (SLOTS * physical + slot), word)
 
     elf.set("buffer.Constant.0.constant", constant)
     elf.set("program.managedBarrier", managed)

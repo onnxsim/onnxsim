@@ -11,6 +11,7 @@ import os
 import sys
 import tempfile
 
+import barrier_check
 import blob_sched as sched
 import block_verify as B
 import chain_decode as C
@@ -25,10 +26,17 @@ HELD_OUT = [((48, 32, 16, 48), (24, 16)), ((96, 48, 48, 96), (40, 24)), ((512, 1
 
 def chained(c, n, seed):
     """Quantization of n blocks, each reading what the one before writes: every scale of a later block is multiplied by the
-    ratio that makes its input scale the earlier block's output scale."""
+    ratio that makes its input scale the earlier block's output scale. So that scales do not run away over many blocks, each
+    block's output scale is first brought near its input scale, the last conv's weight scales moving with it so that the
+    conv's multipliers stay."""
     out = []
     for j in range(n):
         qs, out_scale = B.quantization(c, seed + 31 * j, bool(j % 2))
+        rng = np.random.default_rng(seed + 31 * j + 5)
+        g = qs[0]["x_scale"] * rng.uniform(0.6, 1.6) / qs[2]["y_scale"]
+        qs[2]["y_scale"] = float(np.float32(qs[2]["y_scale"] * g))
+        qs[2]["w_scale"] = (qs[2]["w_scale"] * g).astype(np.float32)
+        out_scale = float(np.float32(max(qs[2]["y_scale"], qs[0]["x_scale"]) * rng.uniform(0.85, 1.3)))
         if out:
             r = out[-1][1] / qs[0]["x_scale"]
             for q in qs:
@@ -50,7 +58,7 @@ def chained(c, n, seed):
     return out
 
 
-def check_positions(paths, layouts):
+def check_positions(paths, layouts, quiet=False):
     """blob_sched.position() on every task of compiler blobs holding a linear sequence of tasks must change nothing."""
     regs, bad = sched.Registers(layouts), 0
     for path in paths:
@@ -66,7 +74,8 @@ def check_positions(paths, layouts):
             wrong += ["task %d %s byte 0x%x" % (task, kind, i) for kind, old, new in (("invariant", a, x), ("variant", b, y))
                       for i in range(len(old)) if old[i] != new[i]]
         bad += bool(wrong)
-        print("%s: %d tasks, %s" % (os.path.basename(path), n, "positions as the compiler's" if not wrong else wrong[:6]))
+        if not quiet:
+            print("%s: %d tasks, %s" % (os.path.basename(path), n, "positions as the compiler's" if not wrong else wrong[:6]))
     return bad
 
 
@@ -99,8 +108,18 @@ def main():
                 refused += 1
                 print("%-34s refused: %s" % (label, e), flush=True)
                 continue
+            # nothing goes to the device that fails the host checks
+            checked = os.path.join(work, "ours%d_%d.blob" % (n, number))
+            open(checked, "wb").write(blob)
+            wrong = barrier_check.check(checked, layouts) + ["positions"] * bool(check_positions([checked], layouts, quiet=True))
+            if wrong:
+                sys.exit("%s: fails the host checks, not run: %s" % (label, wrong[:4]))
+            if args.no_device and n > 2:  # and the check does notice a program whose barrier reuse is unsafe
+                open(checked, "wb").write(sched.blocks(templates[c], h, w, layouts, quants, relays=False))
+                assert barrier_check.check(checked, layouts), "barrier_check passes a program without relays"
             if args.no_device:
-                print("%-34s built, %d bytes" % (label, len(blob)), flush=True)
+                print("%-34s built, %d bytes, passes the host checks%s" % (
+                    label, len(blob), "; without relays it does not" if n > 2 else ""), flush=True)
                 continue
             theirs = [open(B.compile_block(work, "r%d_%d_%d" % (n, number, j), c, h, w, *quants[j]), "rb").read()
                       for j in range(n)]

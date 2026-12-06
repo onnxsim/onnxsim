@@ -1,5 +1,5 @@
-"""Time two identity blocks: our scheduler's single blob, our two one-block blobs launched in turn, the compiler's single blob
-of both blocks and its two one-block blobs in turn. All with random int8 quantization. Blobs are made first; only the timing
+"""Time runs of identity blocks: our scheduler's single blob, our one-block blobs launched in turn, the compiler's single blob
+of all the blocks and its one-block blobs in turn. All with random int8 quantization. Blobs are made first; only the timing
 runs under `flock ~/cache/npu.lock` (re-run with --time). Check that the host is otherwise idle before believing a number.
 
 Usage: NPU_COMPILER_SRC=... LD_LIBRARY_PATH=<level-zero loader>:<openvino bin> python blob_sched_speed.py
@@ -13,8 +13,10 @@ import time
 
 import numpy as np
 
-CASES = [((64, 16, 16, 64), 28), ((256, 64, 64, 256), 56), ((512, 128, 128, 512), 28)]
-NAMES = ("ours one blob", "ours two blobs", "compiler one blob", "compiler two blobs")
+# (channels, height = width, blocks); ResNet50 has two blocks of 256 channels at 56x56 in a row and three of 512 at 28x28
+CASES = [((64, 16, 16, 64), 28, 2), ((64, 16, 16, 64), 28, 4), ((64, 16, 16, 64), 28, 6), ((256, 64, 64, 256), 56, 2),
+         ((512, 128, 128, 512), 28, 2), ((512, 128, 128, 512), 28, 3), ((256, 64, 64, 256), 28, 6)]
+NAMES = ("ours one blob", "ours one per block", "compiler one blob", "compiler one per block")
 ROUNDS, CALLS = 8, 50
 
 
@@ -25,8 +27,8 @@ def build(work):
     import chain_decode as C
     layouts = C.load_layouts(os.environ["NPU_COMPILER_SRC"])
     jobs = []
-    for n, (c, h) in enumerate(CASES):
-        quants = SV.chained(c, 2, 400 + n)
+    for n, (c, h, count) in enumerate(CASES):
+        quants = SV.chained(c, count, 400 + n)
         tq, ts = B.quantization(c, 5)
         template = B.compile_block(work, "t%d" % n, c, 16, 16, tq, ts)
 
@@ -41,9 +43,9 @@ def build(work):
         t = time.perf_counter()
         whole = B.compile_blocks(work, "whole%d" % n, c, h, h, quants)
         compile_ms = 1e3 * (time.perf_counter() - t)
-        jobs.append(dict(c=c, h=h, build_ms=build_ms, compile_ms=compile_ms, walks=[
-            [one], [ours("ours%d_%d.blob" % (n, j), [quants[j]]) for j in range(2)], [whole],
-            [B.compile_block(work, "r%d_%d" % (n, j), c, h, h, *quants[j]) for j in range(2)]]))
+        jobs.append(dict(c=c, h=h, count=count, build_ms=build_ms, compile_ms=compile_ms, walks=[
+            [one], [ours("ours%d_%d.blob" % (n, j), [quants[j]]) for j in range(count)], [whole],
+            [B.compile_block(work, "r%d_%d" % (n, j), c, h, h, *quants[j]) for j in range(count)]]))
     return jobs
 
 
@@ -72,7 +74,7 @@ def timed(path, turbo):
                     run(walks[k])
                     if r:
                         ts[k].append(time.perf_counter() - t)
-        print("%s %dx%d%s: " % ("-".join(map(str, job["c"])), job["h"], job["h"], " turbo" if turbo else "") + " | ".join(
+        print("%d x %s %dx%d%s: " % (job["count"], "-".join(map(str, job["c"])), job["h"], job["h"], " turbo" if turbo else "") + " | ".join(
             "%s %.3f ms" % (name, 1e3 * np.median(v)) for name, v in zip(NAMES, ts)) + " | outputs all equal: %s | making our "
             "blob %.0f ms, compile_tool %.0f ms" % (all(np.array_equal(outs[0], o) for o in outs[1:]), job["build_ms"],
                                                      job["compile_ms"]), flush=True)
@@ -86,5 +88,5 @@ if __name__ == "__main__":
         work = tempfile.mkdtemp(prefix="sched_speed_")
         path = os.path.join(work, "jobs.json")
         json.dump(build(work), open(path, "w"))
-        subprocess.run(["flock", os.path.expanduser("~/cache/npu.lock"), "timeout", "400", sys.executable, os.path.abspath(__file__),
+        subprocess.run(["flock", os.path.expanduser("~/cache/npu.lock"), "timeout", "500", sys.executable, os.path.abspath(__file__),
                         "--time", path], check=True)
