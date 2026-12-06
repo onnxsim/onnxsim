@@ -51,7 +51,12 @@ class Program:
     def add(self, task, a, b, y):
         """One DPU task adding on-chip buffers `a` and `b` into `y`: `task` an AddTask (the compiler's fp16 Add of the
         program's shape)."""
-        self.items.append(("eltwise", dict(task=task, a=a, b=b, y=y)))
+        self.task(task, a, b, y)
+
+    def task(self, task, *at):
+        """One DPU task without weight loads: `task` has inv, var and values(*addresses); `at` its buffers, each a name
+        or (name, byte offset)."""
+        self.items.append(("eltwise", dict(task=task, at=at)))
 
     def store(self, name):
         """End the program by writing buffer `name` to the graph's output."""
@@ -74,10 +79,13 @@ class Program:
             L["n"] = L["N"] // t.c
             LB.check_shape(S, t.K, L["N"])
         e = 2
-        wbytes = max(N.weight_bytes(L["t"].K, L["t"].c, 1) for L in layers)
-        obytes = max(S * L["t"].c * e for L in layers)
-        place = {name: self.buffer(name, size) for name, size in (("w0", wbytes), ("w1", wbytes), ("o0", obytes), ("o1", obytes))}
+        place = {}
+        if layers:
+            wbytes = max(N.weight_bytes(L["t"].K, L["t"].c, 1) for L in layers)
+            obytes = max(S * L["t"].c * e for L in layers)
+            place = {name: self.buffer(name, size) for name, size in (("w0", wbytes), ("w1", wbytes), ("o0", obytes), ("o1", obytes))}
         place.update(self.sp.places)
+        addr = lambda x: place[x[0]] + x[1] if isinstance(x, tuple) else place[x]  # noqa: E731
         last = self.items[-1]
         if not (last[0] == "store" or (last[0] == "linear" and last[1]["dst"] == "output")):
             raise ValueError("the program must end with a store or a layer writing the graph's output")
@@ -110,7 +118,7 @@ class Program:
             else:
                 task = x["task"]
                 inv, var = bytearray(task.inv), bytearray(task.var)
-                values = task.values(place[x["a"]], place[x["b"]], place[x["y"]])
+                values = task.values(*[addr(a) for a in x["at"]])
             for (section, _), fields in values.items():
                 for key, value in fields.items():
                     regs.set(section, inv if section == B.INV else var, key, value)
@@ -269,6 +277,58 @@ class AddTask:
         inv = {"act_offset1.act_offset1": a, "act_offset2.act_offset2": a, "act_offset3.act_offset3": a,
                "tensor_start.tensor_start": a >> 4, "odu_ac_base.ac_base": y >> 4}
         return {(B.INV, 0): inv, (B.VAR, 0): {"weight_start.weight_start": b >> 4}}
+
+
+class TableTask:
+    """A product of two activations, as the compiler builds MatMul(a [n, R, K], Transpose(b [n, N, K])) in fp16: one 1x1
+    conv task per n whose weights are b's rows where they lie on chip, reached through a weight table of N records of 16
+    bytes (the row's address, 0xffffff, a scale and a bias as fp32). Its input a ([R, K] packed) is act_offset0..3, the
+    table weight_start, the output ([R, N] packed) odu_ac_base (>> 4). The compiler's task takes its scale and bias from
+    its own registers (ppe_fp_scale_override; scale 1.0, bias 0, the records 1.0 and 0.0); ours clears the override, so
+    each output channel takes the scale and bias of its record (as the fp16 linear layers' weight records do).
+    Attention's two products are this: q x k^T with k's rows, the scale 1 / sqrt(hd) and a mask as the bias, and p x v
+    with the rows of v transposed (v^T [hd, C])."""
+
+    def __init__(self, path, layouts):
+        data = open(path, "rb").read()
+        dec = C.decode(path, layouts)
+        sections = D.elf_sections(data)
+        f, v = dec[(B.INV + ".0.0", 0)], dec[(B.VAR + ".0.0", 0)]
+        if not (f["kernel_pad_cfg.wt_dense"] and f["kernel_pad_cfg.kernel_x"] == 1 and f["odu_cfg.dtype"] == 4
+                and f["ppe_scale_ctrl.ppe_fp_scale_override"] and not f["elops_wload.elop_wload"]):
+            raise ValueError("the template is not an fp16 1x1 conv with an overriding scale")
+        self.K, self.N = f["tensor_size1.tensor_size_z"], f["te_dim0.te_dim_z"] + 1
+        self.R = f["tensor_size0.tensor_size_x"] * f["tensor_size0.tensor_size_y"]
+        self.old = (f["act_offset0.act_offset0"], v["weight_start.weight_start"], f["odu_ac_base.ac_base"] << 4)
+        for (section, _), fields in self.addresses(*self.old).items():
+            have = f if section == B.INV else v
+            for key, value in fields.items():
+                if have[key] != value:
+                    raise ValueError("the template's %s is 0x%x, not 0x%x" % (key, have[key], value))
+        start, _ = sections[B.INV + ".0.0"]
+        self.inv = data[start:start + B.INV_BYTES]
+        start, _ = sections[B.VAR + ".0.0"]
+        self.var = data[start:start + B.VAR_BYTES]
+
+    @staticmethod
+    def addresses(a, table, y):
+        inv = {"act_offset%d.act_offset%d" % (i, i): a for i in range(4)}
+        inv["odu_ac_base.ac_base"] = y >> 4
+        return {(B.INV, 0): inv, (B.VAR, 0): {"weight_start.weight_start": table}}
+
+    def values(self, a, table, y):
+        out = self.addresses(a, table, y)
+        out[(B.INV, 0)]["ppe_scale_ctrl.ppe_fp_scale_override"] = 0
+        return out
+
+    @staticmethod
+    def table(rows, scale=1.0, bias=None):
+        """The weight table of rows at on-chip addresses `rows` (one record each): every output channel scaled by
+        `scale`, then `bias` (fp32 per row) added."""
+        out = bytearray()
+        for i, at in enumerate(rows):
+            out += struct.pack("<IIff", at, 0xFFFFFF, scale, 0.0 if bias is None else float(bias[i]))
+        return bytes(out)
 
 
 def plan(items):

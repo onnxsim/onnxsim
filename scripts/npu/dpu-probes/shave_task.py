@@ -488,7 +488,7 @@ class ShaveProgram:
 
     def buffer(self, name, nbytes, role=None, values=None):
         """role: "input" (the graph's input, loaded at the start), "output" (stored at the end), "constant" (`values`,
-        fp16, loaded from the constant buffer) or None."""
+        fp16, or raw bytes, loaded from the constant buffer) or None."""
         self.places[name] = self.at
         self.at += -(-nbytes // 0x800) * 0x800
         if self.at > T.MAX_END:
@@ -498,7 +498,8 @@ class ShaveProgram:
         elif role == "output":
             self.output = (name, nbytes)
         elif role == "constant":
-            self.constants.append((name, np.asarray(values, np.float16).tobytes()))
+            raw = bytes(values) if isinstance(values, (bytes, bytearray)) else np.asarray(values, np.float16).tobytes()
+            self.constants.append((name, raw))
         return self.places[name]
 
     def call(self, kernel, unit, stage, tensors, scalars=None):

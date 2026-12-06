@@ -149,3 +149,34 @@ def test_layer_program_barriers():
     )
     assert tasks == [(1, 2), (2, 3), (4, 5), (6, 7)]
     assert store == (7, 8) and nbar == 9
+    # attention's core: 4 q x k^T tasks, Softmax (SHAVE, after DPU tasks: its own doorbell), 4 p x v tasks, the store
+    b0, stages, tasks, nbar, late, store = LP.plan(
+        [("eltwise", 1)] * 4 + [("shave", 0)] + [("eltwise", 1)] * 4 + [("store", 0)]
+    )
+    assert b0 == 1 and stages == {0: (5, 6)} and late == {0}
+    assert tasks == [(b, b + 1) for b in (1, 2, 3, 4, 6, 7, 8, 9)]
+    assert store == (10, 11) and nbar == 12
+
+
+def test_table_task_records():
+    # attention's products read b's rows through a weight table: per row its on-chip address, 0xffffff, the scale and
+    # the bias (fp32); a masked cache slot is a bias of -inf
+    import struct
+
+    import layer_program as LP
+
+    table = LP.TableTask.table([0x18000, 0x18100], 0.125, [0.0, float("-inf")])
+    assert len(table) == 32
+    assert struct.unpack("<IIff", table[:16]) == (0x18000, 0xFFFFFF, 0.125, 0.0)
+    assert struct.unpack("<IIff", table[16:]) == (
+        0x18100,
+        0xFFFFFF,
+        0.125,
+        float("-inf"),
+    )
+    assert struct.unpack("<IIff", LP.TableTask.table([0x40])) == (
+        0x40,
+        0xFFFFFF,
+        1.0,
+        0.0,
+    )
