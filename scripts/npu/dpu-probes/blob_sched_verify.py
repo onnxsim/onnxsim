@@ -138,7 +138,7 @@ def main():
                     unexplained = differing_fields(blob, open(compiled, "rb").read(), layouts, work)
                     if unexplained:
                         sys.exit("%s: DPU fields differ from the compiler's, not run: %s" % (label, unexplained[:6]))
-            reuses = task_count(checked) + 3 > sched.PHYSICAL_BARRIERS
+            reuses = task_count(checked) + 1 >= sched.PHYSICAL_BARRIERS  # barriers waited for are used again
             if args.no_device and reuses:  # and the check does notice a program whose barrier reuse is unsafe
                 open(checked, "wb").write(sched.blocks(templates[c], h, w, layouts, quants, relays=False, layout=args.layout))
                 assert barrier_check.check(checked, layouts), "barrier_check passes a program without relays"

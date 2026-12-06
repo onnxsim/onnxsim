@@ -180,8 +180,8 @@ Most items below now have a register name (above); the behaviour behind them is 
 - `nchain_retarget.py`, `nchain_verify.py`, `nchain_speed.py`: chains of several int8 convs in one blob.
 - `int8_group.py`: int8 convs as several output-channel blobs (used by `int8_resnet_cover.py`).
 - `block_retarget.py`, `block_verify.py`, `block_speed.py`: int8 identity blocks (three convs and the add) in one blob.
-- `blob_sched.py`, `blob_sched_verify.py`, `blob_sched_speed.py`, `barrier_check.py`: our own scheduler, several identity
-  blocks in one blob.
+- `blob_sched.py`, `blob_sched_verify.py`, `blob_sched_speed.py`, `barrier_check.py`: our own scheduler, several residual
+  blocks in one blob; `down_block.py`, `blob_sched_run_verify.py`: blocks with a convolution shortcut, and mixed runs.
 - `e2e_resnet50.py`: quantized ResNet50 end to end on real images.
 - `launch_slowdown.py`: NPU launch time against what the host did before it, with and without `NPU_TURBO`.
 
@@ -932,3 +932,50 @@ started with the host idle; another job's python process was seen right after ea
 Chained, our one blob is within 4 % of the compiler's on every case that fits, at the default clock too. The gap that grew
 with each block was the extra copy and what came with it. What is left is the 56x56 pair (1.37 times the compiler's time),
 which needs the compiler's splitting of the last tasks or a placement that makes room otherwise.
+
+### Blocks with a convolution shortcut, and runs that change shape
+
+ResNet50's downsample blocks. The compiler's unsplit blob of one is six tasks in a chain: the input copy, the shortcut
+conv, the three convs and the add. `down_block.py` rewrites the descriptors of a stride 2 template for either stride and
+checks first that the rules reproduce the template's own values. Against the identity block, the only new quantization
+field is the add's second zero point, in `mpe_wtbias`; its multipliers follow `add_constants()` with that zero point.
+
+`blob_sched.run()` now takes a list of blocks whose channels and size change along the run. Blocks after the first read
+the add before them directly, shortcut included, so only the run's last add changes layout. The refactoring left every
+byte of the identity-only blobs as it was (120 combinations compared by hash).
+
+**The first downsample blob hung the NPU** (`ZE_RESULT_ERROR_DEVICE_LOST`; the device reset itself and the control run
+passed). Cause, found on the host and not by retrying: the graph metadata declared the skeleton's output channels (64),
+not the run's (128), so the runtime would have given the output transfer a buffer half the size it writes. The retargeters
+never write the channel counts, which they keep. With the counts written the same case ran, bit-equal to the compiler's.
+The DPU field comparison could not see this; `blob_sched_run_verify.py` now also requires the graph's input and output to
+be declared as in the compiler's blob of the same run.
+
+**Device** (`blob_sched_run_verify.py`, random int8 quantization):
+
+| set | cases | refused | bit-equal to the compiler's one-block blobs in turn, and to its one blob of the run | DPU fields compared and equal |
+|---|---|---|---|---|
+| default | 12 | 2 (a 64-256 shortcut block at 56x56 whose add must change layout, alone or before one identity block: activations do not fit) | 10 of 10 | 10 |
+| `--held-out` | 8 | 0 | 8 of 8 | 8 |
+
+Among them ResNet50's first two stages (layer1 and layer2: seven blocks, 56x56 to 28x28, 31 tasks) as one blob. Against
+numpy rounded after every block the difference reaches 5 steps there; the compiler's blobs give the same bytes as ours.
+One held-out case of my list had a width of 64, outside the retargeter's scope, and was changed to 32 before any device
+run. Control runs passed before, between and after.
+
+**Speed** (`blob_sched_speed.py --runs`, random quantization, two runs with no other load before or after, medians, ms;
+all outputs equal):
+
+| ResNet50 stages, input 56x56 | ours, one blob | compiler, one blob | compiler, one blob per block |
+|---|---|---|---|
+| layer2.0 (one downsample block) | 0.317-0.325 | 0.305-0.306 | 0.305-0.310 |
+| layer2 (4 blocks) | 0.470-0.477 | 0.458-0.463 | 0.928-0.961 |
+| layer1 + layer2 (7 blocks) | 0.544-0.546 | 0.555-0.560 | 1.806-1.862 |
+| layer2.0, `NPU_TURBO` | 0.248-0.251 | 0.235-0.236 | 0.234-0.239 |
+| layer2, `NPU_TURBO` | 0.365-0.366 | 0.354 | 0.735 |
+| layer1 + layer2, `NPU_TURBO` | 0.469-0.470 | 0.478-0.480 | 1.475-1.477 |
+
+On the seven blocks ours took about 2 % less time than the compiler's one blob, and on one blob a third or less of the
+time of one compiler blob per block; on one downsample block it takes 4 to 7 % more. Making ours took 17-48 ms in Python,
+not counting the one-block templates the compiler makes for each block shape. Not yet run inside the end-to-end ResNet50.
+

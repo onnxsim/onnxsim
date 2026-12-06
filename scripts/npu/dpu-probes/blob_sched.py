@@ -1,10 +1,10 @@
-"""Our own scheduler for NPU 5 blobs: several int8 identity blocks, one after another, in a single blob. The compiler has no
+"""Our own scheduler for NPU 5 blobs: several int8 residual blocks, one after another, in a single blob. The compiler has no
 part in the program: this module decides on-chip placement, task order, transfers and barriers, and writes the DMA lists,
 barrier tables, relocations and the ELF image.
 
-What still comes from a compiler-made blob (a one-block template): the ELF skeleton with the sections that do not depend on
-the number of tasks, one DMA descriptor of each kind as a bit pattern, and the DPU descriptors of the five tasks of a block,
-as block_retarget.py rewrites them for the size and quantization at hand.
+What still comes from compiler-made one-block blobs: from one identity block (the skeleton) the ELF sections that do not
+depend on the blocks and one DMA descriptor of each kind as a bit pattern; from a template per block shape the DPU
+descriptors of its tasks, as block_retarget.py or down_block.py rewrite them for the size and quantization at hand.
 
 Two ways of joining blocks:
   "chained"   as the compiler does: only the first block copies its input into the layout the convs read; the third convs and
@@ -13,6 +13,9 @@ Two ways of joining blocks:
               write over an operand.
   "separate"  every block is the five tasks of a one-block program: n times a copy of its input, three convs, an add.
 The default is "chained" for two blocks or more, "separate" if the activations then do not fit on chip.
+
+Blocks with a convolution shortcut (down_block.py; at stride 1 or 2, so that channels and size change inside a run) exist
+only chained: one more task each, the shortcut's, before the three convs, all reading the add before them.
 
 The program, as read off compiler blobs of one to six convs and a block:
   DMA list 0.0  barrier table -> barrier FIFO; DPU invariants and variants -> on-chip, each ending at a fixed address; an
@@ -26,15 +29,17 @@ that slot of the table. Two things keep a use apart from the one before. A load 
 one it posts. And list 0.1, whose output would otherwise look at its barrier from the very start, first walks through the
 program in empty transfers, each waiting for a barrier and posting the next, as the compiler does. barrier_check.py checks
 the result.
-At most 32 tasks (what one descriptor load holds on chip; the compiler alternates and refills past that): seven blocks
-chained, six separate.
+At most 32 tasks (what one descriptor load holds on chip; the compiler alternates and refills past that): seven identity
+blocks chained, six separate.
 
-Scope: as block_retarget.py, and all blocks with the same channels, kernels and size; each block's input quantization is the
-output quantization of the one before (zero point 0).
+Scope: as block_retarget.py and down_block.py, each block reading what the one before writes, with its output quantization
+(zero point 0) as input quantization; identity blocks need height x width a multiple of 16 as block_retarget.py does.
 
 Usage:
-  from blob_sched import blocks
-  blob = blocks(template_path, height, width, layouts, [(qs, out_scale), ...], layout=None)
+  from blob_sched import blocks, run
+  blob = blocks(template_path, height, width, layouts, [(qs, out_scale), ...], layout=None)   # identity blocks of one shape
+  blob = run(skeleton_path, height, width, layouts, [dict(template=..., qs=..., out_scale=..., short=None or quantization,
+             stride=1), ...])   # `skeleton`: any identity block's one-block blob
 Needs a checkout of Intel's npu_compiler for the register names (see decode_dpu.py).
 """
 import itertools
@@ -43,6 +48,8 @@ import tempfile
 
 import block_retarget as R
 import chain_decode as C
+import down_block as W
+import nchain_retarget as N
 import numpy as np
 import retarget_conv as T
 
@@ -127,6 +134,30 @@ class Elf:
         return bytes(out + footer)
 
 
+def reshape_io(elf, skeleton_in, skeleton_out, net_in, net_out):
+    """Give the graph's input and output (channels, height, width) of the skeleton new values: metadata, buffer and symbol
+    sizes."""
+    def metadata(i, o):
+        assert i[1] // o[1] == i[2] // o[2] and not i[1] % o[1]
+        return N.metadata([(i[0], o[0], 1, i[1], i[2], i[1] // o[1])], None, None)
+
+    # the channel counts themselves, which a retargeter keeping them never writes: after the batch size where the strides
+    # are, and in front of the height
+    def channels(i, o):
+        return [("MetadataSection", at, n, shape[0]) for bases, hw_at, shape in ((T.META_IN, T.META_HW[0], i),
+                (T.META_OUT, T.META_HW[1], o)) for at, n in [(b + 68, 4) for b in bases] + [(hw_at - 8, 8)]]
+
+    before = metadata(skeleton_in, skeleton_out) + channels(skeleton_in, skeleton_out)
+    for (section, off, nbytes, was), (_, _, _, now) in zip(before, metadata(net_in, net_out) + channels(net_in, net_out)):
+        data = elf.section(section)
+        assert int.from_bytes(data[off:off + nbytes], "little") == was, (section, off)
+        data[off:off + nbytes] = now.to_bytes(nbytes, "little")
+    for side, shape in (("Input", net_in), ("Output", net_out)):
+        size = shape[0] * shape[1] * shape[2]
+        elf.resize("io.Network%s.0" % side, size)
+        struct.pack_into("<Q", elf.section("symtab.io.Network%s" % side), 40, size)
+
+
 class Registers:
     """Set named fields of a descriptor held in a bytearray."""
 
@@ -209,45 +240,56 @@ class Load:
         return 0 if self.buffer.first == 0 else 1 + self.buffer.first
 
 
-def tasks_of(j, chain):
-    """Which of a one-block program's five tasks block j has: chained blocks after the first need no copy of their input."""
-    return range(1 if chain and j else 0, 5)
+def tasks_of(blocks, j, chain):
+    """The task kinds of block j: "copy" brings the input into the layout the convs read (chained, only the first block
+    needs it), "short" is the shortcut conv, 0 to 2 are the three convs, "add" the add."""
+    return (["copy"] if j == 0 or not chain else []) + (["short"] if blocks[j].down else []) + [0, 1, 2, "add"]
 
 
-def plan(c, k, h, w, n, chain):
-    """Buffers and loads of n blocks. Returns (per-block {name: Buffer}, loads, end of on-chip use)."""
-    size = c[0] * h * w
-    per = 4 if chain else 5
-    ntasks = per * n + (1 if chain else 0)
+def plan(blocks, chain):
+    """Buffers and loads. Returns (per-block {name: Buffer}, loads, end of on-chip use, number of tasks)."""
+    n = len(blocks)
+    at = []  # per block {task kind: task number}
+    ntasks = 0
+    for j in range(n):
+        kinds = tasks_of(blocks, j, chain)
+        at.append({kind: ntasks + i for i, kind in enumerate(kinds)})
+        ntasks += len(kinds)
     names, outs = [], []
-    for j in range(n):
-        first = per * j + (1 if chain else 0)  # the block's first task of the three convs, less one if it has its own copy
-        conv = first if chain else first + 1
-        add = conv + 3
-        x = {"o0": Buffer("o0.%d" % j, c[1] * h * w, conv, conv + 1), "o1": Buffer("o1.%d" % j, c[2] * h * w, conv + 1, conv + 2),
-             "o2": Buffer("o2.%d" % j, size, conv + 2, add)}
-        # the input in the layout the convs read: written by the copy task, read by conv 1 and, chained, by the add
+    for j, b in enumerate(blocks):
+        t = at[j]
+        x = {"o0": Buffer("o0.%d" % j, b.size(0), t[0], t[1]), "o1": Buffer("o1.%d" % j, b.size(1), t[1], t[2]),
+             "o2": Buffer("o2.%d" % j, b.size(2), t[2], t["add"])}
+        if b.down:
+            x["sh"] = Buffer("sh%d" % j, b.size("sh"), t["short"], t["add"])
+        # the input in the layout the convs read: written by the copy task, read by conv 1 and, chained, by an identity
+        # block's add
         if not chain:
-            x["mid"] = Buffer("mid%d" % j, size, first, conv)
+            x["mid"] = Buffer("mid%d" % j, b.size("in"), t["copy"], t[0])
         elif not j:
-            x["mid"] = Buffer("mid0", size, 0, add)
+            x["mid"] = Buffer("mid0", b.size("in"), 0, t[0] if b.down else t["add"])
         names.append(x)
-        # a block's output is read until the next block's add; the last one by the output DMA, after the end
-        outs.append(Buffer("o3.%d" % j, size, add, add + per if j + 1 < n else ntasks))
-    names[0]["inp"] = Buffer("inp", size, 0, 0)
-    for j in range(n):
+        # a block's output is read until the next block's last use of its input; the last one by the output DMA, after the end
+        if j + 1 == n:
+            until = ntasks
+        else:
+            until = at[j + 1][0 if chain and blocks[j + 1].down else "add"]
+        outs.append(Buffer("o3.%d" % j, b.size("out"), t["add"], until))
+    names[0]["inp"] = Buffer("inp", blocks[0].size("in"), 0, 0)
+    for j, b in enumerate(blocks):
         names[j]["o3"] = outs[j]
         if j:
             names[j]["inp"] = outs[j - 1]
-        if chain:  # the add's second operand is what conv 1 reads
+        if chain:  # an identity block's add reads what conv 1 reads
             if j:
                 names[j]["mid"] = outs[j - 1]
-            names[j]["b"] = names[j]["mid"]
+            if not b.down:
+                names[j]["b"] = names[j]["mid"]
         elif j:
             names[j]["b"] = outs[j - 1]
-    own = ["mid", "o0", "o1", "o2", "o3"]
+    own = ["mid", "sh", "o0", "o1", "o2", "o3"]
     activations = [names[0]["inp"]] + [x[key] for j, x in enumerate(names) for key in own
-                                       if key != "mid" or not chain or not j]
+                                       if key in x and (key != "mid" or not chain or not j)]
     # separate blocks load the first one's input a second time for its add. Which load time, order of placement and which
     # adds write over their own first operand: take the first combination that fits, fewest in-place adds and earliest load
     # first. A chained program's last add changes layout and cannot work in place
@@ -267,7 +309,7 @@ def plan(c, k, h, w, n, chain):
             alias = [o for o, o2 in merged.items() if o2 is b]
             todo.append((b, Buffer(b.name, b.size, b.first, max([b.last] + [o.last for o in alias]))))
         shadows = [s for _, s in todo]
-        second = None if chain else Buffer("b", size, load_at, 4)
+        second = None if chain else Buffer("b", blocks[0].size("in"), load_at, 4)
         if second:
             shadows.insert(0 if b_first else len(shadows), second)
         if not assign(shadows, []):
@@ -285,19 +327,19 @@ def plan(c, k, h, w, n, chain):
         names[0]["b"] = second
         loads.append(Load(second, "input"))
     # weights: each loaded as early as it fits, but not more than WINDOW barriers before it is needed
-    for j in range(n):
-        for i in range(3):
-            task, bytes_ = per * j + 1 + i, R.N.weight_bytes(c[i], c[i + 1], k[i])
+    for j, b in enumerate(blocks):
+        for key, kind, bytes_ in b.weights():
+            task = at[j][kind]
             for load_at in range(max(0, task - WINDOW + 1), task):
-                buf = Buffer("w%d.%d" % (i, j), bytes_, load_at, task)
+                buf = Buffer("%s.%d" % (key, j), bytes_, load_at, task)
                 if assign([buf], placed):
                     break
             else:
                 raise ValueError("weights do not fit on chip")
             placed.append(buf)
-            names[j]["w%d" % i] = buf
+            names[j][key] = buf
             loads.append(Load(buf, "const"))
-    return names, loads, max(b.addr + b.size for b in placed)
+    return names, loads, max(b.addr + b.size for b in placed), ntasks
 
 
 def chain_values(c, h, w, values, last):
@@ -314,38 +356,126 @@ def chain_values(c, h, w, values, last):
         "te_end0.te_end_y": sy - 1, "te_end0.te_end_z": sz - 1, "te_end1.te_end_x": sx - 1, "weight_num.weight_num": sz})
 
 
-def blocks(path, h, w, layouts, quants, relays=True, layout=None):
-    """`relays` False leaves the relays out, which is unsafe once barriers are reused: only for showing that
-    barrier_check.py notices.
+class Identity:
+    """An identity block, from block_retarget.py: its descriptors are those of the template retargeted to its size."""
+    down = False
 
-    The blob running the blocks given as [(three conv quantization dicts, output scale)] one after another on a template
-    one-block blob of the same channels and kernels. `layout` is "chained", "separate" or None for the module's choice."""
-    assert layout in (None, "chained", "separate")
-    n = len(quants)
-    for j in range(1, n):
-        if np.float32(quants[j][0][0]["x_scale"]) != np.float32(quants[j - 1][1]):
-            raise ValueError("block %d's input scale must be block %d's output scale" % (j + 1, j))
-    regs = Registers(layouts)
-    # per block: the template retargeted to this size and quantization, then taken apart
-    parts = []
-    for qs, out_scale in quants:
-        blob = R.retarget(path, h, w, layouts, qs, out_scale)
-        tmp = Elf(blob)
+    def __init__(self, spec, h, w, layouts):
+        blob = R.retarget(spec["template"], h, w, layouts, spec["qs"], spec["out_scale"])
         with tempfile.NamedTemporaryFile() as f:
             f.write(blob)
             f.flush()
             parsed = R.read_template(f.name, layouts)
-        _, _, _, (c, k, _, _), old, dmas, offsets, post, add, _ = parsed
-        parts.append(dict(elf=tmp, c=c, k=k, old=old, dmas=dmas, offsets=offsets, post=post, add=add))
-    c, k = parts[0]["c"], parts[0]["k"]
+        _, _, _, (self.c, self.k, _, _), self.old, _, self.offsets, self.post, self.add, _ = parsed
+        elf = Elf(blob)
+        self.constant = elf.section("buffer.Constant.0.constant")
+        self.inv, self.var = elf.section(INV + ".0.0"), elf.section(VAR + ".0.0")
+        self.h, self.w, self.s = h, w, 1
+        if self.c[0] != self.c[3]:
+            raise ValueError("not an identity block")
+
+    def size(self, what):
+        cout = {0: self.c[1], 1: self.c[2]}.get(what, self.c[0])
+        return cout * self.h * self.w
+
+    def weights(self):
+        """[(buffer name, task kind, bytes)]"""
+        return [("w%d" % i, i, N.weight_bytes(self.c[i], self.c[i + 1], self.k[i])) for i in range(3)]
+
+    def tasks(self, p, chain, last):
+        """[(task kind, {field: value} of the invariant, of the variant, invariant, variant)]"""
+        values = R.dpu_values(self.c, self.k, self.h, self.w, p, self.post, self.add)
+        if chain:
+            chain_values(self.c, self.h, self.w, values, last)
+        return [(kind, values[(INV, i)], values[(VAR, i)], self.inv[i * INV_BYTES:(i + 1) * INV_BYTES],
+                 self.var[i * VAR_BYTES:(i + 1) * VAR_BYTES]) for i, kind in enumerate(("copy", 0, 1, 2, "add"))]
+
+    def weight_blocks(self, p):
+        out = []
+        for i, (name, _, size) in enumerate(self.weights()):
+            block = bytearray(self.constant[self.offsets[i]:self.offsets[i] + size])
+            for o in range(self.c[i + 1]):
+                word = struct.unpack_from("<I", block, 16 * o)[0]
+                struct.pack_into("<I", block, 16 * o, word - self.old[name] + p[name])
+            out.append(block)
+        return out
+
+
+class Down:
+    """A block with a convolution shortcut, from down_block.py."""
+    down = True
+
+    def __init__(self, spec, h, w, layouts):
+        self.template = W.Template(spec["template"], layouts)
+        self.c, self.h, self.w, self.s = self.template.c, h, w, spec["stride"]
+        W.check_shape(self.c, h, w, self.s)
+        self.qs, self.short = spec["qs"], spec["short"]
+        if int(self.qs[0]["x_zp"]) or int(self.short["x_zp"]) or np.float32(self.short["x_scale"]) != np.float32(
+                self.qs[0]["x_scale"]):
+            raise ValueError("the block input's zero point must be 0, and the shortcut must read it with the same scale")
+        self.post, self.add = W.quantization(self.qs, self.short, spec["out_scale"])
+
+    def size(self, what):
+        if what == "in":
+            return self.c[0] * self.h * self.w
+        if what == 0:
+            return self.c[1] * self.h * self.w
+        return {1: self.c[2]}.get(what, self.c[3]) * (self.h // self.s) * (self.w // self.s)
+
+    def weights(self):
+        shapes = W.convs(self.c, self.h, self.w, self.s)
+        return [(name, kind, N.weight_bytes(*shapes[i][:3])) for i, (name, kind) in enumerate(zip(W.WEIGHTS, ("short", 0, 1, 2)))]
+
+    def tasks(self, p, chain, last):
+        assert chain
+        values = W.values(self.c, self.h, self.w, self.s, p, self.post, self.add)
+        if last:
+            W.last_values(self.w, self.s, values)
+        t = self.template
+        return [(kind, values[(INV, i)], values[(VAR, i)], t.inv[i * INV_BYTES:(i + 1) * INV_BYTES],
+                 t.var[i * VAR_BYTES:(i + 1) * VAR_BYTES]) for i, kind in enumerate(("copy", "short", 0, 1, 2, "add"))]
+
+    def weight_blocks(self, p):
+        # the template's own size gives its weight records' addresses; the shape does not enter the weight blocks
+        return self.template.weight_blocks(self.qs, self.short, p)
+
+
+def blocks(path, h, w, layouts, quants, relays=True, layout=None):
+    """The blob running identity blocks given as [(three conv quantization dicts, output scale)] one after another on a
+    template one-block blob of their channels and kernels. For `relays` and `layout` see run()."""
+    return run(path, h, w, layouts, [dict(template=path, qs=qs, out_scale=s) for qs, s in quants], relays, layout)
+
+
+def run(skeleton, h, w, layouts, specs, relays=True, layout=None):
+    """The blob running the blocks `specs` one after another on an input of height h and width w. Each is a dict with
+    `template`, `qs` (three conv quantization dicts), `out_scale`, and for a block with a convolution shortcut `short` (its
+    quantization dict) and `stride`. `skeleton` is a one-block identity blob, which supplies the ELF sections that do not
+    depend on the blocks. `relays` False leaves the relays out, which is unsafe once barriers are reused: only for showing
+    that barrier_check.py notices. `layout` is "chained", "separate" or None for the module's choice."""
+    assert layout in (None, "chained", "separate")
+    n = len(specs)
+    for j in range(1, n):
+        if np.float32(specs[j]["qs"][0]["x_scale"]) != np.float32(specs[j - 1]["out_scale"]):
+            raise ValueError("block %d's input scale must be block %d's output scale" % (j + 1, j))
+    regs = Registers(layouts)
+    parts, hh, ww = [], h, w
+    for spec in specs:
+        part = (Down if spec.get("short") is not None else Identity)(spec, hh, ww, layouts)
+        if parts and part.c[0] != parts[-1].c[3]:
+            raise ValueError("a block of %d input channels after one of %d output channels" % (part.c[0], parts[-1].c[3]))
+        parts.append(part)
+        hh, ww = hh // part.s, ww // part.s
+    plain = not any(p.down for p in parts) and len({tuple(p.c) for p in parts}) == 1
+    if layout == "separate" and not plain:
+        raise ValueError("only identity blocks of one shape can be separate")
     refusal = None
-    for chain in [layout == "chained"] if layout else [True, False] if n > 1 else [False]:
-        ntasks = (4 * n + 1) if chain else 5 * n
-        if ntasks > MAX_TASKS:
-            refusal = ValueError("%d tasks: one descriptor load holds %d" % (ntasks, MAX_TASKS))
+    for chain in [layout == "chained"] if layout else [False] if plain and n == 1 else [True, False] if plain else [True]:
+        count = sum(len(tasks_of(parts, j, chain)) for j in range(n))
+        if count > MAX_TASKS:
+            refusal = ValueError("%d tasks: one descriptor load holds %d" % (count, MAX_TASKS))
             continue
         try:
-            names, loads, end = plan(c, k, h, w, n, chain)
+            names, loads, end, ntasks = plan(parts, chain)
             break
         except ValueError as e:
             refusal = e
@@ -353,8 +483,13 @@ def blocks(path, h, w, layouts, quants, relays=True, layout=None):
         raise refusal
     nbar = ntasks + 3
     assert nbar <= PHYSICAL_BARRIERS * SLOTS
-    elf = parts[0]["elf"]
-    dmas = parts[0]["dmas"]
+    elf = Elf(R.retarget(skeleton, h, w, layouts))
+    with tempfile.NamedTemporaryFile() as f:
+        f.write(elf.bytes())
+        f.flush()
+        parsed = R.read_template(f.name, layouts)
+    own, dmas = parsed[3][0], parsed[5]
+    reshape_io(elf, (own[0], h, w), (own[0], h, w), (parts[0].c[0], h, w), (parts[-1].c[3], hh, ww))
 
     def descriptor(section, index):
         return bytearray(elf.section(section)[index * DMA:(index + 1) * DMA])
@@ -373,33 +508,26 @@ def blocks(path, h, w, layouts, quants, relays=True, layout=None):
     weight_at = {}
     for j, part in enumerate(parts):
         p = {key: b.addr for key, b in names[j].items()}
-        old = part["old"]
-        values = R.dpu_values(c, k, h, w, p, part["post"], part["add"])
-        src = part["elf"]
-        if chain:
-            chain_values(c, h, w, values, j + 1 == n)
-        for i in tasks_of(j, chain):
+        wanted = tasks_of(parts, j, chain)
+        for kind, inv_values, var_values, inv, var in part.tasks(p, chain, j + 1 == n):
+            if kind not in wanted:
+                continue
             task = len(variants) // VAR_BYTES
-            inv = bytearray(src.section(INV + ".0.0")[i * INV_BYTES:(i + 1) * INV_BYTES])
-            var = bytearray(src.section(VAR + ".0.0")[i * VAR_BYTES:(i + 1) * VAR_BYTES])
-            for key, value in values[(INV, i)].items():
+            inv, var = bytearray(inv), bytearray(var)
+            for key, value in inv_values.items():
                 regs.set(INV, inv, key, value)
-            for key, value in values[(VAR, i)].items():
+            for key, value in var_values.items():
                 regs.set(VAR, var, key, value)
             position(regs, inv, var, task, ntasks)
             invariants += inv
             variants += var
-        for i in range(3):
-            name = "w%d" % i
-            size = R.N.weight_bytes(c[i], c[i + 1], k[i])
-            block = bytearray(src.section("buffer.Constant.0.constant")[part["offsets"][i]:part["offsets"][i] + size])
-            for o in range(c[i + 1]):
-                word = struct.unpack_from("<I", block, 16 * o)[0]
-                struct.pack_into("<I", block, 16 * o, word - old[name] + p[name])
+        for (name, _, _), block in zip(part.weights(), part.weight_blocks(p)):
             constant += bytes(-len(constant) % 64)
             weight_at[names[j][name]] = len(constant)
             constant += block
 
+    assert len(variants) == ntasks * VAR_BYTES
+    constant_symbol = ("symtab", "buffer.Constant.0.constant")
     # DMA lists. Each entry: (descriptor, {field offset: value}, wait barrier or None, posted barrier or None, relocations)
     def entry(kind, width=None, src=None, dst=None, wait=None, post=None, relocs=()):
         d = bytearray(protos[kind])
