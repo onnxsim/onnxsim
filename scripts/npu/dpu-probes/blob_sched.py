@@ -33,6 +33,8 @@ Block and MLP programs: at most 32 tasks (one region of the descriptor ring), se
 linear() goes past that as the compiler does: descriptors in a ring of two 32-task regions (the first two batches loaded at
 the start, each later one reloaded into its region REFILL_AHEAD tasks before it runs), and barriers past the 64 the first
 FIFO write holds pushed into the barrier FIFO half a round at a time (check_pushes() checks nothing touches them before).
+linear_split() does a layer of more than 8192 inputs as the compiler does, K cut in two: fp16 partial sums per half, then
+one elementwise add that quantizes.
 
 Scope: as block_retarget.py and down_block.py, each block reading what the one before writes, with its output quantization
 (zero point 0) as input quantization; identity blocks need height x width a multiple of 16 as block_retarget.py does.
@@ -948,3 +950,143 @@ def linear(template, S, layouts, q):
         lists = {k: [e[:4] for e in v] for k, v in lists.items()}
     return finish(elf, regs, lists, n, nbar, constant, invariants, variants, end, pushes)
 
+
+
+def linear_split(template, S, layouts, q):
+    """The blob of an int8 linear layer whose chunks fit on chip only with K cut in two (linear_block.SplitTemplate): for
+    each chunk of c output channels a partial-sum task over the first half of K, then all chunks over the second half, each
+    writing fp16 partial sums into its half's partial tensor [S, N]; one elementwise task adds the two into the uint8 output
+    [S, N], which one transfer writes out. Weights double-buffered as in linear(), the descriptor ring and barrier pushes
+    too. `q` as for linear()."""
+    t = LB.SplitTemplate(template, layouts)
+    K, Kh, c, H = t.K, t.Kh, t.c, LB.HALVES
+    N_ = q["weights"].shape[0]
+    LB.check_shape(S, K, N_)
+    if q["weights"].shape[1] != K or N_ % c:
+        raise ValueError("the template's chunk of %d channels does not divide %d, or K is not %d" % (c, N_, K))
+    chunks = N_ // c
+    n = H * chunks + 1  # the partial tasks, then the add
+    nbar = n + 3
+    final = nbar - 1
+    regs = Registers(layouts)
+    elf = Elf(open(template, "rb").read())
+    reshape_linear(elf, (t.S, K, c), (S, K, N_))
+
+    def descriptor(section, index):
+        return bytearray(elf.section(section)[index * DMA:(index + 1) * DMA])
+
+    protos = {"fifo": descriptor("task.dma.0.0", 0), "inv": descriptor("task.dma.0.0", 1),
+              "var": descriptor("task.dma.0.0", 2), "start": descriptor("task.dma.0.0", 3),
+              "doorbell": descriptor("task.dma.0.0", 4)}
+    protos.update({k: descriptor(*v) for k, v in t.dmas.items()})
+    wbytes = N.weight_bytes(Kh, c, 1)
+    at, place = HEAP, {}
+    for name, size in ([("in%d" % h, S * Kh) for h in range(H)] + [("w0", wbytes), ("w1", wbytes)]
+                       + [("p%d" % h, 2 * S * N_) for h in range(H)] + [("out", S * N_)]):
+        place[name] = at
+        at += -(-size // 256) * 256
+    end = at
+    if end > MAX_END:
+        raise ValueError("needs on-chip memory up to 0x%x" % end)
+    slots = descriptor_slots(n)
+    table = PHYSICAL_BARRIERS * SLOTS
+    halves = [(r, h) for r in range(1, -(-nbar // table)) for h in (0, 1) if table * r + 8 * h < nbar]
+    pushes = {rh: TILE_FIFO_BARRIERS + BARRIER_TABLE + PUSH_BYTES * k for k, rh in enumerate(halves)}
+    constant = bytearray(TILE_FIFO_BARRIERS + BARRIER_TABLE + PUSH_BYTES * len(halves))
+    struct.pack_into("<I", constant, 0, slots[0][1] >> 5)
+    invariants, variants, weight_at = bytearray(), bytearray(), []
+    for i in range(n - 1):
+        h, j = divmod(i, chunks)
+        p = {"in": place["in%d" % h], "out": place["p%d" % h] + 2 * c * j, "w": place["w%d" % (i % 2)]}
+        inv, var = bytearray(t.inv[h]), bytearray(t.var[h])
+        for (section, _), fields in LB.partial_values(S, N_, p, q["x_zp"]).items():
+            for key, value in fields.items():
+                regs.set(section, inv if section == INV else var, key, value)
+        position(regs, inv, var, i, n)
+        invariants += inv
+        variants += var
+        constant += bytes(-len(constant) % 64)
+        weight_at.append(len(constant))
+        constant += t.weight_block(q, h, j * c, (j + 1) * c, p["w"])
+    inv, var = bytearray(t.inv[H]), bytearray(t.var[H])
+    for (section, _), fields in LB.add_values(S, N_, {"p0": place["p0"], "p1": place["p1"], "out": place["out"]},
+                                              q["y_scale"], q["y_zp"]).items():
+        for key, value in fields.items():
+            regs.set(section, inv if section == INV else var, key, value)
+    position(regs, inv, var, n - 1, n)
+    invariants += inv
+    variants += var
+
+    def entry(kind, wait=None, post_=None, relocs=(), src=0, dst=0, widths=None, rows=None):
+        d, w_, p_, r_ = make_entry(protos[kind], kind == "fifo", None, src, dst, wait, post_, relocs)
+        if widths:
+            for key, value in (("dma_width.dma_width_src", widths[0]), ("dma_width.dma_width_dst", widths[1]),
+                               ("dma_remote_width_fetch.dma_remote_width_fetch", widths[0])):
+                regs.set("task.dma.", d, key, value)
+        if rows is not None:  # rows of `widths[0]` bytes, `rows[1]` apart, at the source; one row is a plain copy
+            many = rows[0] > 1
+            for key, value in (("dma_cfg_fields.dma_cfg_fields_num_dim", int(many)),
+                               ("dma_dim_size.dma_dim_size_src_1", rows[0] - 1), ("dma_list_size.dma_list_size_src", rows[0] - 1),
+                               ("dma_stride_src_1.dma_stride_src_1", rows[1] if many else 0)):
+                regs.set("task.dma.", d, key, value)
+        return d, w_, p_, r_
+
+    constant_symbol = ("symtab", "buffer.Constant.0.constant")
+
+    def descriptors(batch, wait=None):
+        first, last = REGION * batch, min(n, REGION * (batch + 1))
+        return [make_entry(protos["inv"], False, INV_BYTES * (last - first), 0, CMX + slots[first][0], wait,
+                           relocs=((40, "symtab", INV + ".0.0", INV_BYTES * first),)),
+                make_entry(protos["var"], False, VAR_BYTES * (last - first), 0, CMX + slots[first][1], wait,
+                           relocs=((40, "symtab", VAR + ".0.0", VAR_BYTES * first),))]
+
+    batches = -(-n // REGION)
+    config = ([(bytearray(protos["fifo"]), None, None, ((40, *constant_symbol, TILE_FIFO_BARRIERS),), True)]
+              + [e + (False,) for b in range(min(batches, 2)) for e in descriptors(b)]
+              + [make_entry(protos["start"], post=0, relocs=((40, "symtab", "buffer.DDR.0", 0),
+                                                              (48, "symtab", "buffer.DDR.0", 0))) + (False,),
+                 make_entry(protos["doorbell"], wait=0, relocs=((40, *constant_symbol, 0),)) + (True,)])
+
+    def push(r, h, wait):
+        d, w_, p_, r_ = make_entry(protos["fifo"], False, None, 0, FIFO_REGISTER + FIFO_ROW * 8 * h, wait, None,
+                                   ((40, *constant_symbol, pushes[(r, h)]),))
+        for key, value in (("dma_width.dma_width_src", PUSH_BYTES), ("dma_remote_width_fetch.dma_remote_width_fetch", PUSH_BYTES),
+                           ("dma_list_size.dma_list_size_dst", 7), ("dma_dim_size.dma_dim_size_dst_1", 7)):
+            regs.set("task.dma.", d, key, value)
+        return d, w_, p_, r_, True
+
+    loads = n - 1  # one weight load per partial task; the add has none
+    before = {}
+    for b in range(2, batches):
+        before.setdefault(min(REGION * b - REFILL_AHEAD, loads - 1), []).append(("descriptors", b))
+    for r, h in halves:
+        i = min(table * r + 8 * h - 2, loads - 1)
+        if i < table * r + 8 * h - 9:
+            raise ValueError("%d tasks: no load to push barrier round %d half %d before" % (n, r, h))
+        before.setdefault(i, []).append(("push", (r, h)))
+
+    def load(i):
+        wait = 0 if i == 0 else None if i == 1 else i
+        out = []
+        for kind, arg in before.get(i, []):
+            out += [e + (False,) for e in descriptors(arg, wait)] if kind == "descriptors" else [push(*arg, wait)]
+        out.append(entry("const", wait, 1 + i, ((40, "symtab", "buffer.Constant.0.constant", weight_at[i]),),
+                         dst=CMX + place["w%d" % (i % 2)], widths=(wbytes, wbytes)) + (bool(out),))
+        return out
+
+    # the input, half by half: rows of K / 2 bytes, K apart, into a half tensor [S, K / 2]; both signal barrier 1
+    inputs = [entry("inp%d" % h, None, 1, ((40, "symtab.io.NetworkInput", "io.NetworkInput.0", h * Kh),),
+                    dst=CMX + place["in%d" % h], widths=(Kh, S * Kh), rows=(S, K)) + (False,)
+              for h in range(H)]
+    # the add (task n - 1) signals barrier n + 1; then the output. Alone at the head of its list it would look at that
+    # barrier from the start, so empty transfers (relays) walk the program first, as in run()
+    relays = [make_entry(protos["start"], wait=b, post=b + 1, relocs=((40, "symtab", "buffer.DDR.0", 0),
+                                                                     (48, "symtab", "buffer.DDR.0", 0)))
+              for b in range(WINDOW, n + 1, WINDOW)]
+    output = entry("output", n + 1, final, ((48, "symtab.io.NetworkOutput", "io.NetworkOutput.0", 0),),
+                   src=CMX + place["out"], widths=(S * N_, S * N_))
+    lists = {"task.dma.0.0": config + inputs + [e for i in range(1, loads, 2) for e in load(i)],
+             "task.dma.1.0": [e for i in range(0, loads, 2) for e in load(i)],
+             "task.dma.0.1": [e + (k == 0,) for k, e in enumerate(relays + [output])]}
+    check_pushes(lists, n, pushes)
+    return finish(elf, regs, lists, n, nbar, constant, invariants, variants, end, pushes)

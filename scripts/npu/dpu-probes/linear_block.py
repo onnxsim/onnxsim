@@ -15,6 +15,8 @@ shape and quantization and must equal what the template holds.
 """
 import struct
 
+import numpy as np
+
 import block_retarget as R
 import chain_decode as C
 import decode_dpu as D
@@ -125,3 +127,147 @@ class Template:
         part = dict(q, weights=q["weights"][lo:hi], w_scale=q["w_scale"][lo:hi],
                     bias=None if q.get("bias") is None else q["bias"][lo:hi])
         return W.fill_weights(self.block, part, hi - lo, self.K, self.old["w"], at)
+
+
+# K split: a layer of more than MAX_K inputs (PLaMo 3's down projection, 10240 -> 2560), which the compiler cuts
+# along K (probed: 8192 whole; 8704, 9216, 10240, 12288 in two; 20480 in three). Read from its blobs of [4, 10240] x [10240, c] (c = 80, 160, 2560): each chunk of c
+# output channels is two 1x1 conv tasks, one per half of K, whose outputs are fp16 partial sums (odu dtype 4, no output
+# quantization) written into a partial tensor of all N channels (te_dim_z = N - 1, the chunk at its offset); one
+# elementwise task then adds the two partial tensors and quantizes to uint8 (ppe_fp_scale 1 / y, bias y_zp). The input is
+# loaded as two half tensors [S, K / 2], one after the other. In the partial tasks' weight records the multiplier is
+# x_scale * w_scale and the bias (in accumulator units, as fp32) is on the second half only; the 8.3 compiler rounds about
+# one in eight of them one ulp otherwise (as for a conv before an Add, see RESEARCH.md).
+HALVES = 2
+
+
+MAX_K = 8192  # the most input channels the compiler gives one task: 8192 stays whole, 8704 to 16384 go in two parts
+
+
+def split_chunk(K, N_):
+    """Output channels per task when the compiler cuts K in two (K over MAX_K), or None when it does not."""
+    if K <= MAX_K:
+        return None
+    if K > HALVES * MAX_K or K % (16 * HALVES):
+        raise ValueError("K = %d: only a cut in two halves of at most %d (multiples of 16) is done" % (K, MAX_K))
+    fits = [c for c in range(16, N_ + 1, 16) if N_ % c == 0 and N.weight_bytes(K // HALVES, c, 1) <= CHUNK_BYTES]
+    if not fits:
+        raise ValueError("no chunk of %d output channels fits even with K split in two" % N_)
+    return max(fits)
+
+
+def partial_records(q, lo, hi, last):
+    """(multiplier, bias) fp32 per channel of a partial-sum task: x_scale * w_scale, and the bias on the last half."""
+    mult = np.float32(float(np.float32(q["x_scale"])) * np.asarray(q["w_scale"][lo:hi], np.float32).astype(np.float64))
+    bias = np.zeros(hi - lo, np.float32)
+    if last and q.get("bias") is not None:
+        bias = np.asarray(q["bias"][lo:hi]).astype(np.float32)
+    return mult, bias
+
+
+VIEW_KEYS = {INV: ("tensor_size0.tensor_size_x", "tensor_size0.tensor_size_y", "te_dim0.te_dim_y", "te_dim1.te_dim_x"),
+             VAR: ("te_end0.te_end_y", "te_end1.te_end_x", "workload_size0.workload_size_x", "workload_size0.workload_size_y")}
+
+
+def view_values(S):
+    """{section: fields} of the token view (x, y) of S tokens, as retarget_conv gives a 1x1 task of that size."""
+    x, y = view(S)
+    one = T.dpu_values(16, 16, 1, y, x, 1, dict(inp=0, mid=0, out=0, w=0))
+    return {sec: {k: one[(sec, 1)][k] for k in keys} for sec, keys in VIEW_KEYS.items()}
+
+
+def add_values(S, N_, p, y_scale, y_zp):
+    """{(section, 0): fields} of the elementwise task adding the partial tensors p["p0"] and p["p1"] into p["out"]."""
+    zp = int(y_zp)
+    hi, lo = np.float32(255 - zp), np.float32(-zp)
+    as_bits = lambda f: int(np.float32(f).view(np.uint32))  # noqa: E731
+    inv = {"act_offset1.act_offset1": p["p1"], "act_offset2.act_offset2": p["p1"], "act_offset3.act_offset3": p["p1"],
+           "tensor_start.tensor_start": p["p1"] >> 4, "odu_ac_base.ac_base": p["out"] >> 4,
+           "te_dim0.te_dim_z": N_ - 1, "tensor_size1.tensor_size_z": N_,
+           "ppe_cfg.ppe_g8_bias_c": zp, "ppe_fp_scale.ppe_fp_scale": as_bits(1.0 / I.span(y_scale, zp)),
+           "ppe_scale_hclamp.ppe_fp_scale_hclamp": as_bits(hi), "ppe_scale_hclamp.ppe_int_scale_hclamp": as_bits(hi),
+           "ppe_scale_lclamp.ppe_fp_scale_lclamp": as_bits(lo), "ppe_scale_lclamp.ppe_int_scale_lclamp": as_bits(lo)}
+    var = {"te_end0.te_end_z": N_ - 1, "weight_num.weight_num": N_, "weight_size.weight_size": S * N_,
+           "weight_start.weight_start": p["p0"] >> 4, "workload_size1.workload_size_z": N_}
+    v = view_values(S)
+    return {(INV, 0): dict(inv, **v[INV]), (VAR, 0): dict(var, **v[VAR])}
+
+
+def partial_values(S, N_, p, x_zp):
+    """{(section, 0): fields} of a partial-sum task reading p["in"], writing at p["out"] in a partial tensor of N channels."""
+    inv = {"act_offset0.act_offset0": p["in"], "act_offset1.act_offset1": p["in"], "act_offset2.act_offset2": p["in"],
+           "act_offset3.act_offset3": p["in"], "odu_ac_base.ac_base": p["out"] >> 4, "te_dim0.te_dim_z": N_ - 1,
+           "mpe_cfg.mpe_actbias": int(x_zp)}
+    v = view_values(S)
+    return {(INV, 0): dict(inv, **v[INV]), (VAR, 0): dict({"weight_start.weight_start": p["w"]}, **v[VAR])}
+
+
+class SplitTemplate:
+    """A compiler blob of [S, K] x [K, c] cut along K: tasks half 0, half 1, add."""
+
+    def __init__(self, path, layouts):
+        data = open(path, "rb").read()
+        dec = C.decode(path, layouts)
+        sections = D.elf_sections(data)
+        inv = [dec[k] for k in sorted((k for k in dec if k[0] == INV + ".0.0"), key=lambda k: k[1])]
+        var = [dec[k] for k in sorted((k for k in dec if k[0] == VAR + ".0.0"), key=lambda k: k[1])]
+        if len(inv) != HALVES + 1 or [t["elops_wload.elop_wload"] for t in inv] != [0] * HALVES + [1]:
+            raise ValueError("template is not two partial tasks and an add")
+        t = inv[0]
+        self.Kh, self.c = t["tensor_size1.tensor_size_z"], t["te_dim0.te_dim_z"] + 1
+        self.K = HALVES * self.Kh
+        self.S = t["tensor_size0.tensor_size_x"] * t["tensor_size0.tensor_size_y"]
+        self.old = {"in": [x["act_offset0.act_offset0"] for x in inv[:HALVES]],
+                    "out": [x["odu_ac_base.ac_base"] << 4 for x in inv[:HALVES]],
+                    "w": [v["weight_start.weight_start"] for v in var[:HALVES]],
+                    "p1": inv[HALVES]["tensor_start.tensor_start"] << 4, "p0": var[HALVES]["weight_start.weight_start"] << 4,
+                    "add_out": inv[HALVES]["odu_ac_base.ac_base"] << 4}
+        # each partial task writes its chunk at the start of its own partial tensor in the template
+        for h in range(HALVES):
+            have = {**inv[h], **var[h]}
+            want = partial_values(self.S, self.c, {"in": self.old["in"][h], "out": self.old["out"][h], "w": self.old["w"][h]},
+                                  t["mpe_cfg.mpe_actbias"])
+            for fields in want.values():
+                for key, value in fields.items():
+                    if have[key] != value:
+                        raise ValueError("partial task %d does not follow the rule for %s: 0x%x, rule 0x%x" % (h, key, have[key], value))
+        if self.old["out"] != [self.old["p0"], self.old["p1"]]:
+            raise ValueError("the add does not read the partial tasks' outputs")
+        a = inv[HALVES]
+        y_zp = a["ppe_cfg.ppe_g8_bias_c"]
+        self.add_ok = a, var[HALVES], y_zp
+        starts = [sections[s][0] for s in (INV + ".0.0", VAR + ".0.0")]
+        self.inv = [data[starts[0] + INV_BYTES * i:starts[0] + INV_BYTES * (i + 1)] for i in range(HALVES + 1)]
+        self.var = [data[starts[1] + VAR_BYTES * i:starts[1] + VAR_BYTES * (i + 1)] for i in range(HALVES + 1)]
+        size = N.weight_bytes(self.Kh, self.c, 1)
+        self.blocks = [weight_pieces(data, dec, sections, w, size) for w in self.old["w"]]
+        # transfers: after the DPU FIFO write, one input load per half; the weights head list 1.0; the output ends list 0.1
+        doorbell = next(k for k in sorted(dec) if k[0] == "task.dma.0.0" and dec[k]["dma_dst_addr.dma_dst"] == 0x2F000000)
+        self.dmas = {"inp%d" % h: ("task.dma.0.0", doorbell[1] + 1 + h) for h in range(HALVES)}
+        self.dmas.update({"const": ("task.dma.1.0", 0), "output": ("task.dma.0.1", 0)})
+        self.in_rows = [dec[self.dmas["inp%d" % h]] for h in range(HALVES)]
+
+    def check_add(self, y_scale):
+        """The template's add follows add_values() for its own shape (y_scale is the template's)."""
+        a, v, y_zp = self.add_ok
+        want = add_values(self.S, self.c, {"p0": self.old["p0"], "p1": self.old["p1"], "out": self.old["add_out"]}, y_scale, y_zp)
+        have = {**a, **v}
+        return ["%s 0x%x!=0x%x" % (k, have[k], val) for fields in want.values() for k, val in fields.items() if have[k] != val]
+
+    def weight_block(self, q, half, lo, hi, at):
+        """The partial task's weight block of output channels lo..hi over K half `half`, records pointing at `at`."""
+        block = bytearray(self.blocks[half])
+        cout = hi - lo
+        if cout != self.c:
+            raise ValueError("chunks must be the template's %d channels" % self.c)
+        old = self.old["w"][half]
+        mult, bias = partial_records(q, lo, hi, half == HALVES - 1)
+        for o in range(cout):
+            word = struct.unpack_from("<I", block, 16 * o)[0]
+            if not old <= word < old + len(block):
+                raise ValueError("weight record %d does not point into its block: 0x%x" % (o, word))
+            struct.pack_into("<I", block, 16 * o, word - old + at)  # the next word (the template's) is kept
+            block[16 * o + 8:16 * o + 16] = mult[o].tobytes() + bias[o].tobytes()
+        w = np.asarray(q["weights"][lo:hi, half * self.Kh:(half + 1) * self.Kh]).reshape(cout, self.Kh)
+        raw = (np.ascontiguousarray(w).astype(np.int8).view(np.uint8) ^ 0x80).tobytes()
+        block[256 * (cout // 16):256 * (cout // 16) + len(raw)] = raw
+        return bytes(block)

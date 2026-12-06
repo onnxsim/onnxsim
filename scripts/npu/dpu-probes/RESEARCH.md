@@ -1201,3 +1201,49 @@ Two things changed from 8.5:
   descriptions (MetadataSection, symbol sizes) are equal, and `io_differences` now allows our I/O buffer to be smaller
   than the compiler's but not larger (a too-small description, the hang of the first downsample blob, is still caught
   by the metadata comparison).
+
+### K cut in two: PLaMo's down projection (`linear_block.SplitTemplate`, `blob_sched.linear_split()`, `--split`)
+
+The compiler gives one task at most 8192 input channels: 8192 stays whole; 8704, 9216, 10240 and 12288 go in two parts,
+20480 in three (probed with [4, K] x [K, 1024]). For two parts, read from its blobs of [4, 10240] x [10240, c], c = 80,
+160, 2560:
+
+- each chunk of c output channels (the usual chunk rule on K / 2: 80 for N = 2560) is two 1x1 tasks, one per half of K,
+  whose output is fp16 partial sums (odu dtype 4, no output quantization; `mpe_actbias` the input zero point) written into
+  a partial tensor of all N channels (`te_dim_z` N - 1, the chunk at its offset); all chunks of half 0 run first;
+- one elementwise task (`elop_wload` 1) adds the two partial tensors (`tensor_start` half 1's, `weight_start` half 0's,
+  `weight_size` S N) and quantizes to uint8: `ppe_fp_scale` 1 / y, bias y_zp, clamps 255 - y_zp and -y_zp;
+- the input arrives as two half tensors [S, K / 2], one transfer each (rows of K / 2 bytes, K apart); one transfer writes
+  the output [S, N] after relays in list 0.1; the compiler then lays half 1's partial tensor over input half 0;
+- the partial tasks' weight records: multiplier x_scale * w_scale, bias (accumulator units, fp32) on half 1 only; the
+  record word after the address is no longer 0xFFFFFF but an offset per channel, which we keep from the template.
+  The 8.3 compiler rounds about one record in eight, and now and then the add's scale, one ulp otherwise (as before an Add).
+- `tensor_mode.pad_value` steps by 11 per task in every compiler blob (a sequence number, also in the plain linear
+  layers); we keep the template's.
+
+`linear_split()` builds that: the template is the compiler's blob of one chunk ([4, K] x [K, c]: two partial tasks and an
+add), each half's partial tensor and the input halves in their own buffers, weights double-buffered, and the descriptor
+ring and barrier pushes of the previous section (PLaMo's case is 65 tasks).
+
+**Host gates** (`blob_sched_linear_verify.py --split`): all six cases have the compiler's DPU fields (a one-ulp
+`ppe_fp_scale` allowed) and transfers, and pass the barrier and push checks.
+
+**Device** (random int8 quantization; controls before and after each case, no device errors):
+
+| layer | tasks | ours against numpy, within 1 step and equal | the compiler's blob against numpy | ours against the compiler |
+|---|---|---|---|---|
+| 4 tokens, 10240 -> 160 | 5 | 0.98594 | 0.98281 | 16 of 640 elements differ |
+| 4 tokens, 10240 -> 640 | 17 | 0.99219 | | 27 of 2560 |
+| 4 tokens, 10240 -> 1024 | 33 | 0.99243 | | 34 of 4096 |
+| PLaMo down, 1 token | 65 | 0.99336 | | 28 of 2560 |
+| PLaMo down, 16 tokens | 65 | 0.99026 | | 528 of 40960 |
+| PLaMo down, 4 tokens | 65 | 0.99092 | 0.98965 | 129 of 10240 |
+
+All within one step of numpy, as the compiler's blobs are; where they differ from the compiler's, ours are as close to
+numpy or closer (fp16 partial sums leave about 1 % one step off either way).
+
+**Speed** (`blob_sched_speed.py --linear --split`, two runs, ms): 1 token 0.616-0.639 (compiler 0.636), 4 tokens
+0.628-0.664 (0.629-0.657), 16 tokens 0.643-0.740 (0.645-0.730); with turbo 0.605-0.624 against 0.606-0.618. The same.
+
+With this, all four of PLaMo 3's projections (qkv, o, gate/up, down) come out of our scheduler at the compiler's speed.
+What a whole layer still needs from the compiler: RMSNorm, RoPE, attention and SiLU (SHAVE), and joining the pieces.
