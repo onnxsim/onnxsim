@@ -573,16 +573,20 @@ def build_policy_step(
         that type: operands are cast down, the product is cast back to
         float32. Weights, optimizer state, norms, softmax, the loss, ``P`` and
         the lift stay float32 (PocketRL's bf16 compute with an fp32 master
-        copy). ``None`` (default) keeps everything float32.
+        copy). ``None`` (default) keeps everything float32. Whether a runtime
+        honours it is its own choice: OpenVINO's GPU plugin under the ``f32``
+        precision hint promotes these MatMuls back to float32.
     :param loss_scale: static loss scale: the backward is seeded with this
         instead of 1 and the gradients divided by it before clipping, so small
         ``float16`` gradients do not flush to zero. Leave it at 1 for float32
         and bfloat16.
 
     Step-graph inputs, besides the state: ``tokens`` (int64 ``[B, T]``),
-    ``target_onehot`` (``[B, T, V]``: row ``t`` is the one-hot of token
-    ``t+1`` at response positions, zero elsewhere), ``rollout_logprobs`` and
-    ``action_mask`` (``[B, T]``, aligned the same way), ``advantages``
+    ``target_ids`` (int64 ``[B, T]``: entry ``t`` is token ``t+1`` at response
+    positions, any valid id elsewhere; the one-hot is built in the graph, so
+    a ``[B, T, V]`` tensor never crosses to the device), ``rollout_logprobs``
+    and ``action_mask`` (``[B, T]``, aligned the same way; ``logprobs`` is
+    zero where the mask is), ``advantages``
     (``[B, 1]``), and the ``[1]``-shaped scalars ``normalizer``, ``lr``,
     ``bias_correction1`` (``1 - beta1^t``) and ``bias_correction2``.
     Outputs: the next state, ``loss``, ``grad_norm`` and ``logprobs``.
@@ -674,8 +678,8 @@ def build_policy_step(
     b.nodes.extend(forward_nodes)
 
     # --- Dr. GRPO loss -----------------------------------------------------
-    onehot, rollout_lp, mask, adv = (
-        "target_onehot",
+    target_ids, rollout_lp, mask, adv = (
+        "target_ids",
         "rollout_logprobs",
         "action_mask",
         "advantages",
@@ -686,10 +690,19 @@ def build_policy_step(
         "bias_correction1",
         "bias_correction2",
     )
+    # Not differentiated: target_ids is data, so the one-hot is a constant of
+    # the backward.
+    onehot = b.op(
+        "OneHot",
+        [target_ids, _i64(b, [vocab]), b.const(np.array([0.0, 1.0], np.float32))],
+        "target_onehot",
+        axis=-1,
+    )
     logprob_start = len(b.nodes)
     logsm = b.op("LogSoftmax", [logits], "logsoftmax", axis=-1)
     lp_all = b.op("Mul", [logsm, onehot], "picked")
-    logprobs = b.op("ReduceSum", [lp_all, _i64(b, [-1])], "logprobs", keepdims=0)
+    picked = b.op("ReduceSum", [lp_all, _i64(b, [-1])], "picked_sum", keepdims=0)
+    logprobs = b.op("Mul", [picked, mask], "logprobs")
     logprob_nodes = b.nodes[logprob_start:]
     # Detached importance correction (not part of the differentiated slice).
     drift = b.op("Sub", [logprobs, rollout_lp], "drift")
@@ -728,6 +741,7 @@ def build_policy_step(
     all_shapes: Dict[str, Sequence[Union[int, str]]] = dict(shapes)
     all_shapes.update(
         {
+            target_ids: (batch, seq),
             onehot: (batch, seq, vocab),
             rollout_lp: (batch, seq),
             mask: (batch, seq),
@@ -739,7 +753,7 @@ def build_policy_step(
         b,
         extra_inputs={
             tokens: ((batch, seq), onnx.TensorProto.INT64),
-            onehot: ((batch, seq, vocab), onnx.TensorProto.FLOAT),
+            target_ids: ((batch, seq), onnx.TensorProto.INT64),
             rollout_lp: ((batch, seq), onnx.TensorProto.FLOAT),
             mask: ((batch, seq), onnx.TensorProto.FLOAT),
             adv: ((batch, 1), onnx.TensorProto.FLOAT),
@@ -885,7 +899,7 @@ def build_policy_step(
 
     inputs: Dict[str, Tuple[Tuple, int]] = {
         tokens: ((batch, seq), onnx.TensorProto.INT64),
-        onehot: ((batch, seq, vocab), onnx.TensorProto.FLOAT),
+        target_ids: ((batch, seq), onnx.TensorProto.INT64),
         rollout_lp: ((batch, seq), onnx.TensorProto.FLOAT),
         mask: ((batch, seq), onnx.TensorProto.FLOAT),
         adv: ((batch, 1), onnx.TensorProto.FLOAT),
@@ -1495,20 +1509,25 @@ class ActGRATrainer:
     def update(
         self,
         tokens: np.ndarray,
-        target_onehot: np.ndarray,
+        targets: np.ndarray,
         rollout_logprobs: np.ndarray,
         action_mask: np.ndarray,
         advantages: np.ndarray,
         normalizer: float,
     ) -> Dict[str, np.ndarray]:
-        """One Dr. GRPO update. Returns ``loss``, ``grad_norm``, ``logprobs``."""
+        """One Dr. GRPO update. Returns ``loss``, ``grad_norm``, ``logprobs``.
+
+        ``targets``: int ``[B, T]`` target token ids (see ``target_ids`` in
+        :func:`build_policy_step`), or a ``[B, T, V]`` one-hot, converted."""
+        if targets.ndim == 3:
+            targets = targets.argmax(-1)
         if self.needs_refit:
             raise RuntimeError("call calibrate() before this update (refit is due)")
         sg = self.step_graph
         t = self.step_number + 1
         feeds: Dict[str, np.ndarray] = {
             sg.tokens: tokens.astype(np.int64),
-            "target_onehot": target_onehot.astype(np.float32),
+            "target_ids": targets.astype(np.int64),
             "rollout_logprobs": rollout_logprobs.astype(np.float32),
             "action_mask": action_mask.astype(np.float32),
             "advantages": advantages.reshape(sg.batch, 1).astype(np.float32),

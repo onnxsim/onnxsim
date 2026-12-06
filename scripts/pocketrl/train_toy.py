@@ -150,7 +150,7 @@ def train(
         )
         # Response positions: logits at PROMPT_LEN-1+i predict response token i.
         mask = np.zeros((batch, seq), np.float32)
-        onehot = np.zeros((batch, seq, VOCAB), np.float32)
+        targets = np.zeros((batch, seq), np.int64)
         valid = np.zeros((batch, seq), bool)
         for r in range(batch):
             valid[r, : PROMPT_LEN + lengths[r]] = True
@@ -159,13 +159,13 @@ def train(
             for i in range(lengths[r]):
                 pos = PROMPT_LEN - 1 + i
                 mask[r, pos] = 1.0
-                onehot[r, pos, tokens[r, pos + 1]] = 1.0
+                targets[r, pos] = tokens[r, pos + 1]
         entry = {"update": update, "reward": float(rewards.mean()), "loss": 0.0, "grad_norm": 0.0}
         if mask.any():
             if trainer.needs_refit:
                 trainer.calibrate(tokens, valid & (np.abs(advantages) > 0)[:, None])
             out = trainer.update(
-                tokens, onehot, rollout_lp, mask, advantages,
+                tokens, targets, rollout_lp, mask, advantages,
                 normalizer=batch * max_new_tokens,
             )
             parity = np.abs(out["logprobs"] - rollout_lp)[mask > 0]

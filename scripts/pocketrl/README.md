@@ -121,6 +121,30 @@ On the toy `max` task (200 updates, lr 1e-2, seeds 1-4), the mean final
 reward was 0.47 for fp32, 0.42 for bf16 and 0.39 for fp16. Seed-to-seed spread
 (0.19 to 0.73) is larger than those gaps.
 
+The step graph takes int64 `target_ids [B, T]` and builds the one-hot
+itself. Before, it took a `[B, T, V]` float one-hot, which was 311 MB per
+update at Qwen's vocabulary.
+
+On the Intel Arc B60 (OpenVINO GPU, f32 hint), with Qwen2.5-0.5B (B=2, T=256,
+rank 128):
+
+| | warm update | device memory |
+|---|---|---|
+| host numpy feeds | 4.22 s | 7.7 GB |
+| device-resident state (`backend="openvino"`) | 0.71 s | 14.2 GB |
+
+Device time fell from 2.96 s to 0.21 s: weights fed from host memory had made
+the GEMMs read across PCIe. Memory roughly doubles because every state tensor
+has two buffers. Parity against the CPU f32 step: `grad_norm` 1.5e-5, per-layer
+`P` median 7e-5.
+
+**`matmul_dtype` has no effect on the B60.** Under the `f32` precision hint,
+OpenVINO's GPU plugin promotes the Cast-MatMul-Cast pattern back to f32. The
+results are bit-identical to f32 and the kernels are f32. With an `f16` hint,
+the plugin also runs its fused RMSNorm, RoPE and Softmax in f16, which breaks
+the log-probs. `matmul_dtype` lowers MatMuls on ORT (float16) and OpenVINO CPU
+(bfloat16) only.
+
 ```
-python scripts/pocketrl/train_toy.py --backend openvino --device GPU --matmul-dtype bfloat16
+python scripts/pocketrl/train_toy.py --backend openvino --device GPU
 ```

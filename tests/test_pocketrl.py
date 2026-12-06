@@ -79,7 +79,7 @@ class _Runner:
         tokens, onehot, mask, adv = _batch()
         feeds = {
             "tokens": tokens,
-            "target_onehot": onehot,
+            "target_ids": onehot.argmax(-1),
             "rollout_logprobs": rollout_lp,
             "action_mask": mask,
             "advantages": adv,
@@ -430,7 +430,7 @@ def test_large_model_path_matches(monkeypatch):
     run_big = pocketrl._session(big.model)  # goes through a file with external data
     feeds = {
         "tokens": _batch()[0],
-        "target_onehot": _batch()[1],
+        "target_ids": _batch()[1].argmax(-1),
         "rollout_logprobs": rollout,
         "action_mask": _batch()[2],
         "advantages": _batch()[3],
