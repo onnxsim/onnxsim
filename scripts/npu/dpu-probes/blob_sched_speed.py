@@ -3,8 +3,9 @@ our one-block blobs launched in turn, the compiler's single blob of all the bloc
 random int8 quantization. Blobs are made first; only the timing runs under `flock ~/cache/npu.lock` (re-run with --time).
 Check that the host is otherwise idle before believing a number. --runs times runs holding blocks with a convolution
 shortcut instead (ResNet50's first stages): our single blob, the compiler's single blob and its one-block blobs in turn.
+--mlp does the same for runs of int8 transformer MLP blocks (mlp_block.py).
 
-Usage: NPU_COMPILER_SRC=... LD_LIBRARY_PATH=<level-zero loader>:<openvino bin> python blob_sched_speed.py [--runs]
+Usage: NPU_COMPILER_SRC=... LD_LIBRARY_PATH=<level-zero loader>:<openvino bin> python blob_sched_speed.py [--runs | --mlp]
 """
 import json
 import os
@@ -21,6 +22,29 @@ CASES = [((64, 16, 16, 64), 28, 2), ((64, 16, 16, 64), 28, 4), ((64, 16, 16, 64)
 NAMES = ("ours one blob", "ours one blob, separate blocks", "ours one per block", "compiler one blob", "compiler one per block")
 ROUNDS, CALLS = 8, 50
 RUN_NAMES = ("ours one blob", "compiler one blob", "compiler one per block")
+
+
+def build_mlp(work):
+    import blob_sched as sched
+    import blob_sched_mlp_verify as MV
+    import chain_decode as C
+    layouts = C.load_layouts(os.environ["NPU_COMPILER_SRC"])
+    templates = MV.Templates(work)
+    jobs = []
+    # BERT-tiny-like, ViT-Tiny-like (196 patches, no class token), and a longer sequence
+    for n, (S, H, F, count) in enumerate(((128, 128, 512, 2), (128, 128, 512, 6), (196, 192, 768, 4), (512, 64, 256, 4))):
+        specs = MV.quantized(H, F, count, 800 + n)
+        t = time.perf_counter()
+        one = os.path.join(work, "mlp%d.blob" % n)
+        open(one, "wb").write(sched.run(templates.get(H, F), S, 1, layouts, templates.of(specs)))
+        build_ms = 1e3 * (time.perf_counter() - t)
+        t = time.perf_counter()
+        whole = MV.compile_run(work, "mlpwhole%d" % n, S, specs)
+        compile_ms = 1e3 * (time.perf_counter() - t)
+        each = [MV.compile_run(work, "mlp%d_%d" % (n, j), S, [spec]) for j, spec in enumerate(specs)]
+        jobs.append(dict(label="%d x MLP %d-%d-%d, %d tokens" % (count, H, F, H, S), shape=(1, S, H), names=RUN_NAMES,
+                         build_ms=build_ms, compile_ms=compile_ms, walks=[[one], [whole], each]))
+    return jobs
 
 
 def build_runs(work):
@@ -120,6 +144,6 @@ if __name__ == "__main__":
     else:
         work = tempfile.mkdtemp(prefix="sched_speed_")
         path = os.path.join(work, "jobs.json")
-        json.dump((build_runs if "--runs" in sys.argv else build)(work), open(path, "w"))
+        json.dump((build_runs if "--runs" in sys.argv else build_mlp if "--mlp" in sys.argv else build)(work), open(path, "w"))
         subprocess.run(["flock", os.path.expanduser("~/cache/npu.lock"), "timeout", "500", sys.executable, os.path.abspath(__file__),
                         "--time", path], check=True)

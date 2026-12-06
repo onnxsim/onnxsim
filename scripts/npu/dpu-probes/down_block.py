@@ -131,48 +131,60 @@ class Template:
                         section, task, key, have[key], value))
         self.inv = data[slice(*_span(sections[INV + ".0.0"]))]
         self.var = data[slice(*_span(sections[VAR + ".0.0"]))]
-        # each weight block's place in the constant buffer: the relocated source of the transfer to its on-chip address
-        constant, _ = sections["buffer.Constant.0.constant"]
-        self.blocks = []
-        for i, (cin, cout, k, *_) in enumerate(convs(c, h, w, s)):
-            size = N.weight_bytes(cin, cout, k)
-            found = [(section, index, v) for (section, index), v in dec.items()
-                     if section.startswith("task.dma.") and v.get("dma_dst_addr.dma_dst") == T.CMX + old[WEIGHTS[i]]
-                     and v.get("dma_width_src.dma_width_src", v.get("dma_width.dma_width_src")) == size]
-            if len(found) > 1:
-                # the weights of two convs can have one size and, one after the other, one address: keep the transfer that
-                # posts a barrier this conv waits for (a transfer may also post nothing, and then there is only the one)
-                waited = inv[i + 1]["barriers_wait_mask_lo_.barriers_wait_mask_lo_"]
-                found = [x for x in found if x[2].get("dma_barrier_prod_mask_lower.dma_barrier_prod_mask_lower", 0) & waited]
-            hits = []
-            for section, index, _ in found:
-                o, nbytes = sections["rela.%s.symtab" % section]
-                entries = (struct.unpack_from("<QQq", data, o + 24 * j) for j in range(nbytes // 24))
-                hits += [addend for at, _, addend in entries if at == index * T.DMA_BYTES + 40]
-            if len(hits) != 1:
-                raise ValueError("template does not have exactly one transfer of weights %s: %s" % (WEIGHTS[i], hits))
-            self.blocks.append(data[constant + hits[0]:constant + hits[0] + size])
+        shapes = [(cin, cout, k) for cin, cout, k, *_ in convs(c, h, w, s)]
+        self.blocks = weight_sources(data, dec, sections, [(old[name], N.weight_bytes(*shape), inv[i + 1]) for i, (name, shape)
+                                                           in enumerate(zip(WEIGHTS, shapes))])
 
     def weight_blocks(self, qs, short, p):
         """The four weight blocks for the given quantization and weights, their channel records pointing at p."""
         h, w, s = self.shape
-        out = []
-        for i, (q, (cin, cout, k, *_)) in enumerate(zip([short] + list(qs), convs(self.c, h, w, s))):
-            block = bytearray(self.blocks[i])
-            mult, bias = I.channel_records(q, cout)
-            for o in range(cout):
-                word, mark = struct.unpack_from("<II", block, 16 * o)
-                if not self.old[WEIGHTS[i]] <= word < self.old[WEIGHTS[i]] + len(block) or mark != 0xFFFFFF:
-                    raise ValueError("weight record %d of %s is not as expected: 0x%x 0x%x" % (o, WEIGHTS[i], word, mark))
-                struct.pack_into("<I", block, 16 * o, word - self.old[WEIGHTS[i]] + p[WEIGHTS[i]])
-                block[16 * o + 8:16 * o + 16] = mult[o].tobytes() + bias[o].tobytes()
-            weights = np.asarray(q["weights"])
-            if weights.shape != (cout, cin, k, k) or weights.dtype != np.int8:
-                raise ValueError("weights %s must be int8 %s" % (WEIGHTS[i], (cout, cin, k, k)))
-            raw = (np.ascontiguousarray(weights.transpose(0, 2, 3, 1)).view(np.uint8) ^ 0x80).tobytes()
-            block[256 * (cout // 16):256 * (cout // 16) + len(raw)] = raw
-            out.append(block)
-        return out
+        return [fill_weights(self.blocks[i], q, cout, cin, self.old[WEIGHTS[i]], p[WEIGHTS[i]])
+                for i, (q, (cin, cout, *_)) in enumerate(zip([short] + list(qs), convs(self.c, h, w, s)))]
+
+
+def weight_sources(data, dec, sections, wanted):
+    """The bytes of each weight block of a compiled blob, given as (on-chip address, size, invariant of the task reading
+    it): the relocated source of the transfer to that address."""
+    constant, _ = sections["buffer.Constant.0.constant"]
+    out = []
+    for addr, size, reader in wanted:
+        found = [(section, index, v) for (section, index), v in dec.items()
+                 if section.startswith("task.dma.") and v.get("dma_dst_addr.dma_dst") == T.CMX + addr
+                 and v.get("dma_width_src.dma_width_src", v.get("dma_width.dma_width_src")) == size]
+        if len(found) > 1:
+            # the weights of two convs can have one size and, one after the other, one address: keep the transfer that
+            # posts a barrier this conv waits for (a transfer may also post nothing, and then there is only the one)
+            waited = reader["barriers_wait_mask_lo_.barriers_wait_mask_lo_"]
+            found = [x for x in found if x[2].get("dma_barrier_prod_mask_lower.dma_barrier_prod_mask_lower", 0) & waited]
+        hits = []
+        for section, index, _ in found:
+            o, nbytes = sections["rela.%s.symtab" % section]
+            entries = (struct.unpack_from("<QQq", data, o + 24 * j) for j in range(nbytes // 24))
+            hits += [addend for at, _, addend in entries if at == index * T.DMA_BYTES + 40]
+        if len(hits) != 1:
+            raise ValueError("template does not have exactly one transfer of the weights at 0x%x: %s" % (addr, hits))
+        out.append(data[constant + hits[0]:constant + hits[0] + size])
+    return out
+
+
+def fill_weights(block, q, cout, cin, old, new):
+    """A template's weight block with the channel records of `q` pointing at `new` and its weights; `old` is the address the
+    template's records point at."""
+    block = bytearray(block)
+    mult, bias = I.channel_records(q, cout)
+    for o in range(cout):
+        word, mark = struct.unpack_from("<II", block, 16 * o)
+        if not old <= word < old + len(block) or mark != 0xFFFFFF:
+            raise ValueError("weight record %d is not as expected: 0x%x 0x%x" % (o, word, mark))
+        struct.pack_into("<I", block, 16 * o, word - old + new)
+        block[16 * o + 8:16 * o + 16] = mult[o].tobytes() + bias[o].tobytes()
+    weights = np.asarray(q["weights"])
+    k = weights.shape[-1]
+    if weights.shape != (cout, cin, k, k) or weights.dtype != np.int8:
+        raise ValueError("weights must be int8 %s, got %s %s" % ((cout, cin, k, k), weights.shape, weights.dtype))
+    raw = (np.ascontiguousarray(weights.transpose(0, 2, 3, 1)).view(np.uint8) ^ 0x80).tobytes()
+    block[256 * (cout // 16):256 * (cout // 16) + len(raw)] = raw
+    return block
 
 
 def _span(section):

@@ -181,7 +181,8 @@ Most items below now have a register name (above); the behaviour behind them is 
 - `int8_group.py`: int8 convs as several output-channel blobs (used by `int8_resnet_cover.py`).
 - `block_retarget.py`, `block_verify.py`, `block_speed.py`: int8 identity blocks (three convs and the add) in one blob.
 - `blob_sched.py`, `blob_sched_verify.py`, `blob_sched_speed.py`, `barrier_check.py`: our own scheduler, several residual
-  blocks in one blob; `down_block.py`, `blob_sched_run_verify.py`: blocks with a convolution shortcut, and mixed runs.
+  blocks in one blob; `down_block.py`, `blob_sched_run_verify.py`: blocks with a convolution shortcut, and mixed runs;
+  `mlp_block.py`, `blob_sched_mlp_verify.py`: int8 transformer MLP blocks on tokens.
 - `e2e_resnet50.py`: quantized ResNet50 end to end on real images.
 - `launch_slowdown.py`: NPU launch time against what the host did before it, with and without `NPU_TURBO`.
 
@@ -978,4 +979,82 @@ all outputs equal):
 On the seven blocks ours took about 2 % less time than the compiler's one blob, and on one blob a third or less of the
 time of one compiler blob per block; on one downsample block it takes 4 to 7 % more. Making ours took 17-48 ms in Python,
 not counting the one-block templates the compiler makes for each block shape. Not yet run inside the end-to-end ResNet50.
+
+## Transformers
+
+### Where a ViT encoder layer's time goes (compiler-made blobs, profiled)
+
+A pre-LayerNorm ViT-B encoder layer (196 tokens, hidden 768, 12 heads, MLP 3072; GELU in its erf form) built in ONNX,
+compiled whole, run with OpenVINO's per-layer profiling (`PERF_COUNT`). One int8 version (QDQ around every MatMul, uint8
+activations, int8 per-channel weights), median launch 2.0 ms, turbo or not:
+
+| op | where | profiled ms |
+|---|---|---|
+| 8 MatMul (6 linear layers, Q K^T, P V) | DPU | 1.1 (P V alone 0.6, Q K^T 0.05: same work) |
+| Softmax | SHAVE | 0.34 |
+| 2 residual Add | DPU | 0.29 (one 0.28, the other 0.008) |
+| 3 FakeQuantize | DPU | 0.19 |
+| 2 MVN (LayerNorm) | SHAVE | 0.19 |
+
+The profiled times overlap (their sum is above the launch time), so they say where work is, not what it costs alone. The
+float version replaces Softmax and the attention matmuls by one SHAVE `ScaledDotProductAttention` (0.44 ms) and takes
+2.2-2.3 ms. GELU did not show up as an operation of its own in either. Not investigated: why P V costs twelve times Q K^T,
+and why one residual add costs thirty times the other.
+
+### Linear layers are the conv tasks we already generate
+
+An int8 linear layer on tokens [1, S, H] compiles to one 1x1 conv task, without the copy task of a conv: tokens are
+already in the layout the DPU's convs use (channels innermost). The view is x = 4, y = S / 4 (for S a multiple of 4; 197
+tokens become 4 x 50, 50 tokens 5 x 10), and the output stays in that layout (`odu_cfg.mode` 0, `permutation` 0). Its
+fields are those of the 1x1 conv of the same channels at that view. An MLP block (linear, linear, residual add) is three
+DPU tasks in a chain; with a GELU between the linear layers the compiler adds two SHAVE tasks and splits the DPU work in
+halves to overlap them.
+
+The add's view is either the linear layers' (4, S / 4, H) or flat (x, y, 16), x the largest divisor of S * H / 16 not above
+its square root. Over 50 compiled (S, H) pairs the compiler took the first exactly when S >= H and S is a multiple of 16.
+That rule was read off blobs, not the compiler's source; the held-out case (200 tokens, hidden 160) disproved a first
+version (multiple of 8), so the held-out set below helped shape it.
+
+### MLP blocks from our scheduler (`mlp_block.py`)
+
+`blob_sched.run()` takes MLP blocks (no activation between the two linear layers: GELU needs SHAVE; zero points are free
+everywhere, unlike the conv blocks). Each block reads the one before where it is, the first linear layer's weights load at
+the start, and the graph's input and output are declared as token tensors (`reshape_tokens()`: the token count stands where
+a 4-D tensor has its channels). The scheduler's buffer planning was made generic for this (blocks list their tasks and
+what each reads); conv runs stayed byte-identical (120 identity and 20 downsample combinations compared by hash).
+
+On the way: a first test quantization let scales grow block after block, and the compiler's whole-run blob then used other
+zero points for the last block than the graph says (as with the fp16 range narrowing above); the test now keeps each
+block's output scale near its input scale. The field comparison caught both that and the wrong add view before any device
+run.
+
+**Device** (`blob_sched_mlp_verify.py`, random int8 quantization, 1 to 8 blocks, 32 to 512 tokens, hidden 48 to 256):
+
+| set | cases | bit-equal to the compiler's one-block blobs in turn, and to its one blob of the run | DPU fields compared and equal |
+|---|---|---|---|
+| default | 10 | 10 of 10 | 10 |
+| `--held-out` | 6 | 6 of 6 | 6 |
+
+Control runs passed before, between and after; no device errors.
+
+**Speed** (`blob_sched_speed.py --mlp`, medians, ms, two runs; host idle before each, another python process seen after the
+second):
+
+| run | ours, one blob | compiler, one blob | compiler, one blob per block |
+|---|---|---|---|
+| 2 x 128-512-128, 128 tokens, `NPU_TURBO` | 0.076 | 0.076 | 0.139 |
+| 6 x 128-512-128, 128 tokens, `NPU_TURBO` | 0.092 | 0.094 | 0.405-0.414 |
+| 4 x 192-768-192, 196 tokens, `NPU_TURBO` | 0.111-0.122 | 0.113-0.124 | 0.280-0.322 |
+| 4 x 64-256-64, 512 tokens, `NPU_TURBO` | 0.090 | 0.090-0.091 | 0.274 |
+| 6 x 128-512-128, 128 tokens | 0.133-0.136 | 0.133-0.136 | 0.600-0.609 |
+
+The same speed as the compiler's one blob. (Making ours took 18-25 ms where the one-block template was already compiled;
+the 120-180 ms lines include compiling it.)
+
+### What a whole transformer layer still needs
+
+Q, K, V and output projections are linear layers of the kind above (no residual for Q, K, V). Missing: the attention
+matmuls (both operands activations; the compiler runs them on the DPU), and Softmax, LayerNorm and GELU, which the compiler
+runs as SHAVE kernels. For those the template approach would mean taking its SHAVE kernel binaries and writing their
+invocations (`task.shave.range`, `task.shave.invocation`), not yet decoded.
 
