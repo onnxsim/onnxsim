@@ -52,7 +52,15 @@ def load(name: str | None, tiny_qwen2: bool, dtype: torch.dtype):
         )
         config._attn_implementation = "eager"
         torch.manual_seed(0)
-        return AutoModelForCausalLM.from_config(config, torch_dtype=dtype)
+        model = AutoModelForCausalLM.from_config(config, torch_dtype=dtype)
+        # torch.onnx.export deduplicates bit-identical initializers, which would
+        # tie every zero-init bias / all-ones norm scale into one parameter.
+        # Real checkpoints never have such duplicates; a random init must not either.
+        with torch.no_grad():
+            for p in model.parameters():
+                if p.ndim == 1:
+                    p.add_(0.02 * torch.randn_like(p))
+        return model
     return AutoModelForCausalLM.from_pretrained(name, torch_dtype=dtype, attn_implementation="eager")
 
 

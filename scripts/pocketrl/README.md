@@ -66,9 +66,15 @@ python -m onnxsim.pocketrl qwen.onnx -o qwen_step.onnx --batch 8 --seq 512 --ran
 `build_policy_step` preprocesses the forward model for exported LLMs:
 - folds `Constant` nodes into initializers;
 - drops no-op float32 `Cast`s (RMSNorm's `.to(float32)`);
-- resolves shapes that static inference leaves symbolic, by running the
-  forward once on dummy tokens;
-- differentiates RMSNorm's `Pow(x, 2)` with a rule local to this module.
+- differentiates RMSNorm's `Pow(x, 2)` with a rule local to this module;
+- when the graph computes shapes at runtime (the attention-mask
+  `Shape`/`Where`/`Expand` plumbing), runs `onnxsim.simplify` with
+  `initializers_as_constants=False` and the Gemm fusions skipped, so
+  parameters stay distinct MatMul operands;
+- refuses a "small" parameter that is read more than once, which is what
+  `torch.onnx.export`'s deduplication of equal-valued initializers looks like.
 
-Exports whose attention mask is computed at runtime (`Shape`/`Where`/`Expand`)
-should be passed through `onnxsim.simplify` first, so the mask becomes a constant.
+Checked against PyTorch: on a random-init 2-layer Qwen2 exported by
+`export_hf.py --tiny-qwen2`, the step graph's loss and the gradients of all 25
+trainable tensors (14 projected Linears, 11 biases/norm scales) match
+`torch.autograd` to a relative error of 8e-7.

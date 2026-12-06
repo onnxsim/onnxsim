@@ -200,6 +200,10 @@ def _simplify_forward(model: onnx.ModelProto) -> onnx.ModelProto:
         model,
         skipped_optimizers=["fuse_matmul_add_bias_into_gemm", "fuse_transpose_into_gemm"],
         import_custom_schemas=False,
+        # Parameters are tunable tensors, not constants: no folding them into
+        # neighbors and no merging equal-valued ones (a zero-init bias or an
+        # all-ones norm scale would otherwise become one tied parameter).
+        initializers_as_constants=False,
     )
     if not ok:
         raise RuntimeError("onnxsim.simplify could not verify the simplified forward model")
@@ -438,6 +442,14 @@ def build_policy_step(
             small.append(t.name)
     if not projected:
         raise ValueError("no trainable 2-D MatMul weights found")
+    for name in small:
+        readers = sum(list(n.input).count(name) for n in forward.graph.node)
+        if readers > 1:
+            raise ValueError(
+                f"trainable parameter {name!r} is read {readers} times: probably distinct "
+                "parameters an exporter deduplicated because their values were identical "
+                "(torch.onnx.export does this); freeze it or export distinct values"
+            )
     trainable = [p.weight for p in projected] + small
 
     b = qat_graph.GraphBuilder(prefix="prl_")

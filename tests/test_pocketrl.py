@@ -286,3 +286,64 @@ def test_refit_required_before_update():
     tokens, onehot, mask, adv = _batch()
     with pytest.raises(RuntimeError, match="calibrate"):
         trainer.update(tokens, onehot, np.zeros((B, T)), mask, adv, normalizer=1.0)
+
+
+def test_exported_rmsnorm_shapes_are_handled():
+    """What torch.onnx.export emits for a Qwen/Llama RMSNorm: a no-op float32
+    Cast, and Pow(x, 2) whose exponent is a Constant node."""
+    model = parser.parse_model(
+        f"""
+        <ir_version: 8, opset_import: ["" : 17]>
+        lm (int64[B, {T}] tokens) => (float[B, {T}, {V}] logits) {{
+            e = Gather (wte, tokens)
+            ef = Cast <to = 1> (e)
+            two = Constant <value = float {{2.0}}> ()
+            sq = Pow (ef, two)
+            ms = ReduceMean <axes = [-1]> (sq)
+            eps = Constant <value = float {{1e-6}}> ()
+            mse = Add (ms, eps)
+            rms = Sqrt (mse)
+            x = Div (ef, rms)
+            n = Mul (x, norm_weight)
+            u = MatMul (n, w_up)
+            r = Relu (u)
+            logits = MatMul (r, w_out)
+        }}
+        """
+    )
+    rng = np.random.default_rng(0)
+    inits = {
+        "wte": rng.standard_normal((V, D)).astype(np.float32),
+        "norm_weight": (1 + 0.1 * rng.standard_normal(D)).astype(np.float32),
+        "w_up": (rng.standard_normal((D, H)) / math.sqrt(D)).astype(np.float32),
+        "w_out": (rng.standard_normal((H, V)) / math.sqrt(H)).astype(np.float32),
+    }
+    model.graph.initializer.extend(numpy_helper.from_array(v, k) for k, v in inits.items())
+    step = pocketrl.build_policy_step(model, batch=B, seq=T, method="dense", emit_gradients=True)
+    assert step.small == ["norm_weight"]
+    assert not any("ef" in n.output for n in step.model.graph.node)  # the no-op Cast is gone
+    run = _Runner(step, model)
+    rollout = run(np.zeros((B, T), np.float32))[0]["logprobs"]
+    out, _ = run(rollout)
+    _, _, mask, adv = _batch()
+
+    def loss(state):
+        return float(-(adv * mask * run(rollout, state=state)[0]["logprobs"]).sum() / 8.0)
+
+    for idx in [(0,), (3,), (D - 1,)]:
+        plus, minus = dict(run.state), dict(run.state)
+        plus["norm_weight"] = plus["norm_weight"].copy()
+        minus["norm_weight"] = minus["norm_weight"].copy()
+        plus["norm_weight"][idx] += 1e-3
+        minus["norm_weight"][idx] -= 1e-3
+        numeric = (loss(plus) - loss(minus)) / 2e-3
+        assert out["grad:norm_weight"][idx] == pytest.approx(numeric, abs=2e-4, rel=2e-2)
+
+
+def test_deduplicated_parameter_is_refused():
+    model = _model()
+    for node in model.graph.node:
+        if node.op_type == "LayerNormalization":
+            node.input[2] = "ln_scale"  # bias tied to scale, as an exporter's dedup would
+    with pytest.raises(ValueError, match="deduplicated"):
+        pocketrl.build_policy_step(model, batch=B, seq=T, rank=4, frozen=["lm_head"])
