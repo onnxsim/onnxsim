@@ -1,6 +1,6 @@
 """Device check of layer_program.Program: a PLaMo-style MLP block as one program of ours, RMSNorm (SHAVE) -> gate/up
 (DPU, its output written on chip as the gates of all tokens, then the ups) -> Swish, then the product (SHAVE, two
-stages) -> down (DPU) -> the graph's output; against numpy and the compiler's blob of the same graph (error and
+stages) -> down (DPU) -> the graph's output (past LB.MAX_K, PLaMo's F = 10240, down in two halves of K and an add); against numpy and the compiler's blob of the same graph (error and
 interleaved timing).
 
 Usage: NPU_COMPILER_SRC=... python mlp_verify.py [F ...]   (the NPU driver only; ../zenpu.py)
@@ -93,6 +93,44 @@ def program(skeleton, S, F, g, q_gu, q_d, t_gu, t_d, rms, swish, mul):
     return p.build(S, (S, K), (S, K))
 
 
+def add_task(work, S):
+    """The compiler's fp16 Add of two [S, K] tensors (one DPU task)."""
+    nodes = [h.make_node("Add", ["a", "b"], ["y"])]
+    blob = compile_model(work, "add_%d" % S, nodes, [vi("a", [1, S, K]), vi("b", [1, S, K])], [vi("y", [1, S, K])], [])
+    return LP.AddTask(blob, layouts)
+
+
+def program_split(skeleton, S, F, g, Wd, sd, q_gu, t_gu, t_dh, rms, swish, mul, add):
+    """The MLP with F > LB.MAX_K: the down layer's K cut in two by hand. gate/up writes each of the gates and the ups as
+    two packed halves of F / 2 columns; SwiGLU runs in place over the gates; two layers of K = F / 2 write fp16 partial
+    sums p0 and p1, which one DPU add sums into y, stored to the graph's output."""
+    e, Fh = 2, F // 2
+    p = LP.Program(skeleton, layouts)
+    p.buffer("x", S * K * e, "input")
+    p.buffer("g", K * e, "constant", g)
+    for name, size in (("xn", S * K * e), ("gu", 2 * S * F * e), ("p0", S * K * e), ("p1", S * K * e), ("y", S * K * e)):
+        p.buffer(name, size)
+    half = S // 2 if S > 1 else 1
+    p.shave([(rms, u % 2, [("x", s0 * K * e, (K, half), None), ("g", 0, (K, 1), None), ("xn", s0 * K * e, (K, half), None)], None)
+             for u, s0 in enumerate(range(0, S, half))])
+
+    def gu_dst(col):
+        region, cc = (0 if col < F else S * F * e), col % F
+        return "gu", region + (cc // Fh) * S * Fh * e + (cc % Fh) * e, Fh * e
+    p.linear(t_gu, q_gu, "xn", gu_dst)
+    n = S * F // 2
+    cuts = [(u * n * e, (n,)) for u in range(2)]
+    p.shave([(swish, u, [("gu", off, dims, None), ("gu", off, dims, None)], None) for u, (off, dims) in enumerate(cuts)])
+    p.shave([(mul, u, [("gu", off, dims, None), ("gu", S * F * e + off, dims, None), ("gu", off, dims, None)], None)
+             for u, (off, dims) in enumerate(cuts)])
+    q = lambda W: {"weights": W.T.reshape(W.shape[1], W.shape[0], 1, 1).copy(), "w_scale": sd.astype(np.float32), "bias": None}  # noqa: E731
+    p.linear(t_dh, q(Wd[:Fh]), ("gu", 0), lambda col: ("p0", col * e, K * e))
+    p.linear(t_dh, q(Wd[Fh:]), ("gu", S * Fh * e), lambda col: ("p1", col * e, K * e))
+    p.add(add, "p0", "p1", "y")
+    p.store("y")
+    return p.build(S, (S, K), (S, K))
+
+
 def main():
     work = tempfile.mkdtemp(prefix="mlp_")
     rng = np.random.default_rng(5)
@@ -102,8 +140,10 @@ def main():
     Fs = [int(a) for a in sys.argv[1:]] or [2048, 4096]
     for F in Fs:
         swish, mul = swiglu_kernels(work)
-        c_gu, c_d = LB.chunk(K, 2 * F), LB.chunk(F, K)
-        t_gu, t_d = linear_template(work, 4, K, c_gu, rng), linear_template(work, 4, F, c_d, rng)
+        split = F > LB.MAX_K
+        Kd = F // 2 if split else F  # the down layer's K, a half of it when split
+        c_gu, c_d = LB.chunk(K, 2 * F), LB.chunk(Kd, K)
+        t_gu, t_d = linear_template(work, 4, K, c_gu, rng), linear_template(work, 4, Kd, c_d, rng)
         for S in (4, 16):
             g = rng.uniform(0.5, 1.5, K).astype(np.float16)
             Wgu = rng.integers(-127, 128, (K, 2 * F)).astype(np.int8)
@@ -112,7 +152,10 @@ def main():
             sd = (rng.uniform(0.5, 1.5, K) / np.sqrt(F) / 64).astype(np.float16)
             q = lambda W, s: {"weights": W.T.reshape(W.shape[1], W.shape[0], 1, 1).copy(),  # noqa: E731
                               "w_scale": s.astype(np.float32), "bias": None}
-            ours = program(skeleton, S, F, g, q(Wgu, sgu), q(Wd, sd), t_gu, t_d, rms, swish, mul)
+            if split:
+                ours = program_split(skeleton, S, F, g, Wd, sd, q(Wgu, sgu), t_gu, t_d, rms, swish, mul, add_task(work, S))
+            else:
+                ours = program(skeleton, S, F, g, q(Wgu, sgu), q(Wd, sd), t_gu, t_d, rms, swish, mul)
             theirs = open(mlp_graph(work, S, F, g, Wgu, sgu, Wd, sd), "rb").read()
             x = (rng.standard_normal((1, S, K)) * 2).astype(np.float16)
             xf = x.astype(np.float32).reshape(S, K)
@@ -126,8 +169,8 @@ def main():
                 sys.exit("S %d F %d: DEVICE ERROR in our blob: %s" % (S, F, err))
             z = zenpu.infer_tool(theirs, x)[0].astype(np.float32).reshape(S, K)
             rel = lambda v: np.abs(v - ref).max() / np.abs(ref).max()  # noqa: E731
-            print("S %2d F %d (%d + %d DPU tasks): relative error ours %.5f, compiler's %.5f | %.3f ms, compiler's %.3f ms" % (
-                S, F, 2 * F // c_gu, K // c_d, rel(y), rel(z), *MV.timed([ours, theirs], x)), flush=True)
+            print("S %2d F %d (%d + %d DPU tasks%s): relative error ours %.5f, compiler's %.5f | %.3f ms, compiler's %.3f ms" % (
+                S, F, 2 * F // c_gu, (2 if split else 1) * K // c_d, " + add" if split else "", rel(y), rel(z), *MV.timed([ours, theirs], x)), flush=True)
 
 
 layouts = C.load_layouts(os.environ["NPU_COMPILER_SRC"])

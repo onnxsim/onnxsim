@@ -16,6 +16,8 @@ Usage:
 import struct
 
 import blob_sched as B
+import chain_decode as C
+import decode_dpu as D
 import linear_block as LB
 import nchain_retarget as N
 import shave_task as ST
@@ -42,9 +44,18 @@ class Program:
 
     def linear(self, template, q, src, dst):
         """One fp16 layer: `template` the compiler's blob of one chunk of it, `q` dict(weights [N, K, 1, 1] int8, w_scale
-        [N], bias None), `src` the name of its input buffer ([S, K] packed), `dst` "output" (the graph's output) or a
+        [N], bias None), `src` its input buffer's name or (name, byte offset) ([S, K] packed), `dst` "output" (the graph's output) or a
         function of an output column giving (buffer name, byte offset of that column's first row, bytes between rows)."""
         self.items.append(("linear", dict(t=LB.Template(template, self.layouts), q=q, src=src, dst=dst)))
+
+    def add(self, task, a, b, y):
+        """One DPU task adding on-chip buffers `a` and `b` into `y`: `task` an AddTask (the compiler's fp16 Add of the
+        program's shape)."""
+        self.items.append(("eltwise", dict(task=task, a=a, b=b, y=y)))
+
+    def store(self, name):
+        """End the program by writing buffer `name` to the graph's output."""
+        self.items.append(("store", name))
 
     def build(self, S, io_in, io_out):
         regs = B.Registers(self.layouts)
@@ -67,12 +78,17 @@ class Program:
         obytes = max(S * L["t"].c * e for L in layers)
         place = {name: self.buffer(name, size) for name, size in (("w0", wbytes), ("w1", wbytes), ("o0", obytes), ("o1", obytes))}
         place.update(self.sp.places)
-        if self.items[-1][0] != "linear" or self.items[-1][1]["dst"] != "output":
-            raise ValueError("the program must end with a layer writing the graph's output")
-        b0, stage_bar, steps, nbar, late = plan([(kind, x if kind == "shave" else x["n"]) for kind, x in self.items])
-        layer_of = [L for kind, L in self.items if kind == "linear" for _ in range(L["n"])]
-        chunk_of = [i for kind, L in self.items if kind == "linear" for i in range(L["n"])]
-        tasks = [(layer_of[j], chunk_of[j], w, p_) for j, (w, p_) in enumerate(steps)]  # (layer, chunk, wait, signal)
+        last = self.items[-1]
+        if not (last[0] == "store" or (last[0] == "linear" and last[1]["dst"] == "output")):
+            raise ValueError("the program must end with a store or a layer writing the graph's output")
+        counts = {"shave": lambda x: x, "linear": lambda x: x["n"], "eltwise": lambda x: 1, "store": lambda x: 0}
+        b0, stage_bar, steps, nbar, late, store_bar = plan([(kind, counts[kind](x)) for kind, x in self.items])
+        # every DPU task: (item, chunk, wait, signal); weighted ones (the layers') load weights and write outputs, counted
+        # by their own index m for the double buffers
+        owner = [(kind, x, i) for kind, x in self.items if kind in ("linear", "eltwise") for i in range(counts[kind](x))]
+        tasks = [(kind, x, i, w, p_) for (kind, x, i), (w, p_) in zip(owner, steps)]
+        weighted = [j for j, t_ in enumerate(tasks) if t_[0] == "linear"]
+        m_of = {j: m for m, j in enumerate(weighted)}
         final = nbar - 1
         n = len(tasks)
         slots = B.descriptor_slots(n)
@@ -83,20 +99,28 @@ class Program:
         struct.pack_into("<I", constant, DPU_WORD, slots[0][1] >> 5)
         shave = self.sp.attach(elf, regs, constant, lambda s: stage_bar[s], b0, enqueue=late)
         # descriptors and weight blocks
-        invariants, variants, weight_at = bytearray(), bytearray(), []
-        for j, (L, i, wait, post) in enumerate(tasks):
-            t = L["t"]
-            p = {"in": place[L["src"]], "out": place["o%d" % (j % 2)], "w": place["w%d" % (j % 2)]}
-            inv, var = bytearray(t.inv), bytearray(t.var)
-            for (section, _), fields in LB.values(S, t.K, t.c, p, None).items():
+        invariants, variants, weight_at = bytearray(), bytearray(), {}
+        for j, (kind, x, i, wait, post) in enumerate(tasks):
+            if kind == "linear":
+                t, m = x["t"], m_of[j]
+                src = x["src"] if isinstance(x["src"], tuple) else (x["src"], 0)
+                p = {"in": place[src[0]] + src[1], "out": place["o%d" % (m % 2)], "w": place["w%d" % (m % 2)]}
+                inv, var = bytearray(t.inv), bytearray(t.var)
+                values = LB.values(S, t.K, t.c, p, None)
+            else:
+                task = x["task"]
+                inv, var = bytearray(task.inv), bytearray(task.var)
+                values = task.values(place[x["a"]], place[x["b"]], place[x["y"]])
+            for (section, _), fields in values.items():
                 for key, value in fields.items():
                     regs.set(section, inv if section == B.INV else var, key, value)
             B.position(regs, inv, var, j, n, (wait, post))
             invariants += inv
             variants += var
-            constant += bytes(-len(constant) % 64)
-            weight_at.append(len(constant))
-            constant += t.weight_block(L["q"], i * t.c, (i + 1) * t.c, p["w"])
+            if kind == "linear":
+                constant += bytes(-len(constant) % 64)
+                weight_at[j] = len(constant)
+                constant += t.weight_block(x["q"], i * t.c, (i + 1) * t.c, p["w"])
 
         def entry(kind, wait=None, post_=None, relocs=(), src=0, dst=0, widths=None, rows=None):
             d, w_, p_, r_ = B.make_entry(protos[kind], kind == "fifo", None, src, dst, wait, post_, relocs)
@@ -113,10 +137,10 @@ class Program:
         csym = ("symtab", "buffer.Constant.0.constant")
 
         def descriptors(batch, wait=None):
-            first, last = B.REGION * batch, min(n, B.REGION * (batch + 1))
-            return [B.make_entry(protos["inv"], False, B.INV_BYTES * (last - first), 0, B.CMX + slots[first][0], wait,
+            first, last_ = B.REGION * batch, min(n, B.REGION * (batch + 1))
+            return [B.make_entry(protos["inv"], False, B.INV_BYTES * (last_ - first), 0, B.CMX + slots[first][0], wait,
                                  relocs=((40, "symtab", B.INV + ".0.0", B.INV_BYTES * first),)),
-                    B.make_entry(protos["var"], False, B.VAR_BYTES * (last - first), 0, B.CMX + slots[first][1], wait,
+                    B.make_entry(protos["var"], False, B.VAR_BYTES * (last_ - first), 0, B.CMX + slots[first][1], wait,
                                  relocs=((40, "symtab", B.VAR + ".0.0", B.VAR_BYTES * first),))]
 
         batches = -(-n // B.REGION)
@@ -139,26 +163,35 @@ class Program:
                 regs.set("task.dma.", d, key, value)
             return d, w_, p_, r_, True
 
+        def load_wait(j):  # a layer task's weight buffer is free once the weighted task two before it is done
+            m = m_of[j]
+            return 0 if m == 0 else None if m == 1 else tasks[weighted[m - 2]][4]
+
+        # transfers placed before weight loads: descriptor reloads, barrier pushes, later SHAVE stages' doorbells; one
+        # meant for a task without weights goes with the next weight load
         before = {}
+
+        def put(j, what):
+            later = [k for k in weighted if k >= j]
+            if not later:
+                raise ValueError("no weight load at or after task %d to place %s before" % (j, what[0]))
+            before.setdefault(later[0], []).append(what)
+
         for bt in range(2, batches):
-            before.setdefault(B.REGION * bt - B.REFILL_AHEAD, []).append(("descriptors", bt))
+            put(B.REGION * bt - B.REFILL_AHEAD, ("descriptors", bt))
         for r, h in halves:  # before the load signalling the highest barrier under the pushed ones
             under = table * r + 8 * h - 1
-            cands = [j for j, (_, _, wait, _) in enumerate(tasks) if wait <= under]
-            if not cands or tasks[cands[-1]][2] < under - 8:
+            cands = [j for j in weighted if tasks[j][3] <= under]
+            if not cands or tasks[cands[-1]][3] < under - 8:
                 raise ValueError("no load to push barrier round %d half %d before" % (r, h))
             before.setdefault(cands[-1], []).append(("push", (r, h)))
-
-        def load_wait(j):
-            return 0 if j == 0 else None if j == 1 else tasks[j - 2][3]
-
         # a later SHAVE stage (waiting for barrier b) is started once barrier b - 1 is done, by doorbell writes placed
         # before the first load that waits for b - 1 or later (the lists keep barrier order), or at the end of list 0.0
         tail = []
         for stage, writes in sorted(shave["enqueues"].items()):
             w = stage_bar[stage][0] - 1
             entries = [B.make_entry(d, False, None, None, None, w, None, r) for d, _, _, r in writes]
-            at = [j for j in range(n) if load_wait(j) is not None and load_wait(j) >= w]
+            at = [j for j in weighted if load_wait(j) is not None and load_wait(j) >= w]
             if at:
                 before.setdefault(at[0], []).append(("enqueue", entries))
             else:
@@ -174,17 +207,16 @@ class Program:
                     out.append(push(*arg, wait))
                 else:
                     out += [x + (False,) for x in arg]
-            out.append(entry("const", wait, tasks[j][2], ((40, *csym, weight_at[j]),), dst=B.CMX + place["w%d" % (j % 2)],
-                             widths=(wbytes_of(tasks[j]), wbytes_of(tasks[j]))) + (bool(out),))
+            size = N.weight_bytes(tasks[j][1]["t"].K, tasks[j][1]["t"].c, 1)
+            out.append(entry("const", wait, tasks[j][3], ((40, *csym, weight_at[j]),),
+                             dst=B.CMX + place["w%d" % (m_of[j] % 2)], widths=(size, size)) + (bool(out),))
             return out
 
-        def wbytes_of(task):
-            return N.weight_bytes(task[0]["t"].K, task[0]["t"].c, 1)
-
         outputs = []
-        for j, (L, i, wait, post) in enumerate(tasks):
+        for j in weighted:
+            _, L, i, wait, post = tasks[j]
             c = L["t"].c
-            src = B.CMX + place["o%d" % (j % 2)]
+            src = B.CMX + place["o%d" % (m_of[j] % 2)]
             if L["dst"] == "output":
                 outputs.append(entry("output", post, post + 1, ((48, "symtab.io.NetworkOutput", "io.NetworkOutput.0", i * c * e),),
                                      src=src, widths=(S * c * e, c * e), rows=(S, L["N"] * e) if S > 1 else None))
@@ -192,32 +224,75 @@ class Program:
                 buf, off, stride = L["dst"](i * c)
                 outputs.append(entry("output", post, post + 1, (), src=src, dst=B.CMX + place[buf] + off,
                                      widths=(S * c * e, c * e), rows=(S, stride) if S > 1 else None))
+        if store_bar:
+            nbytes = io_out[0] * io_out[1] * e
+            outputs.append(entry("output", store_bar[0], store_bar[1], ((48, "symtab.io.NetworkOutput", "io.NetworkOutput.0", 0),),
+                                 src=B.CMX + place[last[1]], widths=(nbytes, nbytes)))
         if outputs[-1][2] != final:
             raise AssertionError("the last output does not signal the final barrier")
-        lists = {"task.dma.0.0": config + [x for j in range(1, n, 2) for x in load(j)] + tail,
-                 "task.dma.1.0": [x for j in range(0, n, 2) for x in load(j)], "task.dma.0.1": outputs}
-        steps = sorted([(w, p) for _, _, w, p in tasks] + list(set(stage_bar.values())))
-        B.check_pushes(lists, n, pushes, steps)
+        lists = {"task.dma.0.0": config + [x for m, j in enumerate(weighted) if m % 2 for x in load(j)] + tail,
+                 "task.dma.1.0": [x for m, j in enumerate(weighted) if not m % 2 for x in load(j)], "task.dma.0.1": outputs}
+        all_steps = sorted([(w, p_) for *_, w, p_ in tasks] + list(set(stage_bar.values())))
+        B.check_pushes(lists, n, pushes, all_steps)
         self.base.set_work_items(elf, regs, lists)
         B.reshape_linear(elf, (sk.S, sk.K, sk.N), (S, io_in[1], io_out[1]), 16)
         return B.finish(elf, regs, lists, n, nbar, constant, invariants, variants, self.sp.at, pushes, TABLE_AT,
-                        shave["others"], [(w, p) for _, _, w, p in tasks])
+                        shave["others"], [(w, p_) for *_, w, p_ in tasks])
+
+
+class AddTask:
+    """The compiler's blob of an fp16 Add of two [S, H] tensors: one elementwise DPU task (no weights; the second input
+    is read through the weight port), retargeted to other on-chip addresses. Its first input is act_offset1..3 and
+    tensor_start (>> 4), the second weight_start (>> 4), the output odu_ac_base (>> 4); the rest depends on the shape."""
+
+    def __init__(self, path, layouts):
+        data = open(path, "rb").read()
+        dec = C.decode(path, layouts)
+        sections = D.elf_sections(data)
+        keys = [k for k in dec if k[0] == B.INV + ".0.0"]
+        if len(keys) != 1 or not dec[keys[0]]["elops_wload.elop_wload"]:
+            raise ValueError("the template is not one elementwise task")
+        f, v = dec[keys[0]], dec[(B.VAR + ".0.0", 0)]
+        self.old = (f["act_offset1.act_offset1"], v["weight_start.weight_start"] << 4, f["odu_ac_base.ac_base"] << 4)
+        for (section, _), fields in self.values(*self.old).items():
+            have = f if section == B.INV else v
+            for key, value in fields.items():
+                if have[key] != value:
+                    raise ValueError("the template's %s is 0x%x, not 0x%x" % (key, have[key], value))
+        start, _ = sections[B.INV + ".0.0"]
+        self.inv = data[start:start + B.INV_BYTES]
+        start, _ = sections[B.VAR + ".0.0"]
+        self.var = data[start:start + B.VAR_BYTES]
+
+    @staticmethod
+    def values(a, b, y):
+        inv = {"act_offset1.act_offset1": a, "act_offset2.act_offset2": a, "act_offset3.act_offset3": a,
+               "tensor_start.tensor_start": a >> 4, "odu_ac_base.ac_base": y >> 4}
+        return {(B.INV, 0): inv, (B.VAR, 0): {"weight_start.weight_start": b >> 4}}
 
 
 def plan(items):
-    """Barriers of a program's items [("shave", stage) or ("linear", tasks)]: (the first item's barrier, {stage: (wait,
-    signal)}, the DPU tasks' (wait, signal) in order, the number of barriers, the stages that start on their own (those
-    after DPU tasks: see ShaveProgram.attach; a stage right after another follows it in its unit's chain))."""
+    """Barriers of a program's items [("shave", stage), ("linear", tasks), ("eltwise", 1) or ("store", 0) last]: (the
+    first item's barrier, {stage: (wait, signal)}, the DPU tasks' (wait, signal) in order, the number of barriers, the
+    stages that start on their own (those after DPU tasks: see ShaveProgram.attach; a stage right after another follows
+    it in its unit's chain), the store's (wait, signal) or None). A layer's last output transfer signals one barrier more
+    than its tasks; an elementwise task writes its output itself."""
     b0 = 0 if items[0][0] == "shave" else 1
-    b, stage_bar, tasks = b0, {}, []
+    b, stage_bar, tasks, store = b0, {}, [], None
     for kind, x in items:
         if kind == "shave":
             stage_bar[x] = (b, b + 1)
+            b += 1
+        elif kind == "store":
+            store = (b, b + 1)
             b += 1
         else:
             for _ in range(x):
                 tasks.append((b, b + 1))
                 b += 1
-            b += 1  # the layer's last output transfer signals this one
+            if kind == "linear":
+                b += 1  # the layer's last output transfer signals this one
     late = {x for k, (kind, x) in enumerate(items) if kind == "shave" and k and items[k - 1][0] != "shave"}
-    return b0, stage_bar, tasks, b + 1, late
+    if store:
+        return b0, stage_bar, tasks, b + 1, late, store
+    return b0, stage_bar, tasks, b + 1, late, None
