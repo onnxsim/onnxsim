@@ -2,7 +2,7 @@
 (nchain_retarget.py) against the compiler's fused blob and against three single-conv launches of the compiler's blobs.
 Blobs are made first; only the timing runs under `flock ~/cache/npu.lock` (the script re-runs itself with --time).
 
-Usage: NPU_COMPILER_SRC=... LD_LIBRARY_PATH=<level-zero loader>:<openvino bin> python nchain_speed.py
+Usage: NPU_COMPILER_SRC=... python nchain_speed.py
 """
 import json
 import os
@@ -12,6 +12,9 @@ import tempfile
 import time
 
 import numpy as np
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))  # zenpu: the NPU through Level Zero
+import zenpu  # noqa: E402
 
 # (channels, height = width, strides, relus), the kernels are 1, 3, 1
 CASES = [((64, 64, 64, 256), 56, (1, 1, 1), (True, True, False)), ((256, 64, 64, 256), 56, (1, 1, 1), (True, True, False)),
@@ -56,8 +59,7 @@ def build(work):
 
 
 def timed(path):
-    import openvino as ov
-    core = ov.Core()
+    core = zenpu.Core()
     for job in json.load(open(path)):
         def load(p):
             return core.import_model(open(p, "rb").read(), "NPU").create_infer_request()

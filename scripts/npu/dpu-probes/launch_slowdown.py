@@ -3,7 +3,7 @@ the calling thread pinned to single CPUs. For each condition: median and 90th pe
 driver counts the NPU busy per launch, and the NPU clock read after each launch. The clock and busy time come from the
 intel_vpu driver's sysfs files (readable without root). One int8 1x1 conv (256 to 64 channels, 56x56).
 
-Usage: NPU_COMPILER_SRC=... LD_LIBRARY_PATH=<level-zero loader>:<openvino bin> flock ~/cache/npu.lock python launch_slowdown.py
+Usage: NPU_COMPILER_SRC=... flock ~/cache/npu.lock python launch_slowdown.py
 """
 import os
 import tempfile
@@ -11,6 +11,10 @@ import time
 
 import int8_common as Q
 import numpy as np
+import sys
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))  # zenpu: the NPU through Level Zero
+import zenpu  # noqa: E402
 
 SYSFS = "/sys/class/accel/accel0/device/"
 
@@ -29,11 +33,10 @@ def spin(ms):
 
 
 def main():
-    import openvino as ov
     work = tempfile.mkdtemp(prefix="slow_")
     path = Q.compile_qconv(work, "c", 256, 64, 56, 56, 1, Q.quant_params(np.random.default_rng(1), 256, 64, 1))
     blob = open(path, "rb").read()
-    core = ov.Core()
+    core = zenpu.Core()
     x = np.random.default_rng(1).integers(0, 256, (1, 256, 56, 56)).astype(np.uint8)
     memory = np.zeros(8_000_000, np.float32)
 

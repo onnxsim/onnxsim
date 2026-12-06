@@ -424,6 +424,62 @@ def test_gptq_group_beats_rounding_on_correlated_inputs():
     assert e_gptq < 0.7 * e_rtn, (e_gptq, e_rtn)
 
 
+def _gptq_problem(out=24, cols=320):
+    rng = np.random.RandomState(1)
+    X = rng.randn(1024, 48) @ rng.randn(48, cols) + 0.05 * rng.randn(1024, cols)
+    return rng.randn(out, cols) * 0.05, X.T @ X
+
+
+def test_gptq_lazy_blocks_change_nothing():
+    """The lazy block updates (needed for one scale per output channel, where a group is a whole row) give the codes and
+    scales of the column-by-column updates, for groups smaller and larger than a block."""
+    import plamo3_gptq as G
+
+    W, H = _gptq_problem()
+    old = G.LAZY
+    try:
+        for group in (16, 320):
+            G.LAZY = 10**9
+            a = G.gptq_int4_group(W, H, G=group)
+            G.LAZY = 64
+            b = G.gptq_int4_group(W, H, G=group)
+            np.testing.assert_array_equal(a[0], b[0])
+            np.testing.assert_array_equal(a[1], b[1])
+    finally:
+        G.LAZY = old
+
+
+def test_gptq_per_channel_beats_rounding():
+    """One scale per output channel (--group 0): GPTQ still lowers the output error well below rounding to nearest."""
+    import plamo3_gptq as G
+
+    W, H = _gptq_problem()
+    cols = W.shape[1]
+    gc, gs = G.gptq_int4_group(W, H, G=cols)
+    rc, rs = G.rtn_int4_group(W, G=cols)
+    L = np.linalg.cholesky(H + 1e-6 * np.eye(cols))  # ||X e|| = ||L^T e|| for X^T X = H
+
+    def err(codes, scales):
+        return np.linalg.norm(
+            L.T @ (G.dequant_group(codes, scales, G=cols) - W).T
+        ) / np.linalg.norm(L.T @ W.T)
+
+    assert err(gc, gs) < 0.7 * err(rc, rs), (err(gc, gs), err(rc, rs))
+
+
+def test_gptq_torch_matches_numpy():
+    """--device: the torch float64 GPTQ gives the numpy one's codes and scales."""
+    import plamo3_gptq as G
+
+    pytest.importorskip("torch")
+    W, H = _gptq_problem()
+    for group in (16, 320):
+        a = G.gptq_int4_group(W, H, G=group)
+        b = G.gptq_int4_group_torch(W, H, group, "cpu")
+        np.testing.assert_array_equal(a[0], b[0])
+        np.testing.assert_allclose(a[1], b[1], rtol=1e-6)
+
+
 @pytest.mark.parametrize("layer", [0, 1])  # 0: plain RoPE, 1: YaRN full attention
 def test_split_layer_graph_matches_reference(model, tmp_path, layer):
     """The split-residual layer (ordinary channels + one massive channel) equals the reference."""

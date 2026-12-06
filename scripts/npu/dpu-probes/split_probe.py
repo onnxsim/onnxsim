@@ -1,7 +1,7 @@
 """Compile-only: how the compiler lays out a large conv. Prints the DPU tasks (tensor sizes, pads, on-chip addresses) and
 the DMA descriptors of its blob.
 
-Usage: NPU_COMPILER_SRC=... LD_LIBRARY_PATH=<level-zero loader>:<openvino bin> python split_probe.py CIN,COUT,K,H,W[,STRIDE] ...
+Usage: NPU_COMPILER_SRC=... python split_probe.py CIN,COUT,K,H,W[,STRIDE] ...
 """
 import os
 import struct

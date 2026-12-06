@@ -70,8 +70,8 @@ FINAL_FLAG = 0x100  # in the final barrier's producer count, in the table only
 
 class Elf:
     """The sections of a blob, rewritable. Section headers directly follow the file header; contents follow in header order,
-    sections without contents still aligning what comes next; the ELF image is padded to 4 KB and followed by OpenVINO's
-    footer, which holds that padded size."""
+    sections without contents still aligning what comes next; the ELF image is padded to 4 KB. A blob OpenVINO exported is
+    followed by its footer (ending "OVNPU", holding that padded size), kept; one straight from the driver has none."""
 
     def __init__(self, blob):
         shoff = struct.unpack_from("<Q", blob, 0x28)[0]
@@ -82,9 +82,11 @@ class Elf:
         self.data = [bytearray(blob[h[4]:h[4] + h[5]]) if h[4] and h[1] != 8 else None for h in self.headers]
         names = self.data[shstr]
         self.index = {bytes(names[h[0]:names.index(0, h[0])]).decode(): i for i, h in enumerate(self.headers) if i}
-        assert blob[-5:] == b"OVNPU"
-        image = struct.unpack_from("<Q", blob, len(blob) - 13)[0]
-        self.footer = blob[image:]
+        if blob[-5:] == b"OVNPU":
+            image = struct.unpack_from("<Q", blob, len(blob) - 13)[0]
+            self.footer = blob[image:]
+        else:
+            self.footer = b""
 
     def section(self, name):
         return self.data[self.index[name]]
@@ -131,6 +133,8 @@ class Elf:
         for i, h in enumerate(self.headers):
             struct.pack_into("<IIQQQQIIQQ", out, 64 + 64 * i, *h)
         out += bytes(-len(out) % 4096)
+        if not self.footer:
+            return bytes(out)
         footer = bytearray(self.footer)
         struct.pack_into("<Q", footer, len(footer) - 13, len(out))
         return bytes(out + footer)

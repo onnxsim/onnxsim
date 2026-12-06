@@ -4,7 +4,7 @@ Compares with the compiler's blob; on the NPU, ours is checked against numpy and
 A blob whose DPU sections differ from the compiler's in a same-structure case is not run (a wrong first task has hung the
 NPU). Stops at the first device error.
 
-Usage: NPU_COMPILER_SRC=... LD_LIBRARY_PATH=<level-zero loader>:<openvino bin> python int8_width_verify.py [--held-out]
+Usage: NPU_COMPILER_SRC=... python int8_width_verify.py [--held-out]
     [--options] [--no-device]
 """
 import os

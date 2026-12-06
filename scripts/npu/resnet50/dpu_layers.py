@@ -4,7 +4,7 @@ in-process. OpenVINO's compiler handles the tiling of large layers; no chunking 
 Compile cost is about 0.1 s per layer on the test machine. Compiled models are cached in memory by weight hash, so each
 layer compiles once per process. Bias is added on the host (it could also be compiled in).
 
-Requirements: OpenVINO's compile_tool (set OPENVINO_COMPILE_TOOL if it is not on PATH) and the OpenVINO Python package.
+Requirements: the NPU driver packages (compiles and runs through ../zenpu.py).
 An NPU driver with a level-zero loader that supports the device is needed.
 
 Verified on Intel NPU 5020 (OpenVINO 2026.4): all 23 ResNet50 conv shapes and the classifier Gemm match a float32 numpy
@@ -12,13 +12,15 @@ reference (relative error at most 5e-4) with one launch per layer.
 """
 import hashlib
 import os
-import shutil
-import subprocess
 import tempfile
 
 import numpy as np
 import onnx
 from onnx import helper, numpy_helper, TensorProto
+import sys
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))  # zenpu: the NPU through Level Zero
+import zenpu  # noqa: E402
 
 _WORK = os.path.join(tempfile.gettempdir(), "onnxsim_dpu_layers")
 _CORE = None
@@ -28,8 +30,7 @@ _MODELS = {}
 def _core():
     global _CORE
     if _CORE is None:
-        import openvino as ov
-        _CORE = ov.Core()
+        _CORE = zenpu.Core()
     return _CORE
 
 
@@ -50,13 +51,7 @@ def _compile(W, cin, cout, k, hin, pad, stride):
     onnx_path = os.path.join(_WORK, name + ".onnx")
     blob_path = os.path.join(_WORK, name + ".blob")
     onnx.save(m, onnx_path)
-    tool = os.environ.get("OPENVINO_COMPILE_TOOL") or shutil.which("compile_tool")
-    if not tool:
-        raise RuntimeError("compile_tool not found: set OPENVINO_COMPILE_TOOL")
-    r = subprocess.run([tool, "-m", onnx_path, "-d", "NPU", "-o", blob_path, "-ip", "FP16", "-op", "FP16"],
-                       capture_output=True, text=True)
-    if r.returncode != 0:
-        raise RuntimeError("compile_tool failed: " + r.stderr[-300:])
+    zenpu.compile_tool(onnx_path, blob_path, "FP16", "FP16")
     cm = _core().import_model(open(blob_path, "rb").read(), "NPU")
     req = cm.create_infer_request()
     _MODELS[key] = (req, (1, cout, hout, hout))

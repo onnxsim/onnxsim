@@ -3,7 +3,7 @@ groups (int8_group.py) where needed. For each distinct shape: random int8 quanti
 the NPU against numpy and bit for bit against the compiler's blob, and timed. The timing runs under `flock ~/cache/npu.lock`
 (the script re-runs itself with --time); our times include the host's padding, cropping and concatenation.
 
-Usage: NPU_COMPILER_SRC=... LD_LIBRARY_PATH=<level-zero loader>:<openvino bin> python int8_resnet_cover.py
+Usage: NPU_COMPILER_SRC=... python int8_resnet_cover.py
 Reads ~/models/resnet50_opset17.onnx.
 """
 import os
@@ -14,6 +14,9 @@ import tempfile
 import time
 
 import numpy as np
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))  # zenpu: the NPU through Level Zero
+import zenpu  # noqa: E402
 
 
 def resnet_convs():
@@ -77,9 +80,8 @@ def build(work):
 
 
 def timed(path):
-    import openvino as ov
 
-    core = ov.Core()
+    core = zenpu.Core()
     jobs, convs = pickle.load(open(path, "rb"))
     count = {}
     for c in convs:

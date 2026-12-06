@@ -19,14 +19,11 @@ Usage:
 Host tensors are shared with the device runtime instead of copied.
 
 The segment compile is OpenVINO's work; this module only chooses the cut points and runs the blobs in order.
-Requires OPENVINO_COMPILE_TOOL (or compile_tool on PATH), the OpenVINO Python package, and LD_LIBRARY_PATH for the
-level-zero loader if it is not in the default path.
+Requires the NPU driver packages (../zenpu.py).
 """
 import argparse
 import hashlib
 import os
-import shutil
-import subprocess
 import tempfile
 import time
 
@@ -35,6 +32,10 @@ import onnx
 import onnxruntime as ort
 from onnx import shape_inference
 from onnx.utils import Extractor
+import sys
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))  # zenpu: the NPU through Level Zero
+import zenpu  # noqa: E402
 
 DEFAULT_MODEL = os.path.expanduser("~/models/resnet50_opset17.onnx")
 _WORK = os.path.join(tempfile.gettempdir(), "onnxsim_resnet50_segments")
@@ -44,8 +45,7 @@ _CORE = None
 def _core():
     global _CORE
     if _CORE is None:
-        import openvino as ov
-        _CORE = ov.Core()
+        _CORE = zenpu.Core()
     return _CORE
 
 
@@ -68,12 +68,7 @@ def compile_segment(inf, name, inp, out, model_key, prec, turbo=False):
     blob = path[:-5] + ".blob"
     if not os.path.exists(blob):
         onnx.save(Extractor(inf).extract_model([inp], [out]), path)
-        tool = os.environ.get("OPENVINO_COMPILE_TOOL") or shutil.which("compile_tool")
-        if not tool:
-            raise RuntimeError("compile_tool not found: set OPENVINO_COMPILE_TOOL")
-        r = subprocess.run([tool, "-m", path, "-d", "NPU", "-o", blob, "-ip", prec, "-op", prec], capture_output=True, text=True)
-        if r.returncode != 0:
-            raise RuntimeError("compile failed for %s: %s" % (name, r.stderr[-300:]))
+        zenpu.compile_tool(path, blob, prec, prec)
     cfg = {"NPU_TURBO": "YES"} if turbo else {}
     return _core().import_model(open(blob, "rb").read(), "NPU", cfg).create_infer_request()
 

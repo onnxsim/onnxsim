@@ -1,18 +1,16 @@
 """Run ResNet50 on the Intel NPU through one of two routes, on the same random 224x224 input, and compare with onnxruntime.
 
-  --backend whole   the whole graph compiled to ONE NPU blob by OpenVINO's compiler (one device call per image)
+  --backend whole   the whole graph compiled to ONE NPU blob by the NPU driver's compiler (one device call per image)
   --backend dpu     the per-op walk with Conv and Gemm on the DPU (dpu_layers.py, one launch per layer; mixed_resnet50_dpu.py)
 
 Prints the first call (includes compiles) and the warm median over --repeat calls.
 
-Usage:
-  OPENVINO_COMPILE_TOOL=/path/to/compile_tool python run_resnet50.py --backend whole
-  OPENVINO_COMPILE_TOOL=/path/to/compile_tool LD_LIBRARY_PATH=$HOME/ze-loader/lib python run_resnet50.py --backend dpu
+Usage (needs only the NPU driver packages; see ../zenpu.py):
+  python run_resnet50.py --backend whole
+  python run_resnet50.py --backend dpu
 """
 import argparse
 import os
-import shutil
-import subprocess
 import sys
 import tempfile
 import time
@@ -21,24 +19,21 @@ import numpy as np
 import onnx
 import onnxruntime as ort
 
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))  # zenpu: the NPU through Level Zero
+import zenpu  # noqa: E402
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 MODEL = os.path.expanduser("~/models/resnet50_opset17.onnx")
 
 
 def run_whole(x, repeat):
-    import openvino as ov
-    tool = os.environ.get("OPENVINO_COMPILE_TOOL") or shutil.which("compile_tool")
-    if not tool:
-        raise SystemExit("compile_tool not found: set OPENVINO_COMPILE_TOOL")
     blob = os.path.join(tempfile.gettempdir(), "onnxsim_resnet50_whole.blob")
     t = time.time()
     if not os.path.exists(blob):
-        r = subprocess.run([tool, "-m", MODEL, "-d", "NPU", "-o", blob, "-ip", "FP32", "-op", "FP32"], capture_output=True, text=True)
-        if r.returncode != 0:
-            raise SystemExit("compile failed: " + r.stderr[-300:])
+        zenpu.compile_tool(MODEL, blob, "FP32", "FP32")
     t_compile = time.time() - t
-    req = ov.Core().import_model(open(blob, "rb").read(), "NPU").create_infer_request()
+    req = zenpu.Core().import_model(open(blob, "rb").read(), "NPU").create_infer_request()
     t = time.time()
     out = next(iter(req.infer({0: x}).values()))
     first = time.time() - t

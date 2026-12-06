@@ -81,8 +81,8 @@ Literal words in the 0x4020xxxx range do change between graphs, but not in any p
 
 ## Probe scripts
 
-The scripts in this directory are compile-only. They expect the following on the test machine: OpenVINO's `compile_tool`
-at `~/openvino_git/bin/intel64/Release/compile_tool`, the level-zero loader at `~/ze-loader/lib`, and the helper modules
+The scripts in this directory are compile-only. They were run with OpenVINO's `compile_tool` (compiler 8.5) and now compile
+through the NPU driver's compiler (`../zenpu.py`, 8.3), so their numbers may differ from the notes; they expect the helper modules
 `reloc.py` and `litdiff.py` in the home directory. Output goes under `~/npu-dpu/roadmap/`. `reloc.py` lists relocations;
 `litdiff.py` diffs literal words between two blobs. The sweeps (`cin_sweep.py`, `cout_sweep.py`, `k_sweep.py`,
 `pad_sweep.py`) each print the words that change along one parameter.

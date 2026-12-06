@@ -3,12 +3,13 @@ dpu_layers (same compile path, same cache idea, relu in the graph)."""
 import hashlib
 import os
 import tempfile
-import subprocess
-import shutil
 import numpy as np
 import onnx
 from onnx import helper, numpy_helper, TensorProto
 import dpu_layers as dpu  # noqa: E402
+import sys
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))  # zenpu: the NPU through Level Zero
+import zenpu  # noqa: E402
 
 _MODELS = {}
 _WORK = os.path.join(tempfile.gettempdir(), "onnxsim_dpu_relu")
@@ -31,10 +32,7 @@ def _compile(W, B, cin, cout, k, hin, pad, stride, relu):
     onnx_path = os.path.join(_WORK, name + ".onnx")
     blob_path = os.path.join(_WORK, name + ".blob")
     onnx.save(m, onnx_path)
-    tool = os.environ.get("OPENVINO_COMPILE_TOOL") or shutil.which("compile_tool")
-    r = subprocess.run([tool, "-m", onnx_path, "-d", "NPU", "-o", blob_path, "-ip", "FP16", "-op", "FP16"], capture_output=True, text=True)
-    if r.returncode != 0:
-        raise RuntimeError("compile_tool failed: " + r.stderr[-300:])
+    zenpu.compile_tool(onnx_path, blob_path, "FP16", "FP16")
     cm = dpu._core().import_model(open(blob_path, "rb").read(), "NPU")
     _MODELS[key] = (cm.create_infer_request(), (1, cout, hout, hout))
     return _MODELS[key]

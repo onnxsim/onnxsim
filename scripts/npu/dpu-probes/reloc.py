@@ -1,16 +1,15 @@
 """List the ELF relocations in a compiled NPU blob: for each rela.* section, the target section, the byte offset of the
 patched word, the referenced symbol, and the addend. Compiles a single 1x1 conv and a chained 1x1 conv (8->16->16)
-with OpenVINO compile_tool first. Run on H8."""
+with the NPU driver's compiler (../zenpu.py) first. Run on H8."""
 import os
 import struct
-import subprocess
 import sys
 import numpy as np
 import onnx
 from onnx import helper, numpy_helper, TensorProto
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))  # zenpu: the NPU through Level Zero
+import zenpu  # noqa: E402
 
-OV = os.path.expanduser("~/openvino_git/bin/intel64/Release")
-ENV = dict(os.environ, LD_LIBRARY_PATH=os.path.expanduser("~/ze-loader/lib") + ":" + OV)
 D = os.path.expanduser("~/npu-dpu/roadmap/reloc"); os.makedirs(D, exist_ok=True)
 
 
@@ -19,9 +18,7 @@ def compile_model(name, nodes, inits, inp, out):
     m = helper.make_model(g, opset_imports=[helper.make_opsetid("", 17)]); m.ir_version = 9
     p = os.path.join(D, name + ".onnx"); onnx.save(m, p)
     blob = p[:-5] + ".blob"
-    r = subprocess.run([os.path.join(OV, "compile_tool"), "-m", p, "-d", "NPU", "-o", blob, "-ip", "FP16", "-op", "FP16"],
-                       env=ENV, cwd=OV, capture_output=True, text=True)
-    assert r.returncode == 0, r.stderr[-300:]
+    zenpu.compile_tool(p, blob, "FP16", "FP16")
     return blob
 
 

@@ -1,7 +1,7 @@
 """Check int8_retarget.py: compare its blobs with the compiler's own for the same convs, then run them on the NPU against a
 numpy quantized reference (exact integer accumulation, requantization in double).
 
-Usage: NPU_COMPILER_SRC=... LD_LIBRARY_PATH=<level-zero loader>:<openvino bin> python int8_verify.py [--held-out | --third] [--options] [--no-device]
+Usage: NPU_COMPILER_SRC=... python int8_verify.py [--held-out | --third] [--options] [--no-device]
 Runs one inference at a time, under flock ~/cache/npu.lock, and stops at the first device error.
 """
 import os

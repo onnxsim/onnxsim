@@ -2,11 +2,10 @@
 compare with the compiler's blob for the same graph, and run both on the NPU: ours against a numpy quantized reference and bit
 for bit against the compiler's. Each inference holds ~/cache/npu.lock; the script stops at the first device error.
 
-Usage: NPU_COMPILER_SRC=... LD_LIBRARY_PATH=<level-zero loader>:<openvino bin> python nchain_verify.py [--held-out]
+Usage: NPU_COMPILER_SRC=... python nchain_verify.py [--held-out]
     [--options] [--no-device]
 """
 import os
-import subprocess
 import sys
 import tempfile
 
@@ -14,9 +13,11 @@ import chain_decode as C
 import int8_common as Q
 import nchain_retarget as R
 import numpy as np
-from check_field_names import OV
 from onnx import TensorProto, helper, numpy_helper, save
 from verify_retarget import OTHER_STRUCTURE, differing_sections
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))  # zenpu: the NPU through Level Zero
+import zenpu  # noqa: E402
 
 # (channels, kernels, relus of the template)
 CHAINS = [((64, 16, 16, 64), (1, 3, 1), (True, True, False)), ((16, 32, 16, 32), (3, 3, 3), (False, True, False)),
@@ -75,8 +76,7 @@ def compile_n(work, name, c, k, h, w, qs, strides, relus):
     path = os.path.join(work, name + ".onnx")
     save(model, path)
     blob = path[:-5] + ".blob"
-    subprocess.run([os.path.join(OV, "compile_tool"), "-m", path, "-d", "NPU", "-o", blob, "-ip", "U8", "-op", "U8"],
-                   check=True, capture_output=True, cwd=work)
+    zenpu.compile_tool(path, blob, "U8", "U8")
     return blob
 
 

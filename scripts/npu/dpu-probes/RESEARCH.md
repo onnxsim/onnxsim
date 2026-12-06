@@ -187,7 +187,8 @@ Most items below now have a register name (above); the behaviour behind them is 
 - `e2e_resnet50.py`: quantized ResNet50 end to end on real images.
 - `launch_slowdown.py`: NPU launch time against what the host did before it, with and without `NPU_TURBO`.
 
-All scripts assume the test machine layout: OpenVINO's `compile_tool` under `~/openvino_git/bin/intel64/Release`, the level-zero loader under `~/ze-loader/lib`, and `reloc.py` in the home directory. The device runs were done one at a time, because the NPU is shared.
+All scripts compile and run through the NPU driver alone (`../zenpu.py`, see "Without OpenVINO" at the end); the older
+probes also expect `reloc.py` in the home directory. The device runs were done one at a time, because the NPU is shared.
 
 The sections below (add, two-conv chains, large convs, int8) were developed side by side on 2026-12-05. The device numbers
 in them are from one later rerun with the final scripts, one suite at a time, with unmodified compiler blobs checked
@@ -1114,3 +1115,36 @@ the one-chunk template is compiled once per (K, c).
 
 Not done: layers of more than 32 tasks (PLaMo's gate/up, 129 tasks, needs the second descriptor region and refills) and
 the K split the compiler uses for the down projection (10240 -> 2560).
+
+## Without OpenVINO (driver compiler 8.3, `../zenpu.py`)
+
+Everything here used to compile templates with `compile_tool` of a local OpenVINO build (its bundled compiler is 8.5) and
+run blobs through OpenVINO. Both now go through the NPU's Level Zero driver alone: `../ov_ir.py` writes the OpenVINO IR
+from ONNX as OpenVINO's frontend would (with `-ip`/`-op` U8 as a Convert next to each argument), the driver's own compiler
+(`intel-driver-compiler-npu`, 8.3) builds it, and `../zenpu.py` loads and runs the blobs. For one int8 residual block the
+blob equals what OpenVINO makes with the same compiler except for 11 bytes near the header. Blobs straight from the driver
+have no OpenVINO footer ("OVNPU"); `blob_sched.Elf` keeps one when it is there and writes none otherwise.
+
+Every suite rerun on the device with 8.3 templates and references (controls before and after each, no device errors):
+
+| suite | result |
+|---|---|
+| `check_field_names.py` | 67 fields matched, the 3 expected mismatches |
+| `block_verify`, `nchain_verify`, `int8_chain_verify`, `chain_verify`, `add_verify`, `cap_verify`, `int8_verify` | all cases pass, as before |
+| `blob_sched_linear_verify.py` (default, `--held-out`) | 12 of 12, 6 of 6 bit-equal to the compiler's blob |
+| `blob_sched_verify.py` (default, `--held-out`) | 11 of 12, 11 of 12 bit-equal (one-block 128-32-32-128 differs in 18 of 98304 elements) |
+| `blob_sched_run_verify.py` (default, `--held-out`) | 9 of 10 (2 refused, as with 8.5), 7 of 8 bit-equal; one case differs in 1 of 32768 elements |
+| `blob_sched_mlp_verify.py` (default, `--held-out`) | 9 of 10, 5 of 6 bit-equal |
+
+Two things changed from 8.5:
+
+- **Rounding of a conv's requantization scale before an Add.** Where ours differs, the DPU descriptors are equal except
+  for placement; the constants differ in the order of the weight tables (8.3 puts the last conv's first) and, for the conv
+  that feeds the Add, in the fp32 multiplier of about one channel in eight, by exactly one ulp either way. Our expression
+  (`int8_retarget.channel_records`, fitted to 8.5) still matches 8.3 for the other convs. No single rescaling, operation
+  order or fp32/fp64 mix tried reproduces 8.3's values for all channels, so it is not refitted yet. The effect is one
+  step in a few output elements; ours is as close to numpy as the compiler's blob.
+- **8.3 pads some outputs.** A [1, 4, 2560] uint8 output is a 12640-byte buffer in its blob, 10240 in ours. The tensor
+  descriptions (MetadataSection, symbol sizes) are equal, and `io_differences` now allows our I/O buffer to be smaller
+  than the compiler's but not larger (a too-small description, the hang of the first downsample blob, is still caught
+  by the metadata comparison).

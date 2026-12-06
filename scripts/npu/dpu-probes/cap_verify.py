@@ -3,7 +3,7 @@ and int8 (int8_retarget.py) single convs, in order of increasing memory use. Eac
 the same conv and run on the NPU against numpy; int8 outputs are also compared bit for bit with the compiler's. Stops at the
 first device error.
 
-Usage: NPU_COMPILER_SRC=... LD_LIBRARY_PATH=<level-zero loader>:<openvino bin> python cap_verify.py [--held-out] [--no-device]
+Usage: NPU_COMPILER_SRC=... python cap_verify.py [--held-out] [--no-device]
 """
 import os
 import subprocess

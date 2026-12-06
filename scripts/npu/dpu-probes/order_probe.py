@@ -2,16 +2,15 @@
 Order A: main chain first. Order B: side branch first. Lists literal, non-relocated words that differ between A and B.
 Compile only. Run on H8 after reloc.py and litdiff.py."""
 import os
-import subprocess
 import sys
 import numpy as np
 import onnx
 from onnx import helper, numpy_helper, TensorProto
 sys.path.insert(0, os.path.expanduser("~"))
 import litdiff as L
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))  # zenpu: the NPU through Level Zero
+import zenpu  # noqa: E402
 
-OV = os.path.expanduser("~/openvino_git/bin/intel64/Release")
-ENV = dict(os.environ, LD_LIBRARY_PATH=os.path.expanduser("~/ze-loader/lib") + ":" + OV)
 D = os.path.expanduser("~/npu-dpu/roadmap/order"); os.makedirs(D, exist_ok=True)
 C = 16
 
@@ -34,9 +33,7 @@ def compile_order(name, side_first):
     m = helper.make_model(g, opset_imports=[helper.make_opsetid("", 17)]); m.ir_version = 9
     p = os.path.join(D, name + ".onnx"); onnx.save(m, p)
     blob = p[:-5] + ".blob"
-    r = subprocess.run([os.path.join(OV, "compile_tool"), "-m", p, "-d", "NPU", "-o", blob, "-ip", "FP16", "-op", "FP16"],
-                       env=ENV, cwd=OV, capture_output=True, text=True)
-    assert r.returncode == 0, r.stderr[-300:]
+    zenpu.compile_tool(p, blob, "FP16", "FP16")
     return blob
 
 

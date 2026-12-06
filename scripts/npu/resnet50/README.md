@@ -26,14 +26,12 @@ a minute per image.
 ## Conv and Gemm on the DPU (`mixed_resnet50_dpu.py`)
 
 `mixed_resnet50_dpu.py` runs the same walk with Conv and Gemm on the NPU's DPU (the fixed-function convolution engine)
-instead of SHAVE. `dpu_layers.py` compiles each layer with its real weights through OpenVINO's `compile_tool` (one blob
-per layer, about 0.1 s to compile), imports the blob in-process, and runs one launch per layer. Bias is added on the host.
+instead of SHAVE. `dpu_layers.py` compiles each layer with its real weights through the NPU driver's compiler (`../zenpu.py`;
+one blob per layer, about 0.1 s to compile), loads the blob in-process, and runs one launch per layer. Bias is added on the host.
 Compiled models are cached in memory by weight hash, so each layer compiles once per process.
 
 ```sh
-OPENVINO_COMPILE_TOOL=/path/to/openvino/bin/intel64/Release/compile_tool \
-LD_LIBRARY_PATH=$HOME/ze-loader/lib \
-python mixed_resnet50_dpu.py
+python mixed_resnet50_dpu.py   # the NPU driver packages only, no OpenVINO
 ```
 
 On the test machine (Intel NPU 5020, OpenVINO 2026.4) all 23 ResNet50 conv shapes and the classifier Gemm match a float32
@@ -49,7 +47,7 @@ was dropped in favour of compiling each layer.
 - The Relu, Add, MaxPool, GlobalAveragePool and Gemm blobs under `~/npu-tinygrad/blobs` and `~/add-build-*`,
   `~/max-build-*`, `~/mul-build-*`: built with the same pipeline (carrier compile, MLIR template, `build.sh`).
   Those paths are hardcoded; a clean rebuild script is not part of this PR yet.
-- Level-zero loader on `LD_LIBRARY_PATH`; OpenVINO's Python package (in-process launches).
+- The NPU driver packages (Level Zero; in-process launches through `../zenpu.py`). No OpenVINO.
 
 ## Known limits
 

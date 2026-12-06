@@ -4,19 +4,20 @@ the NPU output with a numpy prediction made from the field names alone. The uned
 The two cases with a top pad of 2 miss in output row 0 only. The compiler itself does not use pad_count_up = 2 for this
 3x3 kernel: compiled with a top pad of 2 it keeps the count at 1 and makes the conv input one row taller instead.
 
-Usage: NPU_COMPILER_SRC=... LD_LIBRARY_PATH=<level-zero loader>:<openvino bin> python verify_fields_device.py
-Needs compile_tool and infer_tool from an OpenVINO build (OPENVINO_BIN, default ~/openvino_git/bin/intel64/Release),
-numpy and onnx. Runs on the NPU, one inference at a time.
+Usage: NPU_COMPILER_SRC=... python verify_fields_device.py
+Needs the NPU driver (../zenpu.py), numpy and onnx. Runs on the NPU, one inference at a time.
 """
 import os
-import subprocess
 import tempfile
 
 import decode_dpu as D
 import numpy as np
 from onnx import TensorProto, helper, numpy_helper, save
+import sys
 
-OV = os.environ.get("OPENVINO_BIN") or os.path.expanduser("~/openvino_git/bin/intel64/Release")
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))  # zenpu: the NPU through Level Zero
+import zenpu  # noqa: E402
+
 CIN, COUT, HW = 16, 32, 16
 
 
@@ -67,8 +68,7 @@ def main():
     model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 17)])
     model.ir_version = 9
     save(model, os.path.join(work, "t.onnx"))
-    subprocess.run([os.path.join(OV, "compile_tool"), "-m", os.path.join(work, "t.onnx"), "-d", "NPU", "-o",
-                    os.path.join(work, "t.blob"), "-ip", "FP16", "-op", "FP16"], check=True, capture_output=True, cwd=work)
+    zenpu.compile_tool(os.path.join(work, "t.onnx"), os.path.join(work, "t.blob"), "FP16", "FP16")
     template = open(os.path.join(work, "t.blob"), "rb").read()
     dec = D.decode(os.path.join(work, "t.blob"), layouts)
     entry = next(i for (s, i), v in dec.items() if s.startswith("task.dpu.invariant") and v["kernel_pad_cfg.kernel_x"] == 3)
@@ -76,13 +76,8 @@ def main():
                    if s.startswith("task.dpu.variant") and v["invariant_index_.invariant_index_"] == entry)
 
     def infer(blob):
-        out = tempfile.mkdtemp(dir=work)
-        open(os.path.join(work, "p.blob"), "wb").write(blob)
-        r = subprocess.run([os.path.join(OV, "infer_tool"), "-m", os.path.join(work, "p.blob"), "-d", "NPU", "-i",
-                            os.path.join(work, "in.bin"), "-o", out], capture_output=True, text=True, timeout=120, cwd=work)
-        if r.returncode != 0 or not os.listdir(out):
-            return None
-        return np.fromfile(os.path.join(out, os.listdir(out)[0]), np.float16).astype(np.float64).reshape(COUT, HW, HW)
+        out = zenpu.infer_files(blob, [os.path.join(work, "in.bin")])
+        return None if out is None else out.astype(np.float64).reshape(COUT, HW, HW)
 
     xd, wd = x[0].astype(np.float64), w.astype(np.float64)
     plain = conv(xd, wd, (1, 1, 1, 1))

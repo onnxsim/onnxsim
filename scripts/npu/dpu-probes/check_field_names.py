@@ -1,20 +1,22 @@
 """Compile-only check that the named DPU descriptor fields hold what the conv's shape says they should.
 
-Usage: NPU_COMPILER_SRC=... LD_LIBRARY_PATH=<level-zero loader>:<openvino bin> python check_field_names.py
-Needs compile_tool (OPENVINO_BIN, default ~/openvino_git/bin/intel64/Release), numpy and onnx. Does not run on the NPU.
+Usage: NPU_COMPILER_SRC=... python check_field_names.py
+Needs the NPU driver's compiler (../zenpu.py), numpy and onnx. Does not run on the NPU.
 
 One case, the 1x1 conv with stride 2 and 200 input channels, is expected to mismatch: the compiler rewrites it, halving the
 input width and doubling the channels.
 """
 import os
-import subprocess
 import tempfile
 
 import decode_dpu as D
 import numpy as np
 from onnx import TensorProto, helper, numpy_helper, save
+import sys
 
-OV = os.environ.get("OPENVINO_BIN") or os.path.expanduser("~/openvino_git/bin/intel64/Release")
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))  # zenpu: the NPU through Level Zero
+import zenpu  # noqa: E402
+
 CASES = [  # cin, cout, h, w, kernel h, kernel w, pads (top, left, bottom, right), strides (y, x)
     (8, 24, 18, 26, 3, 3, (1, 1, 1, 1), (1, 1)),
     (24, 40, 30, 14, 5, 5, (2, 2, 2, 2), (2, 2)),
@@ -55,8 +57,7 @@ def compile_conv(work, name, cin, cout, h, w, kh, kw, pads, strides, weights=Non
     path = os.path.join(work, name + ".onnx")
     save(model, path)
     blob = path[:-5] + ".blob"
-    subprocess.run([os.path.join(OV, "compile_tool"), "-m", path, "-d", "NPU", "-o", blob, "-ip", "FP16", "-op", "FP16"],
-                   check=True, capture_output=True, cwd=work)
+    zenpu.compile_tool(path, blob, "FP16", "FP16")
     return blob, ho, wo
 
 

@@ -5,12 +5,11 @@ as many tasks, every DPU field that is not about placement or ordering must equa
 transfers must equal the compiler's in every field but addresses, barriers and links. A health run is the caller's
 business. Each inference holds ~/cache/npu.lock; stops at the first device error.
 
-Usage: NPU_COMPILER_SRC=... LD_LIBRARY_PATH=<level-zero loader>:<openvino bin> python blob_sched_linear_verify.py
+Usage: NPU_COMPILER_SRC=... python blob_sched_linear_verify.py
     [--held-out] [--no-device] [--cases N...]
 """
 import argparse
 import os
-import subprocess
 import sys
 import tempfile
 
@@ -23,8 +22,10 @@ import chain_decode as C
 import int8_common as Q
 import linear_block as LB
 import numpy as np
-from check_field_names import OV
 from onnx import TensorProto, helper, numpy_helper, save
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))  # zenpu: the NPU through Level Zero
+import zenpu  # noqa: E402
 
 TEMPLATE_TOKENS = 4
 # (tokens, input size, output size): PLaMo 3's o (3072 -> 2560) and qkv (2560 -> 4096) projections among them
@@ -63,8 +64,7 @@ def compile_linear(work, name, S, q):
     path = os.path.join(work, name + ".onnx")
     save(model, path)
     blob = path[:-5] + ".blob"
-    subprocess.run([os.path.join(OV, "compile_tool"), "-m", path, "-d", "NPU", "-o", blob, "-ip", "U8", "-op", "U8"],
-                   check=True, capture_output=True, cwd=work)
+    zenpu.compile_tool(path, blob, "U8", "U8")
     return blob
 
 

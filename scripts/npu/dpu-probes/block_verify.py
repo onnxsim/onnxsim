@@ -3,11 +3,10 @@ compare with the compiler's blob for the same graph, and run on the NPU against 
 the compiler's. Where the compiler's blob also has five tasks, every DPU field that is not about placement or ordering must
 equal the compiler's or the blob is not run. Each inference holds ~/cache/npu.lock; stops at the first device error.
 
-Usage: NPU_COMPILER_SRC=... LD_LIBRARY_PATH=<level-zero loader>:<openvino bin> python block_verify.py [--held-out]
+Usage: NPU_COMPILER_SRC=... python block_verify.py [--held-out]
     [--options] [--no-device]
 """
 import os
-import subprocess
 import sys
 import tempfile
 
@@ -16,9 +15,11 @@ import chain_decode as C
 import int8_common as Q
 import nchain_verify as V
 import numpy as np
-from check_field_names import OV
 from onnx import TensorProto, helper, numpy_helper, save
 from verify_retarget import OTHER_STRUCTURE, differing_sections
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))  # zenpu: the NPU through Level Zero
+import zenpu  # noqa: E402
 
 KERNELS = (1, 3, 1)
 BLOCKS = [(64, 16, 16, 64), (32, 16, 32, 32), (128, 32, 32, 128), (256, 64, 64, 256)]
@@ -103,8 +104,7 @@ def compile_run(work, name, h, w, specs):
     path = os.path.join(work, name + ".onnx")
     save(model, path)
     blob = path[:-5] + ".blob"
-    subprocess.run([os.path.join(OV, "compile_tool"), "-m", path, "-d", "NPU", "-o", blob, "-ip", "U8", "-op", "U8"],
-                   check=True, capture_output=True, cwd=work)
+    zenpu.compile_tool(path, blob, "U8", "U8")
     return blob
 
 

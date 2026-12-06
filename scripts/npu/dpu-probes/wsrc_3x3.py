@@ -4,15 +4,14 @@ output[c] = W[c + S/16 + S/160] (3x3, zero padding) + bias[c + S/16]. Tested for
 S = 32 as a falsification (the row shift is fractional there, so the prediction should not hold). Run on H8."""
 import os
 import struct
-import subprocess
 import sys
 import numpy as np
 from onnx import helper, numpy_helper, TensorProto
 sys.path.insert(0, os.path.expanduser("~"))
 import reloc as R
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))  # zenpu: the NPU through Level Zero
+import zenpu  # noqa: E402
 
-OV = os.path.expanduser("~/openvino_git/bin/intel64/Release")
-ENV = dict(os.environ, LD_LIBRARY_PATH=os.path.expanduser("~/ze-loader/lib") + ":" + OV)
 D = os.path.expanduser("~/npu-dpu/roadmap/wsrc_3x3"); os.makedirs(D, exist_ok=True)
 C, K, HW = 8, 32, 16
 inp = helper.make_tensor_value_info("x", TensorProto.FLOAT16, [1, C, HW, HW])
@@ -46,18 +45,10 @@ def ref_row(r, b):
 
 
 def infer(buf):
-    p = os.path.join(D, "p.blob"); open(p, "wb").write(bytes(buf))
-    od = os.path.join(D, "out"); os.makedirs(od, exist_ok=True)
-    for f in os.listdir(od):
-        os.remove(os.path.join(od, f))
-    try:
-        r = subprocess.run([os.path.join(OV, "infer_tool"), "-m", p, "-d", "NPU", "-i", os.path.join(D, "in.bin"), "-o", od],
-                           env=ENV, cwd=OV, capture_output=True, text=True, timeout=120)
-    except subprocess.TimeoutExpired:
+    out = zenpu.infer_files(buf, [os.path.join(D, "in.bin")])
+    if out is None:
         return None
-    if r.returncode != 0 or not os.listdir(od):
-        return None
-    return np.fromfile(os.path.join(od, os.listdir(od)[0]), dtype=np.float16).astype(np.float64).reshape(K, HW * HW)
+    return out.astype(np.float64).reshape(K, HW * HW)
 
 
 for S in (160, 320, 32):
