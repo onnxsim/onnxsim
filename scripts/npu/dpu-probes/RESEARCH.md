@@ -1434,6 +1434,24 @@ interleaved medians):
 | 4 | 8192 | 128 + 40 | 0.00078 | 0.00083 | 1.523 | 1.479 |
 | 16 | 8192 | 128 + 40 | 0.00122 | 0.00108 | 1.547 | 1.519 |
 
-Within 2-8 % of the compiler's time. PLaMo 3's own MLP (F = 10240) needs the down layer's K split in a program too
-(`linear_split()`'s partial sums and their add), and its on-chip budget at 16 tokens (gate|up alone 640 KB).
-`mlp_bisect.py` builds the program up stage by stage, one variant a process.
+Within 2-8 % of the compiler's time. `mlp_bisect.py` builds the program up stage by stage, one variant a process.
+
+**PLaMo 3's own MLP (F = 10240)**: its down layer has K = 10240, past the 8192 a task takes. `linear_split()`'s K split
+is for uint8 layers (its add quantizes); in a program the split is simpler done by hand. gate/up writes each of the gates
+and the ups as two packed halves of 5120 columns, SwiGLU runs over them in place (the kernels are elementwise, so the
+halves change only gate/up's output addresses), two ordinary fp16 layers of K = 5120 write partial sums p0 and p1 on chip,
+and one DPU task adds them (`Program.add()`, then `Program.store()` writes the sum out). The add is the compiler's own
+fp16 Add of [S, 2560] (`AddTask`; every fp16 Add form tried, 1-D, broadcast, odd sizes, it puts on the DPU): one
+elementwise task whose first input is act_offset1..3 and tensor_start, the second weight_start (the weight port), the
+output odu_ac_base; only those move. A task without weights takes one barrier like any other; weight loads and the
+double buffers count the weighted tasks only. On chip at 16 tokens: x, xn, gate|up (640 KB), p0, p1, y and two weight
+buffers of 410 KB, 1.97 MB of 2.03.
+
+| tokens | DPU tasks | ours | compiler's | ms, ours | compiler's |
+|---|---|---|---|---|---|
+| 4 | 128 + 2 x 32 + add | 0.00074 | 0.00092 | 1.824 | 1.813 |
+| 16 | 128 + 2 x 32 + add | 0.00154 | 0.00125 | 1.866 | 1.856 |
+
+PLaMo 3's MLP block comes out of our scheduler at the compiler's speed. What a whole decoder layer still needs: the
+attention half (qkv written head-major for RoPE, q/k norm, the attention products on the DPU, Softmax), and the residual
+adds (`Program.add()`).

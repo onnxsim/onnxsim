@@ -134,12 +134,18 @@ def test_layer_program_barriers():
     # barrier the one before signals; a layer's last output takes one barrier more (5 and 10, the final one)
     import layer_program as LP
 
-    b0, stages, tasks, nbar, late = LP.plan(
+    b0, stages, tasks, nbar, late, store = LP.plan(
         [("shave", 0), ("linear", 3), ("shave", 1), ("shave", 2), ("linear", 2)]
     )
-    assert b0 == 0 and nbar == 11
+    assert b0 == 0 and nbar == 11 and store is None
     assert stages == {0: (0, 1), 1: (5, 6), 2: (6, 7)}
     assert tasks == [(1, 2), (2, 3), (3, 4), (7, 8), (8, 9)]
     assert late == {1}  # Swish starts on its own doorbell; the product follows it
     # a program starting with a layer: its input signals barrier 1, as blob_sched.linear() has it
     assert LP.plan([("linear", 2)])[:4] == (1, {}, [(1, 2), (2, 3)], 5)
+    # K split by hand: two layers, an elementwise add (no output transfer of its own), then the store (final)
+    b0, _, tasks, nbar, _, store = LP.plan(
+        [("linear", 2), ("linear", 1), ("eltwise", 1), ("store", 0)]
+    )
+    assert tasks == [(1, 2), (2, 3), (4, 5), (6, 7)]
+    assert store == (7, 8) and nbar == 9
