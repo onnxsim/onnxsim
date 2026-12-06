@@ -1455,3 +1455,42 @@ buffers of 410 KB, 1.97 MB of 2.03.
 PLaMo 3's MLP block comes out of our scheduler at the compiler's speed. What a whole decoder layer still needs: the
 attention half (qkv written head-major for RoPE, q/k norm, the attention products on the DPU, Softmax), and the residual
 adds (`Program.add()`).
+
+### Attention's core: products of two activations through a weight table (`layer_program.TableTask`, `attn_verify.py`)
+
+PLaMo 3 has 24 query heads in 4 groups (one key/value head each), head size 128. The compiler builds q x k^T
+(MatMul(q [4, R, 128], Transpose(k [4, C, 128])), fp16) as one 1x1 conv task per KV head: the input is the group's
+queries (R = 6 heads x S tokens rows of 128), the output channels the C cache positions, and the weights are k's rows
+where they lie on chip, reached through a weight table: C records of 16 bytes (the row's on-chip address, 0xffffff, a
+scale and a bias as fp32), loaded from the constant buffer. Nothing else moves k. Its task takes the scale and bias from
+its own registers (`ppe_fp_scale_override`, 1.0 and 0; the records hold 1.0 and 0.0), and a Mul by 1 / sqrt(hd) or an Add
+of a mask in the graph become tasks of their own. p x v the compiler builds the same way after one DPU task that
+transposes v (workload operation 2).
+
+`TableTask` takes the compiler's task of one such product (any shape: q x k^T and p x v are two templates) and moves its
+input (act_offset0..3), table (weight_start) and output (odu_ac_base); our tasks clear the override, so every output
+channel takes its record's scale and bias as the fp16 linear layers' weight records do. That puts attention's scale and
+a mask in the table: the records of q x k^T carry 1 / sqrt(hd) and a bias of 0 or -inf per cache position (an unused
+slot, or one outside the sliding window, is the same for every row), and Softmax needs nothing else. v is kept
+transposed ([hd, C] a head), so p x v reads its rows through a table too and needs no transpose task. A program holds
+4 q x k^T tasks, Softmax (two SHAVE calls of half the rows each), 4 p x v tasks.
+
+**Device** (max error against numpy, the compiler's blob of the same graph with the mask as an input, interleaved
+medians; our input is q, k and v^T of each head packed in one tensor):
+
+| tokens | cache | masked | ours | compiler's | ms, ours | compiler's |
+|---|---|---|---|---|---|---|
+| 1 | 128 | 0 | 0.0004 | 0.0003 | 0.137 | 0.164 |
+| 1 | 128 | 32 (-inf) | 0.0004 | 0.0004 | 0.139 | 0.173 |
+| 4 | 128 | 0 | 0.0006 | 0.0006 | 0.138 | 0.173 |
+| 4 | 128 | 32 (-inf) | 0.0005 | 0.0005 | 0.139 | 0.164 |
+| 16 | 256 | 0 | 0.0008 | 0.0007 | 0.196 | 0.201 |
+| 16 | 256 | 64 (-inf) | 0.0007 | 0.0009 | 0.186 | 0.194 |
+
+(-30000 as the mask gives the same.) With the override kept, the records' bias is ignored: the masked runs were 0.34 to
+0.58 off. A per-position bias is the same for every row: a decode step's mask. Causality inside a block of several new
+tokens differs by row and still needs an elementwise add (`Program.add()`) before Softmax.
+
+Not done yet: caches longer than on-chip memory holds (4 heads of k and v^T at C = 2048 are 4 MB; their rows have to be
+streamed like weights, table records pointing into the buffer each head's rows are loaded to), and appending a step's
+k and v to the caches (v^T takes a column per token).
