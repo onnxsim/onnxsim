@@ -371,9 +371,9 @@ def to_ir(model, input_precision=None, output_precision=None):
         elif op in UNARY:
             emit(node, UNARY[op], "opset1", {}, [value(ins[0])])
         elif op == "Neg":
-            rank = len(shapes[ins[0]][0])
-            emit(node, "Multiply", "opset1", dict(auto_broadcast="numpy"),
-                 [value(ins[0]), const(np.full([1] * rank, -1, np.float32))])
+            xshape, xtype = shapes[ins[0]]
+            emit(node, "Multiply", "opset1", dict(auto_broadcast="numpy"),  # -1 of the input's type (fp16 for fp16)
+                 [value(ins[0]), const(np.full([1] * len(xshape), -1, TYPES[xtype][2]))])
         elif op == "MatMul":
             flags, srcs = [], []
             for n in ins:
