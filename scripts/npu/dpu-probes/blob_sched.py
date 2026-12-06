@@ -124,6 +124,12 @@ class Elf:
         struct.pack_into("<H", head, 0x3C, len(self.headers))
         self.head = bytes(head)
 
+    def symbol_name(self, index, table="symtab"):
+        """The name of the section symbol `index` of `table` stands for."""
+        entries = self.section(table)
+        shndx = struct.unpack_from("<H", entries, 24 * index + 6)[0]
+        return next(n for n, i in self.index.items() if i == shndx)
+
     def symbol(self, table, section):
         """Index of the symbol of `section` in symbol table `table`."""
         entries = self.section(table)
@@ -589,12 +595,15 @@ def make_entry(proto, fifo=False, width=None, src=None, dst=None, wait=None, pos
     return d, wait, post, relocs
 
 
-def finish(elf, regs, lists, ntasks, nbar, constant, invariants, variants, end, pushes=None):
+def finish(elf, regs, lists, ntasks, nbar, constant, invariants, variants, end, pushes=None, table_at=TILE_FIFO_BARRIERS,
+           others=()):
     """Write the DMA lists (entries from entry()), their relocations, the barrier counts and tables, the descriptors and
     the sizes into `elf`; return the blob. DPU task i waits for barrier 1 + i and posts 2 + i; the last barrier is the
     final one. An entry may carry a fifth item, whether it is ordered (waits for the transfers before it in its list);
     otherwise the head of each list and the DPU FIFO write are, as the compiler has them. `pushes` {(round, half): offset
-    in the constant buffer} holds the table words of barriers 64 and up, pushed into the barrier FIFO by the program."""
+    in the constant buffer} holds the table words of barriers 64 and up, pushed into the barrier FIFO by the program.
+    `table_at` is where the first barrier table sits in the constant buffer; `others` are the (wait, signal) barriers of
+    tasks that are neither DPU tasks nor transfers (SHAVE invocations)."""
     final = nbar - 1
     for section, entries in lists.items():
         data, relocs = bytearray(), {}
@@ -631,6 +640,11 @@ def finish(elf, regs, lists, ntasks, nbar, constant, invariants, variants, end, 
     for task in range(ntasks):
         consumers[1 + task] += 1
         producers[2 + task] += 1
+    for wait, post in others:
+        if wait is not None:
+            consumers[wait] += 1
+        if post is not None:
+            producers[post] += 1
     managed = bytearray()
     for b in range(nbar):
         following = b + PHYSICAL_BARRIERS if b + PHYSICAL_BARRIERS < nbar else 0xFFFFFFFF
@@ -640,7 +654,7 @@ def finish(elf, regs, lists, ntasks, nbar, constant, invariants, variants, end, 
         if b == final:  # the host waits for it
             word = (producers[b] | FINAL_FLAG) | (consumers[b] + 1) << 16
         if slot < SLOTS:
-            struct.pack_into("<I", constant, TILE_FIFO_BARRIERS + 4 * (SLOTS * physical + slot), word)
+            struct.pack_into("<I", constant, table_at + 4 * (SLOTS * physical + slot), word)
         else:  # in the block pushed for its round and half of the physical barriers
             half = physical // 8
             at = pushes[(b // (PHYSICAL_BARRIERS * SLOTS), half)]
@@ -648,8 +662,9 @@ def finish(elf, regs, lists, ntasks, nbar, constant, invariants, variants, end, 
 
     elf.set("buffer.Constant.0.constant", constant)
     elf.set("program.managedBarrier", managed)
-    elf.set(INV + ".0.0", invariants)
-    elf.set(VAR + ".0.0", variants)
+    if INV + ".0.0" in elf.index:  # a program of SHAVE tasks only has no DPU descriptors
+        elf.set(INV + ".0.0", invariants)
+        elf.set(VAR + ".0.0", variants)
     mapped = elf.section("program.mapped_inference")
     struct.pack_into("<I", mapped, 4, final)
     struct.pack_into("<I", mapped, 0x50, nbar)

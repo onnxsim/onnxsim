@@ -1276,5 +1276,38 @@ and output transfers, the on-chip size and the graph's input and output descript
 compiler's Swish on [1, 4, 2560], our blobs for 4 x 2560, 8 x 2560, 2 x 4096, 16 x 4096 and 16 x 10240 give the same
 bytes as the compiler's own blob of each size on the device (and numpy within 0.0058).
 
-Next: a SHAVE program builder like the DPU scheduler's (our own tiling: any number of invocations per unit, their
-barriers, descriptor loads and doorbells), then SHAVE and DPU tasks in one program.
+### Our own SHAVE programs (`TokenKernel.program()`, `shave_program_verify.py`)
+
+`TokenKernel` reads one invocation of a one-kernel blob (a kernel whose tensors are [H, tokens] or one row [H, 1]); its
+`program()` builds the whole program for [S, H] in tiles of our choosing: one argument block per tile (per-token tensors
+at the tile's tokens, rows shared), one range and one invocation per tile, the tiles alternating between the two units,
+each unit's ranges and invocations right-aligned where the template's end, chained by `next_aki_wl_addr`, `invo_index`
+and `kernel_range_index` counting from 0, the doorbell words (first invocation's address >> 5) at 0 and 0x40 of the
+constant buffer and the barrier table after them (0x80). Transfers on two lists only: the table, the ranges and
+invocations, the start, the doorbells, the input and the row tensors (from the constant buffer) on list 0.0, the output
+on list 0.1; work items for those two, and `mapped_inference`'s work item counts and engine masks to match. Barriers: 0
+start, 1 loads, 2 every invocation (each waits for 1), 3 the output (final). `blob_sched.finish()` writes the lists and
+counts (it now takes the table's offset and the barrier uses of SHAVE invocations, and allows a blob without DPU tasks).
+
+Two things that cost a debugging round each:
+
+- Relocations of the argument block's pointers are type 4 (a 32-bit write); written as type 0 (64-bit, as the transfers'
+  addresses are) each one overwrote the strides pointer after it, and every invocation ran on nothing: the output was
+  all zeros, with no error. Found by moving section groups from our blob into the compiler's one by one.
+- After a failed launch (`0x7ffffffe`) every later launch in the same process fails; each variant of a bisection needs
+  its own process. The device itself stayed healthy.
+- With a gain that is not constant, the compiler does RMSNorm partly on the DPU: a template must be a blob of the kernel
+  alone (`TokenKernel` refuses one with DPU tasks).
+
+**Device** (RMSNorm on fp16 [1, S, 2560], a random gain; the compiler's blob of the same graph):
+
+| S | tokens per invocation | invocations | ours, max error | compiler's | bit-equal | ours, ms | compiler's, ms |
+|---|---|---|---|---|---|---|---|
+| 4 | 2 | 2 | 0.0044 | 0.0044 | yes | 0.077 | 0.084 |
+| 4 | 1 | 4 | 0.0027 | 0.0027 | yes | 0.083 | 0.084 |
+| 16 | 1 | 16 | 0.0037 | 0.0037 | yes | 0.103 | 0.100 |
+| 16 | 2 | 8 | 0.0039 | 0.0039 | yes | 0.095 | 0.099 |
+| 16 | 4 | 4 | 0.0045 | 0.0045 | yes | 0.092 | 0.100 |
+| 32 | 2 | 16 | 0.0041 | 0.0041 | no (the compiler tiles it otherwise) | 0.119 | 0.121 |
+
+Next: SHAVE and DPU tasks in one program.
