@@ -581,7 +581,10 @@ def test_openvino_backend_matches_onnxruntime(monkeypatch, inplace, lift_constan
         monkeypatch.setattr(pocketrl, "_LARGE_TENSOR_BYTES", 0)
     ov_trainer, ov_logs = train(backend="openvino", device="CPU", inplace_state=inplace)
     if lift_constants:
+        # The rollout/calibration forward binds the shared lm_head buffer;
+        # the step model compiles lm_head (a MatMul weight) in as a constant.
         assert "lm_head" in ov_trainer.state._consts
+        assert "lm_head" not in ov_trainer.state._step_consts
     np.testing.assert_allclose(ov_logs, ort_logs, rtol=1e-5)
     for name in ort_trainer.state.keys():
         np.testing.assert_allclose(
@@ -662,3 +665,24 @@ def test_fold_transposed_matmuls():
     after = ort.InferenceSession(model.SerializeToString()).run(None, feeds)
     for x, y in zip(before, after):
         np.testing.assert_allclose(x, y, rtol=1e-6, atol=1e-6)
+
+
+def test_keep_matmul_weights_constant():
+    shell = parser.parse_model(
+        """
+        <ir_version: 8, opset_import: ["" : 17]>
+        g (float[3, 4] x, float[4, 5] w, int64[3] ids, float[7, 4] table)
+            => (float[3, 5] y, float[3, 4] e) {
+            y = MatMul (x, w)
+            e = Gather (table, ids)
+        }
+        """
+    )
+    consts = [
+        numpy_helper.from_array(np.ones((4, 5), np.float32), "w"),
+        numpy_helper.from_array(np.ones((7, 4), np.float32), "table"),
+    ]
+    # The MatMul weight becomes a constant; the Gather table stays shared.
+    assert pocketrl._keep_matmul_weights_constant(shell, consts) == ["table"]
+    assert {i.name for i in shell.graph.input} == {"x", "ids", "table"}
+    assert [t.name for t in shell.graph.initializer] == ["w"]

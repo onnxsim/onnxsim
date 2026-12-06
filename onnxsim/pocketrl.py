@@ -1345,6 +1345,30 @@ def _inplace_hazards(
     return hazards
 
 
+def _keep_matmul_weights_constant(
+    shell: onnx.ModelProto, consts: Sequence[onnx.TensorProto]
+) -> List[str]:
+    """In ``shell`` (a skeleton, where ``consts`` are graph inputs), turns
+    each of ``consts`` that some ``MatMul`` reads as its weight (input 1)
+    back into an initializer, in place. Returns the names still read as
+    inputs (shared with the forward model).
+
+    OpenVINO's GPU plugin lowers a MatMul whose weight is a runtime input to
+    a FullyConnected that repacks the weight on every run. For Qwen2.5-0.5B's
+    ``lm_head`` that took 0.25 s per update on its reference permute kernel.
+    Compiled in as a constant, the weight is repacked once: about 0.8 GB more
+    device memory, 0.44 s instead of 0.70 s per update on the B60. Other
+    large constants (the embedding table read by ``Gather``) stay shared."""
+    weights = {n.input[1] for n in shell.graph.node if n.op_type == "MatMul"}
+    keep = [t for t in consts if t.name in weights]
+    names = {t.name for t in keep}
+    inputs = [i for i in shell.graph.input if i.name not in names]
+    del shell.graph.input[:]
+    shell.graph.input.extend(inputs)
+    shell.graph.initializer.extend(keep)
+    return [t.name for t in consts if t.name not in names]
+
+
 class _OpenVINORunner:
     """Weights, optimizer state and bases stay in device memory between
     updates. Only the per-step batch goes in, and only
@@ -1395,6 +1419,7 @@ class _OpenVINORunner:
         # _skeleton already). Both models bind the same buffer per name.
         step_consts = [t for t in step_model.graph.initializer if _is_large(t)]
         step_shell = _skeleton(step_model)
+        step_inputs = _keep_matmul_weights_constant(step_shell, step_consts)
         self._tmp = tempfile.TemporaryDirectory(prefix="pocketrl_ov_")
         paths = []
         for sub, model in (("step", step_shell), ("forward", forward_model)):
@@ -1427,12 +1452,13 @@ class _OpenVINORunner:
         self.inplace = inplace
         self._fixed: Dict[str, object] = {}
         self._consts: Dict[str, object] = {}
+        bound = set(step_inputs) | {t.name for t in frozen_large}
         for t in list(frozen_large) + step_consts:
-            if t.name not in self._consts:
+            if t.name in bound and t.name not in self._consts:
                 self._consts[t.name] = self._alloc(
                     onnx.numpy_helper.to_array(t), owned=True
                 )
-        self._step_consts = [t.name for t in step_consts]
+        self._step_consts = step_inputs
         self._fwd_consts = [t.name for t in frozen_large]
 
     def _alloc(self, value: np.ndarray, upload: bool = True, owned: bool = False):
