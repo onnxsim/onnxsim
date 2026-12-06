@@ -6,7 +6,7 @@ shortcut instead (ResNet50's first stages): our single blob, the compiler's sing
 --mlp does the same for runs of int8 transformer MLP blocks (mlp_block.py); --linear times streamed linear layers
 (blob_sched.linear) against the compiler's blob of the same layer.
 
-Usage: NPU_COMPILER_SRC=... python blob_sched_speed.py [--runs | --mlp | --linear]
+Usage: NPU_COMPILER_SRC=... python blob_sched_speed.py [--runs | --mlp | --linear [--big]]
 """
 import json
 import os
@@ -36,8 +36,10 @@ def build_linear(work):
     templates = LV.Templates(work)
     jobs = []
     # PLaMo 3's o and qkv projections at one decode step (4 rows, as the compiler pads), and smaller ones
-    for n, (S, K, N_) in enumerate(((4, 3072, 2560), (4, 2560, 4096), (1, 2560, 2560), (4, 2560, 2560), (32, 2560, 2560),
-                                    (4, 2048, 2048))):
+    shapes = ((4, 3072, 2560), (4, 2560, 4096), (1, 2560, 2560), (4, 2560, 2560), (32, 2560, 2560), (4, 2048, 2048))
+    if "--big" in sys.argv:  # past 32 tasks: PLaMo 3's gate/up (2560 -> 20480) among them
+        shapes = ((4, 2560, 10240), (4, 2560, 20480), (16, 2560, 20480))
+    for n, (S, K, N_) in enumerate(shapes):
         q = LV.quantized(K, N_, 900 + n)
         template = templates.get(K, N_)
         t = time.perf_counter()

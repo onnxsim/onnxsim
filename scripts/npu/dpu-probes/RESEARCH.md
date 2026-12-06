@@ -1113,8 +1113,61 @@ The same speed as the compiler's blob, with all outputs on one list instead of t
 With turbo, about 35 GB/s of weights: bound by the weight stream, as the whole-model decode is. Making ours took 18-43 ms;
 the one-chunk template is compiled once per (K, c).
 
-Not done: layers of more than 32 tasks (PLaMo's gate/up, 129 tasks, needs the second descriptor region and refills) and
-the K split the compiler uses for the down projection (10240 -> 2560).
+Not done here: layers of more than 32 tasks (below) and the K split the compiler uses for the down projection
+(10240 -> 2560).
+
+### Linear layers of more than 32 tasks (`blob_sched.linear()`, `--big`)
+
+How the driver's compiler (8.3) runs 64 and 129 tasks, read from its blobs of 2560 -> 10240 and 2560 -> 20480:
+
+- **Descriptors** go in a ring of 64 slots in two regions of 32: invariants at 0x3C00 (region A, which ends at 0x6800
+  where up to 32 tasks have always ended) and 0x6800 (B); variants at 0xB000 and 0xE800. Batch b of 32 tasks goes to
+  region b % 2; a last batch of fewer than 32 sits at the end of its region (task 128 of 129 in slot 31 of A). Each
+  variant links to the next task's slot, across regions too. The head of list 0.0 loads both regions (4 transfers); a
+  later batch is reloaded mid-program into its region; `mapped_inference` changes only in the final barrier and the
+  barrier count.
+- **Barriers past 64.** The first FIFO write (256 bytes to 0x2F010000) gives each of the 16 physical barriers the counts
+  of its first four uses (rows of 16 bytes, 0x20 apart). Later uses are pushed: 128 bytes, the next four uses of eight
+  physical barriers (0-7 at 0x2F010000, 8-15 at 0x2F010100), from blocks of the constant buffer right after the first
+  table; a block for the last round holds zeros for barriers that do not exist. The compiler waits, before pushing a
+  half, for the barrier just after that half's last earlier use (56 and 64 for round 1, 120 for round 2).
+- `dma_cfg_fields_ord` is set on the list heads, the DPU FIFO write and the pushes only; we read it as "wait for what came
+  before in this list". The compiler's reloads are not ordered; it adds three barriers of its own around them (135 for
+  129 tasks, where our chain would have 132).
+
+What `linear()` does past 32 tasks: the same ring and slots, both regions at the start, and our own simpler ordering for
+the rest. Batch b (b >= 2) is reloaded by two transfers placed in the list of chunk 32 b - 16's weight load, just before it,
+waiting for what that load waits for (its region's earlier tasks are long done), and that load is ordered, so its signal,
+and every task after it, comes after the reload. The push of round r, half h goes the same way before the load that
+signals barrier 64 r + 8 h - 1, the barrier just below the pushed ones; `check_pushes()` checks that every transfer and
+task that touches a pushed barrier comes after its push in the list or waits for a barrier that implies it. Up to 32 tasks
+nothing changed: 53 block, MLP and linear programs are byte-identical to before.
+
+**Device** (`blob_sched_linear_verify.py --big`, random int8 quantization; controls before and after each case, no device
+errors):
+
+| layer | tasks (compiler's) | against numpy | against the compiler's blob |
+|---|---|---|---|
+| 4 tokens, 2560 -> 8000 (region B, no reload or push) | 50 (50) | equal | bit-equal, DPU fields equal |
+| 4 tokens, 2560 -> 10240 (a push) | 64 (64) | equal | bit-equal, DPU fields equal |
+| 4 tokens, 2560 -> 12800 (a reload) | 80 (80) | equal | bit-equal, DPU fields equal |
+| 4 tokens, 2560 -> 15040 | 94 (94) | equal | bit-equal, DPU fields equal |
+| PLaMo gate/up, 1 token, 2560 -> 20480 | 128 (129) | equal | bit-equal |
+| PLaMo gate/up, 4 tokens | 128 (129) | equal | bit-equal |
+| PLaMo gate/up, 16 tokens | 128 (129) | within 1 step | 1 of 327680 elements one step apart |
+
+The compiler splits 20480 into 129 chunks of mixed sizes; ours are 128 of 160.
+
+**Speed** (`blob_sched_speed.py --linear --big`, two runs, medians, ms; outputs equal except that one element):
+
+| layer | ours | compiler | ours, turbo | compiler, turbo |
+|---|---|---|---|---|
+| 4 tokens, 2560 -> 10240 (25 MB) | 0.635 | 0.626-0.632 | 0.610-0.668 | 0.607-0.652 |
+| 4 tokens, 2560 -> 20480 (50 MB) | 1.200-1.331 | 1.209-1.333 | 1.250-1.263 | 1.232-1.237 |
+| 16 tokens, 2560 -> 20480 | 1.276-1.341 | 1.334-1.335 | 1.215-1.326 | 1.211-1.304 |
+
+The same as the compiler: about 40 GB/s of weights. Reloading 16 tasks ahead was enough here; how far the DPU reads ahead
+is not known; the margin is a guess (the region is free about 15 tasks before the reload).
 
 ## Without OpenVINO (driver compiler 8.3, `../zenpu.py`)
 
