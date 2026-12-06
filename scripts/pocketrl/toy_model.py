@@ -15,7 +15,6 @@ from onnx import numpy_helper, parser
 
 
 def _block(i: int, heads: int, d: int) -> str:
-    dh = d // heads
     p = f"l{i}"
     h_in = "h0" if i == 0 else f"h{i}"
     return f"""
@@ -89,7 +88,6 @@ def build_tiny_lm(
         "lm_head": w(d_model, vocab),
     }
     for i in range(n_layer):
-        p = f"l{i}"
         inits.update(
             {
                 f"layers{i}_ln1_scale": np.ones(d_model, np.float32),

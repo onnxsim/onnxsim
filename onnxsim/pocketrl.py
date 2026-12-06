@@ -65,6 +65,7 @@ from __future__ import annotations
 
 import argparse
 import math
+import os
 from dataclasses import dataclass, field
 from typing import Dict, Iterable, List, Optional, Sequence, Tuple, Union
 
@@ -178,10 +179,78 @@ def _initializers(model: onnx.ModelProto) -> Dict[str, onnx.TensorProto]:
     return {t.name: t for t in model.graph.initializer}
 
 
-def _shape_map(model: onnx.ModelProto) -> Dict[str, Tuple[int, ...]]:
-    inferred = onnx.shape_inference.infer_shapes(
-        model, strict_mode=True, data_prop=True
+# Models past protobuf's 2 GiB serialization limit (an fp32 checkpoint of
+# ~0.5B parameters or more) cannot go through anything that serializes the
+# whole ModelProto: onnx shape inference, the checker, simplify(), or an ORT
+# session created from bytes. Every such step works on a *skeleton* instead --
+# the same graph with each initializer above _LARGE_TENSOR_BYTES turned into
+# a typed graph input -- and ORT sessions for big models load from a file
+# with external data. Module-level so tests can shrink them.
+_LARGE_TENSOR_BYTES = 1 << 20
+_PROTO_LIMIT = (1 << 31) - (1 << 27)
+
+
+def _tensor_nbytes(t: onnx.TensorProto) -> int:
+    itemsize = onnx.helper.tensor_dtype_to_np_dtype(t.data_type).itemsize
+    return int(np.prod(t.dims, dtype=np.int64)) * itemsize
+
+
+def _is_large(t: onnx.TensorProto) -> bool:
+    # Integer tensors are never lifted: they are shape/axes/index operands
+    # whose *values* shape inference (data_prop) and folding need.
+    dtype = onnx.helper.tensor_dtype_to_np_dtype(t.data_type)
+    return (
+        not np.issubdtype(dtype, np.integer) and _tensor_nbytes(t) > _LARGE_TENSOR_BYTES
     )
+
+
+def _skeleton(model: onnx.ModelProto) -> onnx.ModelProto:
+    """``model`` without its large initializers' data: each becomes a graph
+    input of the same type and shape, which is all shape/type inference,
+    the checker and simplify() need from a tensor they do not fold."""
+    graph = onnx.GraphProto()
+    graph.name = model.graph.name
+    graph.node.extend(model.graph.node)
+    graph.input.extend(model.graph.input)
+    graph.output.extend(model.graph.output)
+    graph.value_info.extend(model.graph.value_info)
+    existing = {i.name for i in model.graph.input}
+    for t in model.graph.initializer:
+        if _is_large(t):
+            if t.name not in existing:
+                graph.input.append(
+                    onnx.helper.make_tensor_value_info(
+                        t.name, t.data_type, list(t.dims)
+                    )
+                )
+        else:
+            graph.initializer.append(t)
+    skeleton = onnx.ModelProto()
+    skeleton.ir_version = model.ir_version
+    skeleton.opset_import.extend(model.opset_import)
+    skeleton.functions.extend(model.functions)
+    skeleton.graph.CopyFrom(graph)
+    return skeleton
+
+
+def _infer(model: onnx.ModelProto, **kwargs) -> onnx.ModelProto:
+    return onnx.shape_inference.infer_shapes(_skeleton(model), **kwargs)
+
+
+def _value_types(model: onnx.ModelProto) -> Dict[str, int]:
+    inferred = _infer(model)
+    types = {
+        vi.name: vi.type.tensor_type.elem_type
+        for vi in list(inferred.graph.input)
+        + list(inferred.graph.value_info)
+        + list(inferred.graph.output)
+    }
+    types.update({t.name: t.data_type for t in model.graph.initializer})
+    return types
+
+
+def _shape_map(model: onnx.ModelProto) -> Dict[str, Tuple[int, ...]]:
+    inferred = _infer(model, strict_mode=True, data_prop=True)
     shapes: Dict[str, Tuple[int, ...]] = {}
     for vi in (
         list(inferred.graph.input)
@@ -200,8 +269,15 @@ def _shape_map(model: onnx.ModelProto) -> Dict[str, Tuple[int, ...]]:
 def _simplify_forward(model: onnx.ModelProto) -> onnx.ModelProto:
     from onnxsim.onnx_simplifier import simplify as _simplify
 
+    # Simplify the skeleton, then re-attach the large weights it left out:
+    # with initializers_as_constants=False they are never folded anyway, so a
+    # graph input is exactly how simplify() would have treated them.
+    skeleton = _skeleton(model)
+    lifted = {i.name for i in skeleton.graph.input} - {
+        i.name for i in model.graph.input
+    }
     simplified, ok = _simplify(
-        model,
+        skeleton,
         skipped_optimizers=[
             "fuse_matmul_add_bias_into_gemm",
             "fuse_transpose_into_gemm",
@@ -215,6 +291,14 @@ def _simplify_forward(model: onnx.ModelProto) -> onnx.ModelProto:
     if not ok:
         raise RuntimeError(
             "onnxsim.simplify could not verify the simplified forward model"
+        )
+    if lifted:
+        used = {i for n in simplified.graph.node for i in n.input}
+        kept = [i for i in simplified.graph.input if i.name not in lifted]
+        del simplified.graph.input[:]
+        simplified.graph.input.extend(kept)
+        simplified.graph.initializer.extend(
+            t for t in model.graph.initializer if t.name in lifted and t.name in used
         )
     return _strip_noop_casts(_constants_to_initializers(simplified))
 
@@ -232,10 +316,18 @@ def _resolve_unknown_shapes(
     unknown = [n for n in unknown if n in produced]
     if not unknown:
         return
-    inferred = onnx.shape_inference.infer_shapes(model)
-    elem = {vi.name: vi.type.tensor_type.elem_type for vi in inferred.graph.value_info}
-    probe = onnx.ModelProto()
-    probe.CopyFrom(model)
+    elem = _value_types(model)
+    # Shapes never depend on weight values: run the skeleton, feeding zeros for
+    # the lifted weights (np.zeros pages are not touched until written, so a
+    # multi-GB zero tensor costs next to nothing).
+    probe = _skeleton(model)
+    lifted = {
+        t.name: np.zeros(
+            tuple(t.dims), onnx.helper.tensor_dtype_to_np_dtype(t.data_type)
+        )
+        for t in model.graph.initializer
+        if _is_large(t)
+    }
     del probe.graph.output[:]
     for name in unknown:
         vi = onnx.helper.make_tensor_value_info(
@@ -244,7 +336,7 @@ def _resolve_unknown_shapes(
         vi.type.tensor_type.ClearField("shape")
         probe.graph.output.append(vi)
     run = _session(probe)
-    values = run({tokens: np.zeros((batch, seq), np.int64)}, unknown)
+    values = run({tokens: np.zeros((batch, seq), np.int64), **lifted}, unknown)
     for name, value in zip(unknown, values):
         shapes[name] = tuple(np.shape(value))
 
@@ -272,14 +364,7 @@ def _strip_noop_casts(model: onnx.ModelProto) -> onnx.ModelProto:
     has -- e.g. the ``.to(float32)`` an RMSNorm does around its variance, which
     is a no-op in a float32 export but which :mod:`onnxsim.graph_grad`
     (rightly) refuses to differentiate as a float32 Cast."""
-    inferred = onnx.shape_inference.infer_shapes(model)
-    types = {
-        vi.name: vi.type.tensor_type.elem_type
-        for vi in list(inferred.graph.input)
-        + list(inferred.graph.value_info)
-        + list(inferred.graph.output)
-    }
-    types.update({t.name: t.data_type for t in model.graph.initializer})
+    types = _value_types(model)
     graph_outputs = {o.name for o in model.graph.output}
     rename: Dict[str, str] = {}
     kept: List[onnx.NodeProto] = []
@@ -549,8 +634,6 @@ def build_policy_step(
     )
     tmp = _model_from(
         b,
-        [],
-        [],
         extra_inputs={
             tokens: ((batch, seq), onnx.TensorProto.INT64),
             onehot: ((batch, seq, vocab), onnx.TensorProto.FLOAT),
@@ -561,6 +644,7 @@ def build_policy_step(
             **{t: (tuple(inits[t].dims), onnx.TensorProto.FLOAT) for t in trainable},
         },
         outputs=[(loss, (1,))],
+        weights=False,
     )
     for name, shape in _shape_map(tmp).items():
         # Keep shapes already resolved concretely (see _resolve_unknown_shapes).
@@ -699,13 +783,13 @@ def build_policy_step(
     keep = [o for o, _ in out_list]
     b.nodes[:] = _prune(b.nodes, keep)
     model = _model_from(
-        b, [], [], extra_inputs=inputs, outputs=out_list, name=f"pocketrl_{method}_step"
+        b, extra_inputs=inputs, outputs=out_list, name=f"pocketrl_{method}_step"
     )
     used = {i for n in model.graph.node for i in n.input}
     kept_inits = [t for t in model.graph.initializer if t.name in used]
     del model.graph.initializer[:]
     model.graph.initializer.extend(kept_inits)
-    onnx.checker.check_model(model)
+    onnx.checker.check_model(_skeleton(model))
     return PolicyStep(
         model=model,
         method=method,
@@ -731,25 +815,41 @@ def _i64(b: qat_graph.GraphBuilder, values: Sequence[int]) -> str:
 
 def _model_from(
     b: qat_graph.GraphBuilder,
-    _unused_a,
-    _unused_b,
     *,
     extra_inputs: Dict[str, Tuple[Tuple, int]],
     outputs: Sequence[Tuple[str, Optional[Tuple]]],
     name: str = "pocketrl",
+    weights: bool = True,
 ) -> onnx.ModelProto:
+    """Wraps ``b`` into a model. ``weights=False`` builds a skeleton (see
+    :func:`_skeleton`) directly, without first copying the large tensors."""
     inputs = [
         onnx.helper.make_tensor_value_info(n, et, list(shape))
         for n, (shape, et) in extra_inputs.items()
     ]
+    initializer = list(b.initializer)
+    if not weights:
+        initializer = [t for t in b.initializer if not _is_large(t)]
+        inputs += [
+            onnx.helper.make_tensor_value_info(t.name, t.data_type, list(t.dims))
+            for t in b.initializer
+            if _is_large(t)
+        ]
     outs = [
         onnx.helper.make_tensor_value_info(
             n, onnx.TensorProto.FLOAT, None if s is None else list(s)
         )
         for n, s in outputs
     ]
+    # Large tensors are attached after inlining: the inliner serializes the
+    # whole model, which fails past 2 GiB, and never needs their values.
+    large = [t for t in initializer if _is_large(t)]
     graph = onnx.helper.make_graph(
-        list(b.nodes), name, inputs, outs, initializer=list(b.initializer)
+        list(b.nodes),
+        name,
+        inputs,
+        outs,
+        initializer=[t for t in initializer if not _is_large(t)],
     )
     opsets = [onnx.helper.make_opsetid("", _OPSET)]
     if b.functions:
@@ -763,6 +863,7 @@ def _model_from(
     model.ir_version = _IR_VERSION
     if b.functions:
         model = onnx.inliner.inline_local_functions(model)
+    model.graph.initializer.extend(large)
     return model
 
 
@@ -851,7 +952,17 @@ def refit_basis(
 # --------------------------------------------------------------------------
 
 
-def _session(model: onnx.ModelProto, providers: Optional[Sequence] = None):
+def _session(
+    model: onnx.ModelProto,
+    providers: Optional[Sequence] = None,
+    external: Optional[Sequence[onnx.TensorProto]] = None,
+):
+    """A ``run(feeds, names=None)`` callable for ``model``.
+
+    ``external``: tensors that ``model`` declares as graph inputs but that are
+    really constant weights held elsewhere (by the caller's original model).
+    They are written to an external data file straight from those protos, so
+    a big model's weights are never copied into a second ModelProto."""
     try:
         import onnxruntime as ort
     except ImportError:  # pragma: no cover - exercised only without ORT
@@ -861,12 +972,75 @@ def _session(model: onnx.ModelProto, providers: Optional[Sequence] = None):
         return lambda feeds, names=None: ref.run(names, feeds)
     opts = ort.SessionOptions()
     opts.log_severity_level = 3
-    sess = ort.InferenceSession(
-        model.SerializeToString(),
-        opts,
-        providers=list(providers or ["CPUExecutionProvider"]),
+    providers = list(providers or ["CPUExecutionProvider"])
+    # Not model.ByteSize(): protobuf raises EncodeError past 2 GiB instead of
+    # answering. Initializer payloads are what make a model big.
+    small_enough = (
+        sum(_tensor_nbytes(t) for t in model.graph.initializer) <= _PROTO_LIMIT
     )
-    return lambda feeds, names=None: sess.run(names, feeds)
+    if small_enough and not external:
+        sess = ort.InferenceSession(
+            model.SerializeToString(), opts, providers=providers
+        )
+        return lambda feeds, names=None: sess.run(names, feeds)
+    # Too big to serialize: write it out with external data and load by path.
+    import tempfile
+
+    tmp = tempfile.TemporaryDirectory(prefix="pocketrl_")
+    path = _save_external(model, tmp.name, external)
+    sess = ort.InferenceSession(path, opts, providers=providers)
+
+    def run(feeds, names=None, _keep=tmp):  # _keep: the files outlive the session
+        return sess.run(names, feeds)
+
+    return run
+
+
+def _save_external(
+    model: onnx.ModelProto,
+    directory: str,
+    external: Optional[Sequence[onnx.TensorProto]] = None,
+) -> str:
+    """Saves ``model`` with its large tensors in one external data file,
+    writing them one at a time. ``onnx.save(..., save_as_external_data=True)``
+    rewrites the proto it is given, so it would need a full copy first -- one
+    more copy of every weight -- to leave ``model`` intact."""
+    data_name = "model.onnx.data"
+    shell = _skeleton(model)
+    tensors = [t for t in model.graph.initializer if _is_large(t)] + list(
+        external or []
+    )
+    lifted = {t.name for t in tensors}
+    kept_inputs = [i for i in shell.graph.input if i.name not in lifted]
+    del shell.graph.input[:]
+    shell.graph.input.extend(kept_inputs)
+    offset = 0
+    with open(os.path.join(directory, data_name), "wb") as data:
+        for t in tensors:
+            payload = (
+                t.raw_data
+                if t.HasField("raw_data")
+                else onnx.numpy_helper.to_array(t).tobytes()
+            )
+            data.write(payload)
+            stub = onnx.TensorProto(name=t.name, data_type=t.data_type, dims=t.dims)
+            stub.data_location = onnx.TensorProto.EXTERNAL
+            for key, value in (
+                ("location", data_name),
+                ("offset", str(offset)),
+                ("length", str(len(payload))),
+            ):
+                entry = stub.external_data.add()
+                entry.key, entry.value = key, value
+            shell.graph.initializer.append(stub)
+            offset += len(payload)
+            pad = -offset % 4096  # keep every tensor page-aligned for mmap
+            data.write(b"\0" * pad)
+            offset += pad
+    path = os.path.join(directory, "model.onnx")
+    with open(path, "wb") as f:
+        f.write(shell.SerializeToString())
+    return path
 
 
 class ActGRATrainer:
@@ -924,19 +1098,32 @@ class ActGRATrainer:
         self._step_outputs = [o.name for o in sg.model.graph.output]
         # Forward models (policy + calibration) read the *current* weights,
         # so trainable initializers are lifted to inputs.
-        self._forward = self._with_param_inputs(
-            build_calibration_model(forward, sg)
+        # Build the rollout/calibration model from the weight-free skeleton:
+        # its large float tensors are inputs, trainable ones stay inputs (fed
+        # the current weights), and frozen ones are written to the session's
+        # data file straight from ``forward`` -- no copy of a big checkpoint.
+        params = set(sg.small) | {p.weight for p in sg.projected}
+        shell = _skeleton(forward)
+        shell = (
+            build_calibration_model(shell, sg)
             if method == "actgra"
-            else _fix_input_shapes(forward, sg.tokens, batch, seq)
+            else _fix_input_shapes(shell, sg.tokens, batch, seq)
         )
-        self._run_forward = _session(self._forward, providers)
-        self._fwd_outputs = [o.name for o in self._forward.graph.output]
+        shell = self._with_param_inputs(shell)
+        frozen_large = [
+            t
+            for t in forward.graph.initializer
+            if _is_large(t) and t.name not in params
+        ]
+        self._run_forward = _session(shell, providers, external=frozen_large)
+        self._fwd_outputs = [o.name for o in shell.graph.output]
 
     def _with_param_inputs(self, model: onnx.ModelProto) -> onnx.ModelProto:
+        """Turns the trainable initializers of ``model`` (a copy this class
+        owns) into graph inputs, in place, so a session reads current weights."""
         params = set(self.step_graph.small) | {
             p.weight for p in self.step_graph.projected
         }
-        model = onnx.ModelProto.FromString(model.SerializeToString())
         kept = []
         for t in model.graph.initializer:
             if t.name in params:

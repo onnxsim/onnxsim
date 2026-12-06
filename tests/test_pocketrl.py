@@ -406,3 +406,54 @@ def test_deduplicated_parameter_is_refused():
             )
     with pytest.raises(ValueError, match="deduplicated"):
         pocketrl.build_policy_step(model, batch=B, seq=T, rank=4, frozen=["lm_head"])
+
+
+def test_large_model_path_matches(monkeypatch):
+    """Models past protobuf's 2 GiB limit take the skeleton / external-data
+    path everywhere. Force it with zero thresholds; results must not change."""
+    forward = _model()
+    rollout = np.full((B, T), -2.0, np.float32)
+    kwargs = dict(batch=B, seq=T, rank=4, frozen=["lm_head"], emit_gradients=True)
+    reference = pocketrl.build_policy_step(forward, simplify=True, **kwargs)
+    bases = _random_bases(reference)
+    expected, expected_state = _Runner(reference, forward)(rollout, bases=bases)
+
+    monkeypatch.setattr(pocketrl, "_LARGE_TENSOR_BYTES", 0)
+    monkeypatch.setattr(pocketrl, "_PROTO_LIMIT", 0)
+    big = pocketrl.build_policy_step(forward, simplify=True, **kwargs)
+    assert [p.weight for p in big.projected] == [p.weight for p in reference.projected]
+    assert sorted(big.small) == sorted(reference.small)
+    run_big = pocketrl._session(big.model)  # goes through a file with external data
+    feeds = {
+        "tokens": _batch()[0],
+        "target_onehot": _batch()[1],
+        "rollout_logprobs": rollout,
+        "action_mask": _batch()[2],
+        "advantages": _batch()[3],
+        "normalizer": np.array([8.0], np.float32),
+        "lr": np.array([1e-2], np.float32),
+        "bias_correction1": np.array([1 - pocketrl.BETAS[0]], np.float32),
+        "bias_correction2": np.array([1 - pocketrl.BETAS[1]], np.float32),
+        **_Runner(big, forward).state,
+        **bases,
+    }
+    names = [o.name for o in big.model.graph.output]
+    got = dict(zip(names, run_big(feeds)))
+    for key, out in big.outputs.items():
+        np.testing.assert_allclose(got[out], expected[key], rtol=1e-5, atol=1e-7)
+    for name, out in big.state.items():
+        np.testing.assert_allclose(got[out], expected_state[name], rtol=1e-5, atol=1e-7)
+
+    # The trainer's rollout model: frozen weights written straight from
+    # ``forward`` to an external data file, never copied into a ModelProto.
+    trainer = pocketrl.ActGRATrainer(
+        forward, batch=B, seq=T, rank=4, frozen=["lm_head"]
+    )
+    trainer.calibrate(_batch()[0], np.ones((B, T), bool))
+    assert set(trainer.bases) == {p.weight for p in trainer.step_graph.projected}
+    big_logits = trainer.forward(_batch()[0])["logits"]
+    monkeypatch.undo()
+    small = pocketrl.ActGRATrainer(forward, batch=B, seq=T, rank=4, frozen=["lm_head"])
+    np.testing.assert_allclose(
+        big_logits, small.forward(_batch()[0])["logits"], rtol=1e-6, atol=1e-6
+    )

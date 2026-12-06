@@ -76,7 +76,13 @@ def export(model: torch.nn.Module, path: str, batch: int, seq: int, external_dat
 
     m = onnx.load(path)
     _name_matmul_weights(m)
-    onnx.save(m, path, save_as_external_data=external_data, location=path.split("/")[-1] + ".data")
+    import os
+
+    location = os.path.basename(path) + ".data"
+    data_path = os.path.join(os.path.dirname(os.path.abspath(path)), location)
+    if os.path.exists(data_path):
+        os.remove(data_path)  # onnx refuses to overwrite an external data file
+    onnx.save(m, path, save_as_external_data=external_data, location=location)
     ops = sorted({n.op_type for n in m.graph.node})
     print(f"wrote {path}: {len(m.graph.node)} nodes; ops: {', '.join(ops)}")
 
