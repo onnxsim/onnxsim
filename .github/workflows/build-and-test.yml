@@ -110,7 +110,11 @@ jobs:
             # free-threaded runner (SIGKILL / exit 137), just as it does on the
             # Windows runner (see test_wheels_windows_cross). Skip it here; the
             # same test still runs on the cp311-cp313 jobs (cp311/cp312 on PRs).
-            pytest_args: '-k "not test_ext"'
+            # test_real_checkpoint_quantizes_and_prunes (a ~270 MB drafter from
+            # the Hugging Face Hub, held as the export, simplified, quantized and
+            # pruned models at once) is killed the same way here, and is skipped
+            # for the same reason.
+            pytest_args: '-k "not test_ext and not test_real_checkpoint_quantizes_and_prunes"'
         # macOS and linux/aarch64 runners are the slowest/most contended in
         # this matrix; a pull request only needs one build on each to confirm
         # the platform still works, so drop them down to the oldest supported

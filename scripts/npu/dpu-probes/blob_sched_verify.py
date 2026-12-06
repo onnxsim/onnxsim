@@ -1,0 +1,142 @@
+"""Run the blobs of our own scheduler (blob_sched.py) on the NPU: N identity blocks in one program, with random int8
+quantization chained from block to block, against numpy and bit for bit against the compiler's one-block blobs launched
+one after another. A health run (the compiler's own blob) goes first and after any failure. Each inference holds
+~/cache/npu.lock; stops at the first device error.
+
+Usage: NPU_COMPILER_SRC=... LD_LIBRARY_PATH=<level-zero loader>:<openvino bin> python blob_sched_verify.py [--blocks 1 2]
+    [--held-out] [--no-device] [--cases N...] [--positions BLOB...]
+"""
+import argparse
+import os
+import sys
+import tempfile
+
+import blob_sched as sched
+import block_verify as B
+import chain_decode as C
+import int8_common as Q
+import numpy as np
+
+CASES = [((64, 16, 16, 64), (16, 16)), ((64, 16, 16, 64), (28, 28)), ((32, 16, 32, 32), (32, 32)),
+         ((128, 32, 32, 128), (16, 48)), ((256, 64, 64, 256), (28, 28)), ((256, 64, 64, 256), (56, 56))]
+HELD_OUT = [((48, 32, 16, 48), (24, 16)), ((96, 48, 48, 96), (40, 24)), ((512, 128, 128, 512), (28, 28)),
+            ((256, 64, 64, 256), (20, 20)), ((64, 16, 16, 64), (32, 48)), ((128, 32, 32, 128), (8, 32))]
+
+
+def chained(c, n, seed):
+    """Quantization of n blocks, each reading what the one before writes: every scale of a later block is multiplied by the
+    ratio that makes its input scale the earlier block's output scale."""
+    out = []
+    for j in range(n):
+        qs, out_scale = B.quantization(c, seed + 31 * j, bool(j % 2))
+        if out:
+            r = out[-1][1] / qs[0]["x_scale"]
+            for q in qs:
+                q["x_scale"] = float(np.float32(q["x_scale"] * r))
+                q["y_scale"] = float(np.float32(q["y_scale"] * r))
+            qs[0]["x_scale"] = out[-1][1]
+            for i in (1, 2):
+                qs[i]["x_scale"] = qs[i - 1]["y_scale"]
+            out_scale = float(np.float32(out_scale * r))
+        out.append((qs, out_scale))
+    # chaining multiplies the scales up. The compiler narrows a quantization whose real range leaves fp16's (65504) and then
+    # computes something else, so shrink every activation scale by one common factor, which changes no multiplier
+    largest = max(max(max(q["x_scale"], q["y_scale"]) for q in qs) for qs, _ in out)
+    factor = min(1.0, 100 / max([largest] + [s for _, s in out]))
+    for j, (qs, out_scale) in enumerate(out):
+        for q in qs:
+            q["x_scale"], q["y_scale"] = float(np.float32(q["x_scale"] * factor)), float(np.float32(q["y_scale"] * factor))
+        out[j] = (qs, float(np.float32(out_scale * factor)))
+    return out
+
+
+def check_positions(paths, layouts):
+    """blob_sched.position() on every task of compiler blobs holding a linear sequence of tasks must change nothing."""
+    regs, bad = sched.Registers(layouts), 0
+    for path in paths:
+        elf = sched.Elf(open(path, "rb").read())
+        inv, var = elf.section(sched.INV + ".0.0"), elf.section(sched.VAR + ".0.0")
+        n = len(var) // sched.VAR_BYTES
+        wrong = []
+        for task in range(n):
+            a = inv[task * sched.INV_BYTES:(task + 1) * sched.INV_BYTES]
+            b = var[task * sched.VAR_BYTES:(task + 1) * sched.VAR_BYTES]
+            x, y = bytearray(a), bytearray(b)
+            sched.position(regs, x, y, task, n)
+            wrong += ["task %d %s byte 0x%x" % (task, kind, i) for kind, old, new in (("invariant", a, x), ("variant", b, y))
+                      for i in range(len(old)) if old[i] != new[i]]
+        bad += bool(wrong)
+        print("%s: %d tasks, %s" % (os.path.basename(path), n, "positions as the compiler's" if not wrong else wrong[:6]))
+    return bad
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--blocks", type=int, nargs="+", default=[1, 2])
+    ap.add_argument("--held-out", action="store_true")
+    ap.add_argument("--no-device", action="store_true")
+    ap.add_argument("--cases", type=int, nargs="+", help="only these case numbers")
+    ap.add_argument("--positions", nargs="+", metavar="BLOB", help="only check blob_sched.position() against compiler blobs")
+    args = ap.parse_args()
+    layouts = C.load_layouts(os.environ["NPU_COMPILER_SRC"])
+    if args.positions:
+        sys.exit(check_positions(args.positions, layouts))
+    work = tempfile.mkdtemp(prefix="sched_")
+    cases = HELD_OUT if args.held_out else CASES
+    templates, ran, good, equal, refused = {}, 0, 0, 0, 0
+    for n in args.blocks:
+        for number, (c, (h, w)) in enumerate(cases):
+            if args.cases is not None and number not in args.cases:
+                continue
+            label = "%d x %s %dx%d" % (n, "-".join(map(str, c)), h, w)
+            quants = chained(c, n, 1000 * number + (7 if args.held_out else 3))
+            if c not in templates:
+                tq, ts = B.quantization(c, 5)
+                templates[c] = B.compile_block(work, "t%d" % len(templates), c, 16, 16, tq, ts)
+            try:
+                blob = sched.blocks(templates[c], h, w, layouts, quants)
+            except ValueError as e:
+                refused += 1
+                print("%-34s refused: %s" % (label, e), flush=True)
+                continue
+            if args.no_device:
+                print("%-34s built, %d bytes" % (label, len(blob)), flush=True)
+                continue
+            theirs = [open(B.compile_block(work, "r%d_%d_%d" % (n, number, j), c, h, w, *quants[j]), "rb").read()
+                      for j in range(n)]
+            x = np.random.default_rng(h * 1000 + w + n).integers(0, 256, (1, c[0], h, w)).astype(np.uint8)
+            separate, expect = x, x[0]
+            for j in range(n):
+                separate = Q.infer(work, theirs[j], separate)
+                if separate is None:
+                    sys.exit(label + ": DEVICE ERROR in the compiler's blob, stopping")
+                separate = separate.reshape(x.shape)
+                real = B.numpy_block(expect, *quants[j])
+                expect = np.clip(np.rint(real), 0, 255).astype(np.uint8)
+            got = Q.infer(work, blob, x)
+            if got is None:
+                sys.exit(label + ": DEVICE ERROR in our blob, stopping")
+            got = got.reshape(x.shape)
+            steps, frac = Q.errors(got, real)
+            same = np.array_equal(got, separate)
+            others = ["compiler in turn: numpy max %d step(s), %.5f equal" % Q.errors(separate, real)]
+            if n > 1:  # and the compiler's own single blob of the same blocks
+                whole = Q.infer(work, open(B.compile_blocks(work, "a%d_%d" % (n, number), c, h, w, quants), "rb").read(), x)
+                if whole is None:
+                    sys.exit(label + ": DEVICE ERROR in the compiler's blob of all blocks, stopping")
+                whole = whole.reshape(x.shape)
+                others.append("compiler's one blob: numpy max %d step(s), %.5f equal, differs from ours in %d" % (
+                    *Q.errors(whole, real), (got != whole).sum()))
+            ran += 1
+            good += steps <= 1 and frac > 0.99
+            equal += same
+            print("%-34s numpy (rounded after every block): max %d step(s), %.5f equal | %s the %d compiler blobs in turn%s" % (
+                label, steps, frac, "equals" if same else "DIFFERS from", n,
+                "" if same else " in %d of %d elements" % ((got != separate).sum(), got.size)), flush=True)
+            print("    " + "; ".join(others), flush=True)
+    print("cases %d, refused %d | run %d: within 1 step and over 99%% equal to numpy %d, bit-equal to the compiler's blobs %d" % (
+        len(args.blocks) * len(args.cases or cases), refused, ran, good, equal))
+
+
+if __name__ == "__main__":
+    main()
