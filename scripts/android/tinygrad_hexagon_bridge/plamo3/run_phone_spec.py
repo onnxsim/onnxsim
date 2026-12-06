@@ -73,10 +73,12 @@ def generate(
     spec=True,
     on_pass=None,
     on_prefill=None,
+    max_drafts=None,
 ):
     """Greedy decoding over block(tokens, p0) -> logits [len(tokens), V] (the block writes the tokens' KV rows from
     cache offset p0). With spec, each pass also feeds prompt-lookup drafts and keeps the longest prefix that matches
-    the greedy choices, plus the bonus token. Returns (tokens, passes, accepted, drafted)."""
+    the greedy choices, plus the bonus token; max_drafts caps the drafts per pass (default rows - 1). Returns (tokens,
+    passes, accepted, drafted)."""
     P = 0
     logits = None
     while P < len(ids):
@@ -94,7 +96,8 @@ def generate(
         0,
     )  # the prefill's own prediction is the first output token
     while len(out) < max_new and out[-1] not in eos:
-        drafts = draft_tokens(seq, min(rows - 1, cache_len - P - 2)) if spec else []
+        k_max = rows - 1 if max_drafts is None else min(rows - 1, max_drafts)
+        drafts = draft_tokens(seq, min(k_max, cache_len - P - 2)) if spec else []
         tokens = [seq[P]] + drafts
         t = time.time()
         logits = block(tokens, P)
