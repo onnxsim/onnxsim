@@ -1309,7 +1309,8 @@ class _OpenVINORunner:
             req.set_tensor(name, tensor)
         for name, out in state_outputs.items():
             req.set_tensor(out, self._next[name])
-        req.infer()
+        req.start_async()
+        req.wait()
         skip = set(state_outputs.values())
         return {
             o: req.get_tensor(o).data.copy()
@@ -1326,7 +1327,8 @@ class _OpenVINORunner:
         self._bind(req, feeds)
         for name in self._fwd_params:
             req.set_tensor(name, self._cur[name])
-        req.infer()
+        req.start_async()
+        req.wait()
         return {o: req.get_tensor(o).data.copy() for o in self._fwd_outputs}
 
 
