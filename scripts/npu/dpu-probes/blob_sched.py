@@ -49,6 +49,7 @@ import tempfile
 import block_retarget as R
 import chain_decode as C
 import down_block as W
+import mlp_block as M
 import nchain_retarget as N
 import numpy as np
 import retarget_conv as T
@@ -158,6 +159,26 @@ def reshape_io(elf, skeleton_in, skeleton_out, net_in, net_out):
         struct.pack_into("<Q", elf.section("symtab.io.Network%s" % side), 40, size)
 
 
+def reshape_tokens(elf, skeleton, net):
+    """As reshape_io for token tensors [1, S, H] in and out: give the skeleton's (S, H) the run's."""
+    def fields(S, H):
+        # per side: the size in bits and (1, S) in the strides' record, and S in the shape table, where a 4-D tensor has
+        # its channels (the 3-D shape is 1, S, H)
+        return [("MetadataSection", b + off, 8, v) for bases in (T.META_IN, T.META_OUT)
+                for b in bases for off, v in ((0, S * H * 8), (64, 1 | S << 32))] + [
+                    ("MetadataSection", hw_at - 8, 8, S) for hw_at in T.META_HW]
+
+    if skeleton[1] != net[1]:
+        raise ValueError("the skeleton's hidden size must be the run's")
+    for (section, off, nbytes, was), (_, _, _, now) in zip(fields(*skeleton), fields(*net)):
+        data = elf.section(section)
+        assert int.from_bytes(data[off:off + nbytes], "little") == was, (section, off)
+        data[off:off + nbytes] = now.to_bytes(nbytes, "little")
+    for side in ("Input", "Output"):
+        elf.resize("io.Network%s.0" % side, net[0] * net[1])
+        struct.pack_into("<Q", elf.section("symtab.io.Network%s" % side), 40, net[0] * net[1])
+
+
 class Registers:
     """Set named fields of a descriptor held in a bytearray."""
 
@@ -231,8 +252,9 @@ def assign(buffers, placed):
 
 
 class Load:
-    def __init__(self, buffer, source, offset=0):
-        self.buffer, self.source, self.offset = buffer, source, offset  # source: "input" or "const"
+    def __init__(self, buffer, source, reader):
+        """`reader`: the first task that reads what is loaded; the load posts the barrier that lets it run."""
+        self.buffer, self.source, self.reader = buffer, source, reader  # source: "input" or "const"
 
     @property
     def wait(self):
@@ -240,56 +262,62 @@ class Load:
         return 0 if self.buffer.first == 0 else 1 + self.buffer.first
 
 
+def steps_of(blocks, j, chain):
+    """Block j's tasks in order as (task kind, buffer written, size, [buffers read]). "in" is the block's input; "b" the
+    second operand of a separate block's add."""
+    return blocks[j].steps(j == 0 or not chain, chain)
+
+
 def tasks_of(blocks, j, chain):
-    """The task kinds of block j: "copy" brings the input into the layout the convs read (chained, only the first block
-    needs it), "short" is the shortcut conv, 0 to 2 are the three convs, "add" the add."""
-    return (["copy"] if j == 0 or not chain else []) + (["short"] if blocks[j].down else []) + [0, 1, 2, "add"]
+    return [kind for kind, _, _, _ in steps_of(blocks, j, chain)]
+
+
+OWN = ("mid", "sh", "o0", "o1", "o2", "o3")  # the order buffers are placed in
 
 
 def plan(blocks, chain):
     """Buffers and loads. Returns (per-block {name: Buffer}, loads, end of on-chip use, number of tasks)."""
     n = len(blocks)
-    at = []  # per block {task kind: task number}
-    ntasks = 0
+    at, steps, ntasks = [], [], 0  # per block {task kind: task number}
     for j in range(n):
-        kinds = tasks_of(blocks, j, chain)
-        at.append({kind: ntasks + i for i, kind in enumerate(kinds)})
-        ntasks += len(kinds)
-    names, outs = [], []
-    for j, b in enumerate(blocks):
-        t = at[j]
-        x = {"o0": Buffer("o0.%d" % j, b.size(0), t[0], t[1]), "o1": Buffer("o1.%d" % j, b.size(1), t[1], t[2]),
-             "o2": Buffer("o2.%d" % j, b.size(2), t[2], t["add"])}
-        if b.down:
-            x["sh"] = Buffer("sh%d" % j, b.size("sh"), t["short"], t["add"])
-        # the input in the layout the convs read: written by the copy task, read by conv 1 and, chained, by an identity
-        # block's add
-        if not chain:
-            x["mid"] = Buffer("mid%d" % j, b.size("in"), t["copy"], t[0])
-        elif not j:
-            x["mid"] = Buffer("mid0", b.size("in"), 0, t[0] if b.down else t["add"])
+        steps.append(steps_of(blocks, j, chain))
+        at.append({kind: ntasks + i for i, (kind, _, _, _) in enumerate(steps[-1])})
+        ntasks += len(steps[-1])
+    names = []
+    for j in range(n):
+        x = {}
+        for kind, out, size, _ in steps[j]:
+            x[out] = Buffer("%s.%d" % (out, j), size, at[j][kind], None)
+        for kind, _, _, reads in steps[j]:
+            for r in reads:
+                if r in x:
+                    x[r].last = max(x[r].last or 0, at[j][kind])
+        if "mid" not in x:  # the convs read the block input where it is
+            x["mid"] = "in"
         names.append(x)
-        # a block's output is read until the next block's last use of its input; the last one by the output DMA, after the end
-        if j + 1 == n:
-            until = ntasks
+
+    def readers(j, name):
+        return [at[j][kind] for kind, _, _, reads in steps[j] if name in reads or (name == "in" and names[j]["mid"] == "in"
+                                                                                   and "mid" in reads)]
+
+    first = Buffer("inp", blocks[0].size("in"), 0, max(readers(0, "in")))
+    for j in range(n):
+        names[j]["inp"] = first if j == 0 else names[j - 1]["o3"]
+        if names[j]["mid"] == "in":
+            names[j]["mid"] = names[j]["inp"]
+        if j + 1 < n:
+            names[j]["o3"].last = max(readers(j + 1, "in") + readers(j + 1, "b"))
         else:
-            until = at[j + 1][0 if chain and blocks[j + 1].down else "add"]
-        outs.append(Buffer("o3.%d" % j, b.size("out"), t["add"], until))
-    names[0]["inp"] = Buffer("inp", blocks[0].size("in"), 0, 0)
-    for j, b in enumerate(blocks):
-        names[j]["o3"] = outs[j]
+            names[j]["o3"].last = ntasks  # read by the output DMA, after the end
         if j:
-            names[j]["inp"] = outs[j - 1]
-        if chain:  # an identity block's add reads what conv 1 reads
-            if j:
-                names[j]["mid"] = outs[j - 1]
-            if not b.down:
-                names[j]["b"] = names[j]["mid"]
-        elif j:
-            names[j]["b"] = outs[j - 1]
-    own = ["mid", "sh", "o0", "o1", "o2", "o3"]
-    activations = [names[0]["inp"]] + [x[key] for j, x in enumerate(names) for key in own
-                                       if key in x and (key != "mid" or not chain or not j)]
+            names[j]["b"] = names[j]["inp"]
+        elif not chain:
+            names[j]["b"] = None  # loaded a second time, below
+        if chain and "b" not in names[j]:
+            names[j]["b"] = names[j]["mid"]
+    outs = [x["o3"] for x in names]
+    activations = [first] + [x[key] for x in names for key in OWN if isinstance(x.get(key), Buffer)
+                             and x[key] is not first and x[key].name.startswith(key)]
     # separate blocks load the first one's input a second time for its add. Which load time, order of placement and which
     # adds write over their own first operand: take the first combination that fits, fewest in-place adds and earliest load
     # first. A chained program's last add changes layout and cannot work in place
@@ -301,7 +329,7 @@ def plan(blocks, chain):
         merged = {}
         for j in range(n):
             if in_place[j]:
-                merged[outs[j]] = names[j]["o2"]
+                merged[outs[j]] = names[j][blocks[j].add_operand]
         todo = []
         for b in order:
             if b in merged:
@@ -322,15 +350,15 @@ def plan(blocks, chain):
         break
     else:
         raise ValueError("activations do not fit on chip")
-    loads = [Load(names[0]["inp"], "input")]
+    loads = [Load(first, "input", 0)]
     if second:
         names[0]["b"] = second
-        loads.append(Load(second, "input"))
+        loads.append(Load(second, "input", at[0]["add"]))
     # weights: each loaded as early as it fits, but not more than WINDOW barriers before it is needed
     for j, b in enumerate(blocks):
         for key, kind, bytes_ in b.weights():
             task = at[j][kind]
-            for load_at in range(max(0, task - WINDOW + 1), task):
+            for load_at in range(max(0, task - WINDOW + 1), max(task, 1)):  # a first task's weights load at the start
                 buf = Buffer("%s.%d" % (key, j), bytes_, load_at, task)
                 if assign([buf], placed):
                     break
@@ -338,7 +366,7 @@ def plan(blocks, chain):
                 raise ValueError("weights do not fit on chip")
             placed.append(buf)
             names[j][key] = buf
-            loads.append(Load(buf, "const"))
+            loads.append(Load(buf, "const", task))
     return names, loads, max(b.addr + b.size for b in placed), ntasks
 
 
@@ -359,6 +387,12 @@ def chain_values(c, h, w, values, last):
 class Identity:
     """An identity block, from block_retarget.py: its descriptors are those of the template retargeted to its size."""
     down = False
+    add_operand = "o2"
+
+    def steps(self, copy, chain):
+        return ([("copy", "mid", self.size("in"), ["in"])] if copy else []) + [
+            (0, "o0", self.size(0), ["mid"]), (1, "o1", self.size(1), ["o0"]), (2, "o2", self.size(2), ["o1"]),
+            ("add", "o3", self.size("out"), ["o2", "mid" if chain else "b"])]
 
     def __init__(self, spec, h, w, layouts):
         blob = R.retarget(spec["template"], h, w, layouts, spec["qs"], spec["out_scale"])
@@ -401,9 +435,51 @@ class Identity:
         return out
 
 
+class Mlp:
+    """A transformer MLP block with its residual, on tokens, from mlp_block.py. h * w is the number of tokens."""
+    down = False
+    add_operand = "o1"
+
+    def __init__(self, spec, h, w, layouts):
+        self.template = M.Template(spec["template"], layouts)
+        self.S, self.H, self.F = h * w, self.template.H, self.template.F
+        M.check_shape(self.S, self.H, self.F)
+        self.c, self.s = (self.H, self.F, self.F, self.H), 1
+        self.qs = spec["qs"]
+        if int(self.qs[1]["x_zp"]) != int(self.qs[0]["y_zp"]) or np.float32(self.qs[1]["x_scale"]) != np.float32(
+                self.qs[0]["y_scale"]):
+            raise ValueError("the second linear layer must read the first one's output quantization")
+        self.post, self.add = M.quantization(self.qs, spec["out_scale"], spec["out_zp"])
+
+    def size(self, what):
+        return self.S * (self.F if what == 0 else self.H)
+
+    def steps(self, copy, chain):
+        return [(0, "o0", self.size(0), ["in"]), (1, "o1", self.size(1), ["o0"]), ("add", "o3", self.size("out"), ["o1", "in"])]
+
+    def weights(self):
+        return [("w0", 0, N.weight_bytes(self.H, self.F, 1)), ("w1", 1, N.weight_bytes(self.F, self.H, 1))]
+
+    def tasks(self, p, chain, last):
+        p = dict(p, **{"in": p["inp"]})
+        values = M.values(self.S, self.H, self.F, p, self.post, self.add)
+        t = self.template
+        return [(kind, values[(INV, i)], values[(VAR, i)], t.inv[i * INV_BYTES:(i + 1) * INV_BYTES],
+                 t.var[i * VAR_BYTES:(i + 1) * VAR_BYTES]) for i, kind in enumerate((0, 1, "add"))]
+
+    def weight_blocks(self, p):
+        return self.template.weight_blocks(self.qs, p)
+
+
 class Down:
     """A block with a convolution shortcut, from down_block.py."""
     down = True
+    add_operand = "o2"
+
+    def steps(self, copy, chain):
+        return ([("copy", "mid", self.size("in"), ["in"])] if copy else []) + [
+            ("short", "sh", self.size("sh"), ["mid"]), (0, "o0", self.size(0), ["mid"]), (1, "o1", self.size(1), ["o0"]),
+            (2, "o2", self.size(2), ["o1"]), ("add", "o3", self.size("out"), ["o2", "sh"])]
 
     def __init__(self, spec, h, w, layouts):
         self.template = W.Template(spec["template"], layouts)
@@ -449,23 +525,28 @@ def blocks(path, h, w, layouts, quants, relays=True, layout=None):
 def run(skeleton, h, w, layouts, specs, relays=True, layout=None):
     """The blob running the blocks `specs` one after another on an input of height h and width w. Each is a dict with
     `template`, `qs` (three conv quantization dicts), `out_scale`, and for a block with a convolution shortcut `short` (its
-    quantization dict) and `stride`. `skeleton` is a one-block identity blob, which supplies the ELF sections that do not
-    depend on the blocks. `relays` False leaves the relays out, which is unsafe once barriers are reused: only for showing
+    quantization dict) and `stride`. A transformer MLP block has "mlp": True, `qs` of its two linear layers and `out_zp`; a
+    run of them works on h * w tokens. `skeleton` is a one-block identity blob, or for MLP blocks one MLP block's blob of
+    the same hidden size, which supplies the ELF sections that do not depend on the blocks. `relays` False leaves the relays out, which is unsafe once barriers are reused: only for showing
     that barrier_check.py notices. `layout` is "chained", "separate" or None for the module's choice."""
     assert layout in (None, "chained", "separate")
     n = len(specs)
     for j in range(1, n):
-        if np.float32(specs[j]["qs"][0]["x_scale"]) != np.float32(specs[j - 1]["out_scale"]):
-            raise ValueError("block %d's input scale must be block %d's output scale" % (j + 1, j))
+        if np.float32(specs[j]["qs"][0]["x_scale"]) != np.float32(specs[j - 1]["out_scale"]) or int(
+                specs[j]["qs"][0]["x_zp"]) != int(specs[j - 1].get("out_zp", 0)):
+            raise ValueError("block %d's input quantization must be block %d's output quantization" % (j + 1, j))
+    tokens = bool(specs[0].get("mlp"))
+    if any(bool(s.get("mlp")) != tokens for s in specs):
+        raise ValueError("MLP blocks on tokens cannot be mixed with conv blocks")
     regs = Registers(layouts)
     parts, hh, ww = [], h, w
     for spec in specs:
-        part = (Down if spec.get("short") is not None else Identity)(spec, hh, ww, layouts)
+        part = (Mlp if tokens else Down if spec.get("short") is not None else Identity)(spec, hh, ww, layouts)
         if parts and part.c[0] != parts[-1].c[3]:
             raise ValueError("a block of %d input channels after one of %d output channels" % (part.c[0], parts[-1].c[3]))
         parts.append(part)
         hh, ww = hh // part.s, ww // part.s
-    plain = not any(p.down for p in parts) and len({tuple(p.c) for p in parts}) == 1
+    plain = all(isinstance(p, Identity) for p in parts) and len({tuple(p.c) for p in parts}) == 1
     if layout == "separate" and not plain:
         raise ValueError("only identity blocks of one shape can be separate")
     refusal = None
@@ -483,16 +564,25 @@ def run(skeleton, h, w, layouts, specs, relays=True, layout=None):
         raise refusal
     nbar = ntasks + 3
     assert nbar <= PHYSICAL_BARRIERS * SLOTS
-    elf = Elf(R.retarget(skeleton, h, w, layouts))
-    with tempfile.NamedTemporaryFile() as f:
-        f.write(elf.bytes())
-        f.flush()
-        parsed = R.read_template(f.name, layouts)
-    own, dmas = parsed[3][0], parsed[5]
-    reshape_io(elf, (own[0], h, w), (own[0], h, w), (parts[0].c[0], h, w), (parts[-1].c[3], hh, ww))
-
     def descriptor(section, index):
         return bytearray(elf.section(section)[index * DMA:(index + 1) * DMA])
+
+    if tokens:
+        # an MLP block's blob: the input load follows the DPU FIFO write in list 0.0, the first weight load heads list 1.0
+        # and the output is the last transfer of list 0.1
+        elf = Elf(open(skeleton, "rb").read())
+        own = M.Template(skeleton, layouts)
+        reshape_tokens(elf, (own.S, own.H), (h * w, parts[0].H))
+        dmas = {"inp": ("task.dma.0.0", 5), "w0": ("task.dma.1.0", 0),
+                "o3": ("task.dma.0.1", len(elf.section("task.dma.0.1")) // DMA - 1)}
+    else:
+        elf = Elf(R.retarget(skeleton, h, w, layouts))
+        with tempfile.NamedTemporaryFile() as f:
+            f.write(elf.bytes())
+            f.flush()
+            parsed = R.read_template(f.name, layouts)
+        own, dmas = parsed[3][0], parsed[5]
+        reshape_io(elf, (own[0], h, w), (own[0], h, w), (parts[0].c[0], h, w), (parts[-1].c[3], hh, ww))
 
     protos = {"fifo": descriptor("task.dma.0.0", 0), "inv": descriptor("task.dma.0.0", 1),
               "var": descriptor("task.dma.0.0", 2), "start": descriptor("task.dma.0.0", 3),
@@ -551,8 +641,7 @@ def run(skeleton, h, w, layouts, specs, relays=True, layout=None):
             kind = "const"
         # the input loads of the template start right after the DPU FIFO write, in their list's order
         wait = x.wait if x.source == "const" or x.wait else None
-        return entry(kind, x.buffer.size, 0, CMX + x.buffer.addr, wait, 1 + x.buffer.last if x.buffer.name != "b" else 5,
-                     reloc)
+        return entry(kind, x.buffer.size, 0, CMX + x.buffer.addr, wait, 1 + x.reader, reloc)
 
     assert len(variants) == ntasks * VAR_BYTES
     constant_symbol = ("symtab", "buffer.Constant.0.constant")
