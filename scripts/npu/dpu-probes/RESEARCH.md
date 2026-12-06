@@ -1247,3 +1247,34 @@ numpy or closer (fp16 partial sums leave about 1 % one step off either way).
 
 With this, all four of PLaMo 3's projections (qkv, o, gate/up, down) come out of our scheduler at the compiler's speed.
 What a whole layer still needs from the compiler: RMSNorm, RoPE, attention and SiLU (SHAVE), and joining the pieces.
+
+## SHAVE tasks (`shave_task.py`)
+
+PLaMo's other ops run on the two SHAVE units, from kernels the compiler ships (`sw_runtime_kernels`). What a SHAVE task
+is in a blob, read from the driver compiler's blobs of single ops on fp16 tensors (`chain_decode` now also decodes
+`VpuActKernelRange` and `VpuActKernelInvocation` from types.td):
+
+- `shave.text` holds the kernels' code, `shave.data` their data, `shave.runtime` the SHAVE runtime (`program.nnrt_config`
+  points at it). A range (`task.shave.range.0.k`, 40 bytes) is one kernel: entry 0x1D000000, code size, a relocation to
+  its text. An invocation (`task.shave.invocation.0.k`, 96 bytes) is one call on SHAVE unit k: its range's on-chip address,
+  wait and post barriers, `invo_index`, `kernel_range_index`, the next invocation's address (`next_aki_wl_addr`), and
+  relocations to its argument block in `shave.params` and to `shave.data`.
+- The head of DMA list 0.0 copies each unit's ranges and invocations on chip, then two 4-byte writes to 0x2F00C000 and
+  0x2F00C020 start the units (words of the constant buffer), as the DPU FIFO write does; each unit is a work item.
+- An argument block holds the kernel's arguments. Its tensors are memref descriptors of 40 bytes: address, 0, 1, rank, a
+  pointer to the dims (u32, innermost first) and one to the strides (u64, in bits), element type (2 = fp16), order 0x4321,
+  0, 2. Those two pointers are the block's relocations, so any kernel's tensors can be found without its argument struct;
+  scalars sit between (Swish's beta 1.0, RMSNorm's epsilon, Softmax's axis and sizes).
+
+What the compiler makes of PLaMo's ops alone, at 4 tokens: RMSNorm (x / sqrt(mean(x^2) + eps) * g) is one kernel, two
+invocations (input, gain broadcast as one row, output); Softmax over [24, 16, 271] one kernel, two invocations of 12
+heads; SiLU(a) * b two kernels in eight invocations (channels and tokens tiled); Add a DPU task.
+
+**Retargeting** (`ElementwiseTemplate`, `shave_retarget_verify.py`): an elementwise kernel's blob, whose invocations each
+take a share of the tokens, rewritten for another [1, S, N]: the argument blocks' addresses, dims and strides, the input
+and output transfers, the on-chip size and the graph's input and output descriptions (`reshape_tokens16`). From the
+compiler's Swish on [1, 4, 2560], our blobs for 4 x 2560, 8 x 2560, 2 x 4096, 16 x 4096 and 16 x 10240 give the same
+bytes as the compiler's own blob of each size on the device (and numpy within 0.0058).
+
+Next: a SHAVE program builder like the DPU scheduler's (our own tiling: any number of invocations per unit, their
+barriers, descriptor loads and doorbells), then SHAVE and DPU tasks in one program.
