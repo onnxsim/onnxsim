@@ -201,14 +201,14 @@ def reshape_tokens(elf, skeleton, net):
         struct.pack_into("<Q", elf.section("symtab.io.Network%s" % side), 40, net[0] * net[1])
 
 
-def reshape_linear(elf, skeleton, net):
+def reshape_linear(elf, skeleton, net, bits=8):
     """Give the skeleton's token tensors [1, S, K] in and [1, S, N] out, as (S, K, N), the run's: per side the size in
     bits, a row in bits, (1, S) and the row length in the strides' record, and S and the row length in the shape table."""
     def fields(S, K, N_):
         out = []
         for bases, hw_at, H in ((T.META_IN, T.META_HW[0], K), (T.META_OUT, T.META_HW[1], N_)):
             for b in bases:
-                out += [("MetadataSection", b + off, 8, v) for off, v in ((0, S * H * 8), (8, H * 8), (64, 1 | S << 32), (72, H))]
+                out += [("MetadataSection", b + off, 8, v) for off, v in ((0, S * H * bits), (8, H * bits), (64, 1 | S << 32), (72, H))]
             out += [("MetadataSection", hw_at - 8, 8, S), ("MetadataSection", hw_at, 8, H)]
         return out
 
@@ -216,7 +216,7 @@ def reshape_linear(elf, skeleton, net):
         data = elf.section(section)
         assert int.from_bytes(data[off:off + nbytes], "little") == was, (section, off)
         data[off:off + nbytes] = now.to_bytes(nbytes, "little")
-    for side, size in (("Input", net[0] * net[1]), ("Output", net[0] * net[2])):
+    for side, size in (("Input", net[0] * net[1] * bits // 8), ("Output", net[0] * net[2] * bits // 8)):
         elf.resize("io.Network%s.0" % side, size)
         struct.pack_into("<Q", elf.section("symtab.io.Network%s" % side), 40, size)
 
@@ -837,11 +837,38 @@ def check_pushes(lists, ntasks, pushes):
             raise AssertionError("task %d signals barrier %d before its push" % (j, 2 + j))
 
 
-def linear(template, S, layouts, q):
+def config_protos(elf, path, layouts):
+    """The records of a template's program head by what they do: the barrier table write, the DPU invariant and variant
+    loads, the start and the DPU FIFO write (entries 0 to 4 of list 0.0 in a blob of DPU tasks only)."""
+    dec = C.decode(path, layouts)
+    head = sorted(k for k in dec if k[0] == "task.dma.0.0")
+    source = {}
+    rel = elf.section("rela.task.dma.0.0.symtab")
+    for j in range(len(rel) // 24):
+        at, info, _ = struct.unpack_from("<QQq", rel, 24 * j)
+        if at % DMA == 40:
+            source[at // DMA] = elf.symbol_name(info >> 32)
+    pick = {}
+    for _, i in head:
+        f = dec[("task.dma.0.0", i)]
+        name = source.get(i, "")
+        role = ("fifo" if f["dma_dst_addr.dma_dst"] == 0x2F010000 else "doorbell" if f["dma_dst_addr.dma_dst"] == 0x2F000000
+                else "inv" if name == INV + ".0.0" else "var" if name == VAR + ".0.0"
+                else "start" if name == "buffer.DDR.0" and not f["dma_width.dma_width_src"] else None)
+        if role and role not in pick:
+            pick[role] = bytearray(elf.section("task.dma.0.0")[i * DMA:(i + 1) * DMA])
+    return pick
+
+
+def linear(template, S, layouts, q, pre=None):
     """The blob of one int8 linear layer on S tokens whose weights are streamed through on-chip memory (linear_block.py):
     one task per chunk of the template's output channels, weights double-buffered and loaded on both DMA lists, each
     chunk's output written to its columns of the network output. `q`: weights [N, K, 1, 1] int8, w_scale [N], bias [N] or
-    None, x_scale, x_zp, y_scale, y_zp."""
+    None, x_scale, x_zp, y_scale, y_zp (no zero points or scales of x and y for fp16 activations).
+
+    `pre` puts a SHAVE kernel before the layer in the same program: dict(kernel=shave_task.TokenKernel of the template,
+    tile=tokens an invocation, constants=its row tensors' values). Then the graph's input goes to the kernel, whose output
+    is the layer's input on chip; the template is a compiler blob of the kernel and one chunk of the layer."""
     t = LB.Template(template, layouts)
     K, c = t.K, t.c
     N_ = q["weights"].shape[0]
@@ -853,19 +880,21 @@ def linear(template, S, layouts, q):
     final = nbar - 1
     regs = Registers(layouts)
     elf = Elf(open(template, "rb").read())
-    reshape_linear(elf, (t.S, K, t.N), (S, K, N_))
+    e = t.e  # bytes an activation: 1 (uint8) or 2 (fp16)
+    reshape_linear(elf, (t.S, K, t.N), (S, K, N_), 8 * e)
 
     def descriptor(section, index):
         return bytearray(elf.section(section)[index * DMA:(index + 1) * DMA])
 
-    protos = {"fifo": descriptor("task.dma.0.0", 0), "inv": descriptor("task.dma.0.0", 1),
-              "var": descriptor("task.dma.0.0", 2), "start": descriptor("task.dma.0.0", 3),
-              "doorbell": descriptor("task.dma.0.0", 4)}
+    protos = config_protos(elf, template, layouts)
     protos.update({k: descriptor(*v) for k, v in t.dmas.items()})
-    # on-chip: the input, two weight buffers and two output buffers
+    # on-chip: the input, two weight buffers and two output buffers (and with a kernel before: the graph's input and the
+    # kernel's row tensors; the kernel's output is the layer's input)
     wbytes = N.weight_bytes(K, c, 1)
     at, place = HEAP, {}
-    for name, size in (("in", S * K), ("w0", wbytes), ("w1", wbytes), ("o0", S * c), ("o1", S * c)):
+    rows = sum(r == "row" for r, _ in pre["kernel"].roles) if pre else 0
+    extra = ([("x", S * K * e)] + [("row%d" % i, K * 2) for i in range(rows)]) if pre else []
+    for name, size in [("in", S * K * e), ("w0", wbytes), ("w1", wbytes), ("o0", S * c * e), ("o1", S * c * e)] + extra:
         place[name] = at
         at += -(-size // 256) * 256
     end = at
@@ -874,11 +903,20 @@ def linear(template, S, layouts, q):
     slots = descriptor_slots(n)
     table = PHYSICAL_BARRIERS * SLOTS  # barriers whose counts the first FIFO write holds
     halves = [(r, h) for r in range(1, -(-nbar // table)) for h in (0, 1) if table * r + 8 * h < nbar]
-    pushes = {rh: TILE_FIFO_BARRIERS + BARRIER_TABLE + PUSH_BYTES * k for k, rh in enumerate(halves)}
-    constant = bytearray(TILE_FIFO_BARRIERS + BARRIER_TABLE + PUSH_BYTES * len(halves))
-    struct.pack_into("<I", constant, 0, slots[0][1] >> 5)
+    # the constant buffer starts with the DPU FIFO word and the barrier table; with SHAVE units the words of their FIFOs
+    # come first (0 and 0x40), then the DPU's (0x80) and the table (0xC0), as the compiler lays them out
+    dpu_word, table_at = (0x80, 0xC0) if pre else (0, TILE_FIFO_BARRIERS)
+    pushes = {rh: table_at + BARRIER_TABLE + PUSH_BYTES * k for k, rh in enumerate(halves)}
+    constant = bytearray(table_at + BARRIER_TABLE + PUSH_BYTES * len(halves))
+    struct.pack_into("<I", constant, dpu_word, slots[0][1] >> 5)
+    shave = None
+    if pre:  # its invocations wait for barrier 0 (the start and the input) and signal 1, which the first DPU task waits for
+        shave = pre["kernel"].attach(elf, regs, S, pre["tile"], place["x"], place["in"], constant, pre["constants"],
+                                     [place["row%d" % i] for i in range(rows)], 0, 1)
+        for at_, word in shave["words"].items():
+            struct.pack_into("<I", constant, at_, word)
     invariants, variants, weight_at = bytearray(), bytearray(), []
-    post = (int(q["x_zp"]), int(q["y_zp"]))
+    post = None if t.fp16 else (int(q["x_zp"]), int(q["y_zp"]))
     for i in range(n):
         p = {"in": place["in"], "out": place["o%d" % (i % 2)], "w": place["w%d" % (i % 2)]}
         inv, var = bytearray(t.inv), bytearray(t.var)
@@ -915,11 +953,16 @@ def linear(template, S, layouts, q):
                            relocs=((40, "symtab", VAR + ".0.0", VAR_BYTES * first),))]
 
     batches = -(-n // REGION)
-    config = ([(bytearray(protos["fifo"]), None, None, ((40, *constant_symbol, TILE_FIFO_BARRIERS),), True)]
+    config = ([(bytearray(protos["fifo"]), None, None, ((40, *constant_symbol, table_at),), True)]
               + [e + (False,) for b in range(min(batches, 2)) for e in descriptors(b)]
+              + (shave["loads"] if shave else [])
               + [make_entry(protos["start"], post=0, relocs=((40, "symtab", "buffer.DDR.0", 0),
-                                                              (48, "symtab", "buffer.DDR.0", 0))) + (False,),
-                 make_entry(protos["doorbell"], wait=0, relocs=((40, *constant_symbol, 0),)) + (True,)])
+                                                              (48, "symtab", "buffer.DDR.0", 0))) + (False,)])
+    if shave:  # the input and the kernel's rows, both signalling barrier 0, before the DPU FIFO write that waits for it
+        config += [entry("inp", None, 0, ((40, "symtab.io.NetworkInput", "io.NetworkInput.0", 0),), dst=CMX + place["x"],
+                         widths=(S * K * e, S * K * e)) + (False,)] + shave["row_loads"]
+    config += [make_entry(protos["doorbell"], wait=0, relocs=((40, *constant_symbol, dpu_word),)) + (True,)]
+    config += shave["doorbells"] if shave else []
 
     def push(r, h, wait):
         """The barrier FIFO write of the next four slots of physical barriers 8h..8h+7 (round r), from the constant."""
@@ -952,18 +995,21 @@ def linear(template, S, layouts, q):
                          dst=CMX + place["w%d" % (i % 2)], widths=(wbytes, wbytes)) + (bool(out),))
         return out
 
-    inputs = [entry("inp", None, 1, ((40, "symtab.io.NetworkInput", "io.NetworkInput.0", 0),), dst=CMX + place["in"],
-                    widths=(S * K, S * K))]
+    inputs = [] if shave else [entry("inp", None, 1, ((40, "symtab.io.NetworkInput", "io.NetworkInput.0", 0),),
+                                      dst=CMX + place["in"], widths=(S * K * e, S * K * e))]
     # chunk i's output goes once task i is done, and frees its buffer for task i + 2
     outputs = [entry("output", 2 + i, 3 + i if i + 2 < n else final,
-                     ((48, "symtab.io.NetworkOutput", "io.NetworkOutput.0", i * c),), src=CMX + place["o%d" % (i % 2)],
-                     widths=(S * c, c), rows=(S, N_) if S > 1 else None) for i in range(n)]
+                     ((48, "symtab.io.NetworkOutput", "io.NetworkOutput.0", i * c * e),), src=CMX + place["o%d" % (i % 2)],
+                     widths=(S * c * e, c * e), rows=(S, N_ * e) if S > 1 else None) for i in range(n)]
     lists = {"task.dma.0.0": config + inputs + [e for i in range(1, n, 2) for e in load(i)],
              "task.dma.1.0": [e for i in range(0, n, 2) for e in load(i)], "task.dma.0.1": outputs}
     check_pushes(lists, n, pushes)
-    if n <= REGION:  # as before: the compiler's order flags (list heads and the DPU FIFO write), byte for byte
+    if shave:
+        pre["kernel"].set_work_items(elf, regs, lists)
+    elif n <= REGION:  # as before: the compiler's order flags (list heads and the DPU FIFO write), byte for byte
         lists = {k: [e[:4] for e in v] for k, v in lists.items()}
-    return finish(elf, regs, lists, n, nbar, constant, invariants, variants, end, pushes)
+    return finish(elf, regs, lists, n, nbar, constant, invariants, variants, end, pushes, table_at,
+                  shave["others"] if shave else ())
 
 
 

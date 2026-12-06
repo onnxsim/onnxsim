@@ -1289,7 +1289,7 @@ on list 0.1; work items for those two, and `mapped_inference`'s work item counts
 start, 1 loads, 2 every invocation (each waits for 1), 3 the output (final). `blob_sched.finish()` writes the lists and
 counts (it now takes the table's offset and the barrier uses of SHAVE invocations, and allows a blob without DPU tasks).
 
-Two things that cost a debugging round each:
+Three things that cost a debugging round each:
 
 - Relocations of the argument block's pointers are type 4 (a 32-bit write); written as type 0 (64-bit, as the transfers'
   addresses are) each one overwrote the strides pointer after it, and every invocation ran on nothing: the output was
@@ -1310,4 +1310,41 @@ Two things that cost a debugging round each:
 | 16 | 4 | 4 | 0.0045 | 0.0045 | yes | 0.092 | 0.100 |
 | 32 | 2 | 16 | 0.0041 | 0.0041 | no (the compiler tiles it otherwise) | 0.119 | 0.121 |
 
-Next: SHAVE and DPU tasks in one program.
+### fp16 activations with int8 weights (`linear_block.Template`, `blob_sched.linear()`)
+
+PLaMo's layers are fp16 activations times int8 weights. The compiler's linear task for that differs from the uint8 one in
+its modes only (`odu_cfg.dtype` 4, `wmode` 2, fp16 PPE with open clamps); the shape rules of `linear_block.values()` hold
+as they are. Its weight records hold the multiplier (the weight scale, fp32) and no bias, and the weights are stored as
+they are (uint8 layers store them offset by 0x80). The compiler does not keep our codes: it folds `Cast(int8) * scale` to
+fp16 weights and quantizes them again with its own scales, so its blob is compared by error. `Template` reads either kind
+(`fp16` when the output is dtype 4), finds its transfers by what they move rather than by position, and `linear()` sizes
+the input, output buffers, output transfers and graph descriptions by the element size.
+
+On the NPU (relative error against numpy; interleaved medians, ms): 2560 -> 2560 at 4 and 16 tokens 0.00033 and 0.00028
+(compiler 0.00035, 0.00033), 0.252 ms (compiler 0.214); gate/up 2560 -> 20480, 128 tasks, 0.00031 (0.00040), 1.22 ms
+(1.21). The small layer is 17 % slower: the compiler splits each fp16 weight load in two across both DMA lists and its
+outputs over two lists (not tried yet). A first timing that showed 1.0 ms for 16 tokens was the benchmark: it reopened
+graphs; the same blobs timed alternately in one process are equal.
+
+### SHAVE and DPU tasks in one program (`linear(..., pre=...)`, `mixed_verify.py`)
+
+`linear()` with `pre` puts a SHAVE kernel before the layer: the template is the compiler's blob of RMSNorm (constant gain)
+followed by one chunk of the layer, whose program shows where things go when both engines are used. Its constant buffer
+holds the SHAVE units' FIFO words at 0 and 0x40, the DPU's at 0x80 and the barrier table at 0xC0, and its SHAVE ranges and
+invocations end at 0x10680 / 0x10F00 (unit 0) and 0x11780 / 0x12000 (unit 1), clear of the DPU ring (up to 0x10400). The
+program: the table, the DPU descriptors, the SHAVE descriptors, the start, the graph's input and the gain (both signalling
+barrier 0, and placed before the DPU FIFO write, which waits for barrier 0 and would otherwise block the list before them),
+the DPU FIFO write, the SHAVE FIFO writes; the SHAVE invocations wait for barrier 0 and signal barrier 1, which DPU task 0
+waits for anyway. `TokenKernel.attach()` writes a kernel's argument blocks, ranges and invocations into any program,
+`set_work_items()` the work items of the lists used. Programs without SHAVE are unchanged (53 byte-identical).
+
+| tokens | outputs | DPU tasks | SHAVE invocations | relative error, ours | compiler's | ms, ours | compiler's |
+|---|---|---|---|---|---|---|---|
+| 4 | 2560 | 16 | 2 | 0.00066 | 0.00071 | 0.27-0.31 | 0.24-0.26 |
+| 16 | 2560 | 16 | 4 | 0.00056 | 0.00057 | 0.27-0.32 | 0.25-0.27 |
+| 4 | 20480 | 128 | 4 | 0.00070 | 0.00060 | 1.24-1.37 | 1.23-1.32 |
+| 16 | 20480 | 128 | 2 | 0.00056 | 0.00056 | 1.25-1.26 | 1.24-1.26 |
+
+The small layer's gap is the fp16 linear's (above); the SHAVE part costs nothing visible. What a PLaMo layer still needs:
+the other kernels (RoPE, Softmax, SwiGLU's product) through the same `attach()`, attention's matmuls on the DPU, and
+programs that chain more than one stage.
