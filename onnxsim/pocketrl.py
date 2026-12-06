@@ -359,6 +359,65 @@ def _prune(
     return live
 
 
+def _swaps_last_two(node: onnx.NodeProto) -> Optional[int]:
+    """The rank of a ``Transpose`` that swaps only its last two axes, or
+    ``None`` for any other node."""
+    if node.op_type != "Transpose":
+        return None
+    perm = next((list(a.ints) for a in node.attribute if a.name == "perm"), None)
+    if not perm or len(perm) < 2:
+        return None
+    r = len(perm)
+    return r if perm == list(range(r - 2)) + [r - 1, r - 2] else None
+
+
+def _fold_transposed_matmuls(model: onnx.ModelProto) -> int:
+    """Rewrites ``Transpose(MatMul(Transpose(A), B))`` -- both transposes
+    swapping the last two axes -- as the equal ``MatMul(Transpose(B), A)``,
+    in place. Returns how many were rewritten.
+
+    The MatMul gradient rule emits this shape for the gradient of attention's
+    ``K^T`` (``dK = (Q^T dS)^T``). It is one transpose shorter rewritten, and
+    OpenVINO's GPU plugin (2026.5, f32) miscompiles the original form when
+    there is more than one head of size 128 or 256: Qwen2.5-1.5B's gradients
+    came out ~1e6x too large. B's rank must equal A's (no broadcasting
+    between them), which shape inference on the skeleton tells."""
+    nodes = list(model.graph.node)
+    producer = {o: n for n in nodes for o in n.output}
+    inferred = _infer(model)
+    ranks = {
+        vi.name: len(vi.type.tensor_type.shape.dim)
+        for vi in list(inferred.graph.input)
+        + list(inferred.graph.value_info)
+        + list(inferred.graph.output)
+        if vi.type.tensor_type.HasField("shape")
+    }
+    ranks.update({t.name: len(t.dims) for t in model.graph.initializer})
+    out: List[onnx.NodeProto] = []
+    count = 0
+    for node in nodes:
+        r = _swaps_last_two(node)
+        mm = producer.get(node.input[0]) if r else None
+        if r is None or mm is None or mm.op_type != "MatMul":
+            out.append(node)
+            continue
+        inner = producer.get(mm.input[0])
+        if inner is None or _swaps_last_two(inner) != r or ranks.get(mm.input[1]) != r:
+            out.append(node)
+            continue
+        a, b = inner.input[0], mm.input[1]
+        perm = list(range(r - 2)) + [r - 1, r - 2]
+        bt = f"{node.output[0]}__bt"
+        out.append(onnx.helper.make_node("Transpose", [b], [bt], perm=perm))
+        out.append(onnx.helper.make_node("MatMul", [bt, a], [node.output[0]]))
+        count += 1
+    if count:
+        live = _prune(out, [o.name for o in model.graph.output])
+        del model.graph.node[:]
+        model.graph.node.extend(live)
+    return count
+
+
 def _strip_noop_casts(model: onnx.ModelProto) -> onnx.ModelProto:
     """Removes ``Cast`` nodes whose target type is the type the input already
     has -- e.g. the ``.to(float32)`` an RMSNorm does around its variance, which
@@ -927,6 +986,7 @@ def build_policy_step(
     model = _model_from(
         b, extra_inputs=inputs, outputs=out_list, name=f"pocketrl_{method}_step"
     )
+    _fold_transposed_matmuls(model)
     used = {i for n in model.graph.node for i in n.input}
     kept_inits = [t for t in model.graph.initializer if t.name in used]
     del model.graph.initializer[:]

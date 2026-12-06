@@ -185,3 +185,10 @@ hidden 896, tied embeddings; B=2, T=256), resident memory after 3 updates:
 
 Parity with the two-buffer and ONNX Runtime runs is checked in
 `tests/test_pocketrl.py`.
+
+The step graph also rewrites `Transpose(MatMul(Transpose(A), B))` (both
+transposes swapping the last two axes) into the equal `MatMul(Transpose(B), A)`.
+This is the gradient of attention's `Kᵀ`. OpenVINO's GPU plugin (2026.5, f32
+hint) miscompiles the original form when there is more than one head of size
+128 or 256, which made Qwen2.5-Math-1.5B's gradients come out about 1e6× too
+large on the B60. The rewritten form is also one transpose shorter.

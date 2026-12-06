@@ -629,3 +629,36 @@ def test_step_graph_has_no_dead_nodes():
     used |= {o.name for o in step.model.graph.output}
     dead = [n.output[0] for n in step.model.graph.node if not set(n.output) & used]
     assert dead == []
+
+
+def test_fold_transposed_matmuls():
+    # dK = (Q^T dS)^T, as the MatMul rule emits it for attention's K^T, next
+    # to a broadcast case (2-D B against 3-D A) that must be left alone.
+    model = parser.parse_model(
+        """
+        <ir_version: 8, opset_import: ["" : 17]>
+        g (float[2, 3, 4, 5] q, float[2, 3, 4, 4] ds, float[3, 4, 5] a, float[4, 6] w)
+            => (float[2, 3, 4, 5] dk, float[3, 6, 5] bc) {
+            qt = Transpose <perm = [0, 1, 3, 2]> (q)
+            m = MatMul (qt, ds)
+            dk = Transpose <perm = [0, 1, 3, 2]> (m)
+            at = Transpose <perm = [0, 2, 1]> (a)
+            m2 = MatMul (at, w)
+            bc = Transpose <perm = [0, 2, 1]> (m2)
+        }
+        """
+    )
+    rng = np.random.default_rng(0)
+    feeds = {
+        i.name: rng.standard_normal(
+            [d.dim_value for d in i.type.tensor_type.shape.dim]
+        ).astype(np.float32)
+        for i in model.graph.input
+    }
+    before = ort.InferenceSession(model.SerializeToString()).run(None, feeds)
+    assert pocketrl._fold_transposed_matmuls(model) == 1
+    ops = [n.op_type for n in model.graph.node]
+    assert ops.count("Transpose") == 3  # dk: 2 -> 1; bc untouched
+    after = ort.InferenceSession(model.SerializeToString()).run(None, feeds)
+    for x, y in zip(before, after):
+        np.testing.assert_allclose(x, y, rtol=1e-6, atol=1e-6)
