@@ -120,6 +120,7 @@ def train(
     device: str = "CPU",
     matmul_dtype: Optional[str] = None,
     loss_scale: float = 1.0,
+    inplace_state: bool = False,
 ) -> List[Dict[str, float]]:
     rng = np.random.default_rng(seed)
     seq = PROMPT_LEN + max_new_tokens
@@ -128,7 +129,7 @@ def train(
     trainer = pocketrl.ActGRATrainer(
         forward, batch=batch, seq=seq, rank=rank, refresh=refresh, lr=lr,
         method=method, frozen=["lm_head"], seed=seed, backend=backend, device=device,
-        matmul_dtype=matmul_dtype, loss_scale=loss_scale,
+        matmul_dtype=matmul_dtype, loss_scale=loss_scale, inplace_state=inplace_state,
     )
     if save_step:
         import onnx
@@ -201,6 +202,8 @@ def main() -> None:
     p.add_argument("--device", default="CPU", help="OpenVINO device, e.g. GPU")
     p.add_argument("--matmul-dtype", choices=["bfloat16", "float16"], default=None)
     p.add_argument("--loss-scale", type=float, default=1.0)
+    p.add_argument("--inplace-state", action="store_true",
+                   help="openvino: one device buffer per state tensor, updated in place")
     args = p.parse_args()
     history = train(
         updates=args.updates, prompts=args.prompts, samples=args.samples,
@@ -208,6 +211,7 @@ def main() -> None:
         lr=args.lr, method=args.method, d_model=args.d_model, n_layer=args.n_layer,
         seed=args.seed, task=args.task, save_step=args.save_step, backend=args.backend,
         device=args.device, matmul_dtype=args.matmul_dtype, loss_scale=args.loss_scale,
+        inplace_state=args.inplace_state,
     )
     k = max(1, len(history) // 5)
     first = np.mean([h["reward"] for h in history[:k]])
