@@ -276,6 +276,15 @@ def main() -> int:
     ap.add_argument(
         "--device", default="cpu", help="cpu (numpy) or a torch device such as cuda"
     )
+    ap.add_argument(
+        "--head",
+        action="store_true",
+        help="also quantize lm_head (one scale per output row) from the final normed hidden states; "
+        "--layers 24-23 runs the layers without quantizing them",
+    )
+    ap.add_argument(
+        "--head-rows", type=int, default=16384, help="lm_head rows per GPTQ pass"
+    )
     a = ap.parse_args()
     if a.ids:
         ids = np.load(a.ids)
@@ -341,7 +350,37 @@ def main() -> int:
         np.savez(os.path.join(a.out, f"{li:02d}.npz"), **res)
         m._cache.clear()
         print(f"layer {li} in {time.time() - t:.1f}s", flush=True)
+    if a.head:
+        quantize_head(m, hs, a, torch_dev)
     return 0
+
+
+def quantize_head(m, hs, a, torch_dev):
+    """GPTQ of lm_head [vocab, H] on the final norm's outputs, rows in passes of --head-rows (each output row is
+    quantized independently given H). Writes head.npz: q [vocab, H] codes and s [1, vocab]."""
+    t = time.time()
+    gain = m.w("model.norm.weight")
+    H = 0
+    for h in hs:
+        x = h.cpu().numpy() if torch_dev else h
+        x = R.Plamo3Reference.rms(x, gain, 1.0).astype(np.float64)
+        H = H + x.T @ x
+    W = m.w("lm_head.weight")
+    qs, ss = [], []
+    for r0 in range(0, W.shape[0], a.head_rows):
+        Wr = W[r0 : r0 + a.head_rows]
+        if torch_dev:
+            q, sc = gptq_int4_group_torch(Wr, H, Wr.shape[1], torch_dev)
+        else:
+            q, sc = gptq_int4_group(Wr, H, G=Wr.shape[1])
+        qs.append(np.asarray(q))
+        ss.append(np.asarray(sc))
+    np.savez(
+        os.path.join(a.out, "head.npz"),
+        q=np.concatenate(qs, 0),
+        s=np.concatenate(ss, 1),
+    )
+    print(f"head in {time.time() - t:.1f}s", flush=True)
 
 
 if __name__ == "__main__":

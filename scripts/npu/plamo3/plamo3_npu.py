@@ -66,7 +66,11 @@ def int4_dequantize(b, name, q, s):
     if s.shape[0] != 1:
         raise ValueError("only per-column int4 (one group): the NPU compiler expands group-wise int4")
     K, N = q.shape
-    b.inits.append(h.make_tensor(name + "_q4", T.INT4, [K, N], np.asarray(q, np.int8).flatten().tolist()))
+    flat = np.asarray(q, np.int8).reshape(-1)
+    if flat.size % 2:
+        flat = np.append(flat, np.int8(0))
+    packed = ((flat[0::2] & 15) | ((flat[1::2] & 15) << 4)).astype(np.uint8)  # ONNX order: the first in the low half
+    b.inits.append(h.make_tensor(name + "_q4", T.INT4, [K, N], packed.tobytes(), raw=True))
     scale = b.const(name + "_s", s[0].astype(np.float32))
     return b.node("DequantizeLinear", [name + "_q4", scale], axis=1)
 
@@ -128,12 +132,19 @@ def export(checkpoint, out, cache_len, rows, int4):
         b = X._Builder()
         c = X._common(b, model)
         x = b.rms("hidden", b.const("g_norm", 1.0 + model.w("model.norm.weight")), c["eps"])
-        w = X._qconst(b, "lm_head", model.w("lm_head.weight").T.copy())
+        head4 = os.path.join(int4, "head.npz") if int4 else None
+        if head4 and os.path.exists(head4):  # GPTQ codes of lm_head (plamo3_gptq.py --head)
+            z = np.load(head4)
+            w = int4_dequantize(b, "lm_head", z["q"].T, z["s"])
+        else:
+            w = X._qconst(b, "lm_head", model.w("lm_head.weight").T.copy())
         b.nodes.append(h.make_node("MatMul", [x, w], ["logits"]))
         graph = h.make_graph(b.nodes, "plamo3_head", [h.make_tensor_value_info("hidden", T.FLOAT, [1, model.H])],
                              [h.make_tensor_value_info("logits", T.FLOAT, [1, model.c["vocab_size"]])], b.inits)
         proto = h.make_model(graph, opset_imports=[h.make_opsetid("", X.OPSET)])
         proto.ir_version = 9
+        if head4 and os.path.exists(head4):
+            to_opset21(proto)
         X._save(proto, path, True)
         model._cache.clear()
     path = os.path.join(out, "embed.npy")

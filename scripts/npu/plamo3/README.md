@@ -20,7 +20,10 @@ keeps packed; see below):
 
 ```sh
 plamo3_gptq.py CHECKPOINT QDIR --group 0 --text README.md ... --device cuda   # ~35 s per layer on an RTX 5050
+plamo3_gptq.py CHECKPOINT QDIR --group 0 --ids IDS.npy --device cuda --layers 24-23 --head  # the LM head only, ~12 s
 ```
+
+With `QDIR/head.npz` present, `export` writes the LM head as int4 too (133 MB instead of 265 MB).
 
 `TOKENIZER_PYTHON` is a Python with `numba` and `transformers` (for the checkpoint's `tokenization_plamo.py`). `--check`
 runs the float32 numpy reference (`plamo3_reference.py`) once over the prompt and the output, one layer's weights at a time.
@@ -33,6 +36,7 @@ runs the float32 numpy reference (`plamo3_reference.py`) once over the prompt an
 | int8, 16 | 0.48-0.54 s | 78 | 4.4 s |
 | int4 GPTQ, 16 | 0.37 s | 53 | 3.0 s |
 | int4 GPTQ, 16, without OpenVINO (Level Zero) | 0.32 s | 49 | 2.8 s |
+| the same with an int4 GPTQ LM head | 0.30 s | 46 | 2.6 s |
 
 The first three rows ran through OpenVINO (compile and inference); int8 rows are two runs each on an idle host,
 alternating; int4 one run (with turbo; the clock barely matters here). A pass of 16 rows costs about 7 ms more than a
@@ -43,6 +47,12 @@ and the head give bit-equal outputs to OpenVINO's blobs on random inputs, and th
 the ELF header area, plus the metadata OpenVINO appends. The run is a little faster: no OpenVINO tensors or infer
 request per layer, and the KV cache stays in the graphs' input buffers instead of being passed in every pass. Accuracy
 is unchanged (49 of 50 greedy tokens and the same logit errors as below).
+
+**int4 LM head** (GPTQ on the final norm's outputs, one scale per vocabulary row): the head's launch halves (about 6 to
+3 ms), so 46 ms per token. The translations stay word for word the same as with the int8 head, and the greedy agreement
+with the float reference too (paragraph 49 of 50, the Japanese sentence 11 of 11, an English sentence into Japanese 21
+of 22 with either head); the logit error grows, paragraph median 0.117 -> 0.175, worst 0.264 -> 0.352, and one step of
+the en->ja sentence reaches 0.66 (0.20 with the int8 head) without changing its token.
 
 Against the float32 reference, int4 with 16 rows:
 

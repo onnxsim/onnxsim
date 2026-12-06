@@ -46,3 +46,29 @@ def test_to_opset21_keeps_the_graph():
     onnx.checker.check_model(converted)
     assert converted.opset_import[0].version == 21
     np.testing.assert_allclose(run(converted, x), want, rtol=1e-6)
+
+
+def test_int4_dequantize_packs_like_onnx():
+    """The INT4 initializer is packed with numpy (a list of 275M codes for the LM head would not fit the host); it must
+    read back as onnx's own packing does, odd element counts included."""
+    from onnx import TensorProto, helper, numpy_helper
+
+    q = np.random.default_rng(0).integers(-8, 8, (7, 5)).astype(np.int8)
+
+    class Builder:
+        inits = []
+
+        def const(self, name, array):
+            return name
+
+        def node(self, *args, **kwargs):
+            return "w"
+
+    b = Builder()
+    P.int4_dequantize(b, "x", q, np.ones((1, 5), np.float32))
+    ours = numpy_helper.to_array(b.inits[0])
+    theirs = numpy_helper.to_array(
+        helper.make_tensor("x", TensorProto.INT4, [7, 5], q.flatten().tolist())
+    )
+    np.testing.assert_array_equal(ours, q)
+    np.testing.assert_array_equal(ours, theirs)
