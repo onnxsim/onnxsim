@@ -198,6 +198,47 @@ DEFAULT_TENSOR_SIZE_THRESHOLDHOLD = "1.5GB"
 DEFAULT_EXTERNAL_DATA_THRESHOLD = "100MB"
 
 
+def _iter_graph_initializers(graph: onnx.GraphProto):
+    yield from graph.initializer
+    for node in graph.node:
+        for attr in node.attribute:
+            if attr.type == onnx.AttributeProto.GRAPH:
+                yield from _iter_graph_initializers(attr.g)
+            elif attr.type == onnx.AttributeProto.GRAPHS:
+                for g in attr.graphs:
+                    yield from _iter_graph_initializers(g)
+
+
+def _save_as_external_data(model: onnx.ModelProto, output_path: str) -> None:
+    """Save ``model`` to ``output_path`` with its weights in one companion file,
+    ``<model file name>.data``, next to it -- what
+    ``onnx.save(model, output_path, save_as_external_data=True,
+    all_tensors_to_one_file=True, location=...)`` does, minus two cwd pitfalls.
+
+    ``onnx.save`` writes the data file relative to the *model's* directory and
+    appends to an existing one, so a stale ``<name>.data`` there must be removed
+    first; but its ``location`` pre-check looks for that name relative to the
+    *current working directory* and raises ``FileExistsError`` if an unrelated
+    file happens to have it. Removing a cwd-relative path (as this code used to)
+    both misses the real stale file -- every re-run into another directory
+    appended a full extra copy of the weights -- and can delete someone else's
+    file. So remove the stale file next to the output, then mark the tensors as
+    external ourselves (same rule as ``onnx.save``'s defaults: initializers,
+    including subgraphs', whose ``raw_data`` is at least 1024 bytes) and let a
+    plain ``onnx.save`` write them out.
+
+    Mutates ``model`` in place, like ``onnx.save(save_as_external_data=True)``.
+    """
+    location = os.path.basename(output_path) + ".data"
+    full_path = os.path.join(os.path.dirname(os.path.abspath(output_path)), location)
+    if os.path.exists(full_path):
+        os.remove(full_path)
+    for tensor in _iter_graph_initializers(model.graph):
+        if tensor.HasField("raw_data") and sys.getsizeof(tensor.raw_data) >= 1024:
+            onnx.external_data_helper.set_external_data(tensor, location)
+    onnx.save(model, output_path)
+
+
 # ONNX ``TensorProto`` element types that onnxoptimizer's tensor-value hashing
 # (``cse_util.h``) knows how to hash. Any other type makes those passes raise
 # ``RuntimeError: no supported data type: <N>``. We enumerate the *supported*
@@ -9750,16 +9791,7 @@ def _simplify(
                 raise ValueError("external_data_threshold")
             onnx.save(model_opt, output_path)
         except (ValueError, EncodeError):
-            external_data_path = os.path.basename(output_path) + ".data"
-            if os.path.exists(external_data_path):
-                os.remove(external_data_path)
-            onnx.save(
-                model_opt,
-                output_path,
-                save_as_external_data=True,
-                all_tensors_to_one_file=True,
-                location=external_data_path,
-            )
+            _save_as_external_data(model_opt, output_path)
     return model_opt, check_ok
 
 
@@ -11143,23 +11175,12 @@ def main():
         # large models (>2GB) which onnx.save doesn't support, explicitly
         # specified --save-as-external-data, or the model's serialized size
         # exceeds --external-data-threshold (100MB by default)
-        external_data_path = os.path.basename(args.output_model) + ".data"
-        if os.path.exists(external_data_path):
-            os.remove(external_data_path)
-        # Mutate ``model_opt`` in place (no deepcopy): ``save_as_external_data=True``
-        # moves each initializer's raw_data out to the external file, so the same
-        # object is left with external references instead of inline bytes. That
-        # matters below: model_info re-serializes ``model_opt`` to report size/diff,
-        # which would otherwise hit this same >2GB EncodeError on the very model we
-        # just went out of our way to save. main() doesn't need the inline-data
-        # version of model_opt again after this point.
-        onnx.save(
-            model_opt,
-            args.output_model,
-            save_as_external_data=True,
-            all_tensors_to_one_file=True,
-            location=external_data_path,
-        )
+        # (``model_opt`` is mutated in place, no deepcopy: moving each
+        # initializer's raw_data to the external file means model_info below,
+        # which re-serializes ``model_opt`` to report size/diff, does not hit
+        # the same >2GB EncodeError on the very model we just went out of our
+        # way to save. main() doesn't need the inline-data version again.)
+        _save_as_external_data(model_opt, args.output_model)
 
     if args.emit_mlir is not None:
         from onnxsim import mlir_export

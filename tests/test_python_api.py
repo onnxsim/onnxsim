@@ -1740,6 +1740,70 @@ def test_output_path_external_data_threshold_forces_external_data():
         del _pool
 
 
+def _simplify_to_external_data_twice_from_other_cwd(tmp_path, monkeypatch, run):
+    # Re-simplify into the same output path from a *different* working
+    # directory. onnx.save appends to an existing external data file, so the
+    # stale <output>.data next to the output model must be removed first; the
+    # old code looked for it relative to the cwd instead, so every re-run
+    # appended another full copy of the weights to the output's data file (and
+    # could delete an unrelated same-named file in the cwd).
+    model, a, b = _make_add_model()
+    out_dir = tmp_path / "out"
+    cwd = tmp_path / "cwd"
+    out_dir.mkdir()
+    cwd.mkdir()
+    model_path = str(tmp_path / "in.onnx")
+    output_path = str(out_dir / "model.onnx")
+    onnx.save(model, model_path)
+    unrelated = cwd / "model.onnx.data"
+    unrelated.write_bytes(b"not onnxsim's")
+    monkeypatch.chdir(cwd)
+
+    run(model_path, output_path)
+    first_size = os.path.getsize(output_path + ".data")
+    run(model_path, output_path)
+
+    assert os.path.getsize(output_path + ".data") == first_size
+    assert unrelated.read_bytes() == b"not onnxsim's"
+    hydrated, _pool = onnxsim.load_model(output_path)
+    folded = onnx.numpy_helper.to_array(hydrated.graph.initializer[0])
+    np.testing.assert_allclose(folded, a + b, rtol=1e-5, atol=1e-6)
+    # _pool mmaps the data file -- on Windows an open mapping blocks deleting
+    # it, so it must not outlive the test's tmp_path cleanup.
+    del _pool
+
+
+def test_output_path_external_data_rerun_from_other_cwd_replaces_stale_data(
+    tmp_path, monkeypatch
+):
+    def run(model_path, output_path):
+        _, check_ok = onnxsim.simplify(
+            model_path,
+            check_n=1,
+            output_path=output_path,
+            external_data_threshold="1KB",
+        )
+        assert check_ok
+
+    _simplify_to_external_data_twice_from_other_cwd(tmp_path, monkeypatch, run)
+
+
+def test_cli_external_data_rerun_from_other_cwd_replaces_stale_data(
+    tmp_path, monkeypatch
+):
+    from onnxsim import onnx_simplifier
+
+    def run(model_path, output_path):
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            ["onnxsim", model_path, output_path, "--external-data-threshold", "1KB"],
+        )
+        onnx_simplifier.main()
+
+    _simplify_to_external_data_twice_from_other_cwd(tmp_path, monkeypatch, run)
+
+
 def test_model_info_size_counts_external_data_without_loading():
     # ModelInfo must report a model's size from external-data metadata, so a
     # model whose weights live on disk can be measured without loading them --
