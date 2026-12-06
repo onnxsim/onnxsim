@@ -1,22 +1,48 @@
-# PLaMo 3 Translate 2B on the Intel NPU (OpenVINO's compiler, baseline)
+# PLaMo 3 Translate 2B on the Intel NPU (OpenVINO's compiler)
 
-`pfnet/plamo-3-translate-2b` translates on the Intel NPU 5020, one token per step. `plamo3_npu.py` exports each of the 24
-decoder layers as its own graph (`scripts/axera/plamo3_onnx.py`'s `build_chunk`: one token, a static KV cache of 255
-slots, int8 per-column weights), plus an int8 LM head, and compiles them with OpenVINO for the NPU. The host keeps the
-embedding table (fp16) and the KV caches and runs the steps: the prompt token by token, then greedy decoding until
-`<|plamo:tag|>` or `<|plamo:bos|>`. This is the baseline for moving the model onto our own program generator
-(`../dpu-probes`).
+`pfnet/plamo-3-translate-2b` translates on the Intel NPU 5020. `plamo3_npu.py` exports each of the 24 decoder layers as
+its own graph (`scripts/axera/plamo3_onnx.py`'s `build_block`: a block of `--rows` token positions, a static KV cache of
+255 slots), plus an int8 LM head, and compiles them with OpenVINO for the NPU. Weights are int8 per column, or int4 per
+column from GPTQ. The host keeps the embedding table (fp16) and the KV caches: the prompt goes in 16 tokens per pass, then
+greedy decoding, one token per pass, until `<|plamo:tag|>` or `<|plamo:bos|>`. This is also the baseline for moving the
+model onto our own program generator (`../dpu-probes`).
 
 ```sh
-python plamo3_npu.py export CHECKPOINT OUT          # ~1 min, about 5 GB peak memory (weights are memory-mapped)
-python plamo3_npu.py compile OUT                    # ~40 s; 24 x 96 MB layer blobs and a 265 MB head
+python plamo3_npu.py export CHECKPOINT OUT [--rows 16] [--int4 QDIR]  # ~1-4 min, about 5.4 GB peak (weights memory-mapped)
+python plamo3_npu.py compile OUT                    # ~40 s; 24 layer blobs (96 MB int8, 50 MB int4) and a 265 MB head
 TOKENIZER_PYTHON=... python plamo3_npu.py run CHECKPOINT OUT --text "..." --target en --check
+```
+
+For `--int4`, QDIR holds per-layer GPTQ codes with one scale per output channel (the only int4 form OpenVINO's NPU
+compile keeps packed; see below):
+
+```sh
+plamo3_gptq.py CHECKPOINT QDIR --group 0 --text README.md ... --device cuda   # ~35 s per layer on an RTX 5050
 ```
 
 `TOKENIZER_PYTHON` is a Python with `numba` and `transformers` (for the checkpoint's `tokenization_plamo.py`). `--check`
 runs the float32 numpy reference (`plamo3_reference.py`) once over the prompt and the output, one layer's weights at a time.
 
 ## Measured (NPU 5020, 6 GB host, 2026-12-06)
+
+| weights, rows per pass | prompt (62 tokens) | ms per generated token | the paragraph below (62 in, 50 out) |
+|---|---|---|---|
+| int8, 1 | 4.5 s | 70-72 | 8.1 s |
+| int8, 16 | 0.48-0.54 s | 78 | 4.4 s |
+| int4 GPTQ, 16 | 0.37 s | 53 | 3.0 s |
+
+int8 rows are two runs each on an idle host, alternating; int4 one run (with turbo; the clock barely matters here). A pass
+of 16 rows costs about 7 ms more than a pass of one, so 16 rows win unless the output is about nine times the prompt.
+
+Against the float32 reference, int4 with 16 rows:
+
+| input | output | reference greedy = NPU | logit error, median (worst) |
+|---|---|---|---|
+| 会議は来週の月曜日に変更されました。 | The meeting has been rescheduled for next Monday. | 11 of 11 | 0.135 (0.243) |
+| an English sentence (en→ja) | NPUがデコーダ層を処理し、ホストがキーバリューキャッシュと埋め込みテーブルを保持する。 (the reference: 保持します) | 19 of 20 | 0.138 (0.211) |
+| the three-sentence paragraph | the same as the reference but "since" for "due to" | 49 of 50 | 0.117 (0.264) |
+
+int8, one row per pass:
 
 | input | output | ms/token, generation (prompt) | reference greedy = NPU | logit error, median (worst) |
 |---|---|---|---|---|
@@ -36,8 +62,14 @@ about 6 ms, both near 35-45 GB/s. Turbo does not change it. A single [2560 x 204
 | int4, per column | 25.4 MB | 0.82-0.91 ms |
 | int4, groups of 128 rows | 91 MB (expanded by the compiler) | 2.1 ms |
 
-So int4 per column would save about a third, but per-column int4 lost a lot of accuracy on PLaMo before (the group-wise
-GPTQ weights of `scripts/axera/plamo3_gptq.py` fixed that), and OpenVINO's NPU compile expands group-wise int4.
+So only per-column int4 pays, and per-column round-to-nearest int4 is poor on PLaMo. GPTQ with one scale per output channel
+(`plamo3_gptq.py --group 0`) brings each matrix's output within 2-9 % of the float weights' on calibration text, about a
+third of round-to-nearest's error; a layer becomes 50 MB and 2.0 ms instead of 96 MB and 3.0 ms.
+
+**A pitfall on the way:** INT4 initializers need opset 21, and raising the layer graphs' opset from 17 to 21 by changing the
+number broke every RMSNorm: from opset 18 `ReduceMean` takes its axes as an input, an axes attribute is ignored and the mean
+goes over every axis (and `Split` without sizes needs `num_outputs`). The first int4 run produced garbage with the weights
+exactly right; OpenVINO's CPU gave the same wrong answer, which pointed at the graph. `to_opset21()` now converts both ops.
 
 ## What our own generator would need
 
