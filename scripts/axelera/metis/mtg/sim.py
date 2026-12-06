@@ -97,11 +97,20 @@ def simulate(src, ns):
     def shape(node):
         if isinstance(node, ast.Name):
             return bufs[node.id]
+        if isinstance(node, ast.Call) and _call_name(node) == "axol.atomic.slice":  # an inline slice
+            return sliced(node)
         if isinstance(node, ast.Subscript):  # x[a:b, 0:H, ...]
             base = bufs[node.value.id]
             dims = [d.upper.value - d.lower.value for d in node.slice.elts]
             return tuple(dims), base[1], base[2]
         raise ValueError(ast.dump(node))
+
+    def sliced(c):
+        base = shape(c.args[0])
+        kw = {k.arg: ast.literal_eval(k.value) for k in c.keywords}
+        dims = list(base[0])
+        dims[kw["dim"]] = kw["end"] - kw["start"]
+        return tuple(dims), base[1], base[2]
 
     def nbytes(s):
         return int(np.prod(s[0])) * ELEM.get(s[1], 64)
@@ -217,7 +226,30 @@ def simulate(src, ns):
             o = (s[0][0], oh, ow, s[0][3])
             ops.append(Op("resize", tgt, other=int(np.prod(o)) * R["resize"]))
             bufs[tgt] = (o, "int8x64", s[2])
-        elif nm in ("A.output",):
+        elif nm == "axol.atomic.slice":
+            s = sliced(c)
+            ops.append(Op("slice", tgt, dma=nbytes(s) / bw(s[2], s[2])))
+            bufs[tgt] = s
+        elif nm == "axol.atomic.reshape":  # a copy into the new shape
+            s = shape(a[0])
+            ops.append(Op("reshape", tgt, dma=nbytes(s) / bw(s[2], s[2])))
+            bufs[tgt] = (tuple(ast.literal_eval(kw["shape"])), s[1], s[2])
+        elif nm == "axol.aten.constant_pad_nd":  # pads the sequence axis (dim 2) of a (B, 1, N, D) view
+            s = shape(a[0])
+            p_ = ast.literal_eval(a[1])
+            o = (s[0][0], s[0][1], s[0][2] + p_[2] + p_[3], s[0][3])
+            ops.append(Op("pad", tgt, dma=int(np.prod(o)) * 64 / bw(s[2], s[2])))
+            bufs[tgt] = (o, s[1], s[2])
+        elif nm == "axol.core.scaled_dot_product_attention":
+            (b, _, nq, qb), _, _ = shape(a[0])
+            ctx_b = shape(a[1])[0][2] // 64
+            vb = shape(a[2])[0][3]
+            qk, pv = b * nq * ctx_b * qb, b * nq * ctx_b * vb  # IFD pushes (= MVM 1x1 tile ops) of the 2 matmuls
+            ops.append(Op("sdpa", tgt, mvm=(qk + pv) / R["mvm_tiles"], ifd=(qk + pv) * R["ifd"],
+                          dpu=b * nq * (ctx_b * (dpu_cycles(9, True) + R["dpu0"]) + vb * dpu_cycles(5, True)),
+                          imc=b * ctx_b * 64 * (qb + vb) * 64 / R["imc"]))
+            bufs[tgt] = ((b, 1, nq, vb), "int8x64", "L1")
+        elif nm in ("A.output", "A.evaluate"):
             pass
         else:
             raise NotImplementedError(f"sim: no model for {nm}")

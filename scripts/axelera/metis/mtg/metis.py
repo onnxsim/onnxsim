@@ -37,6 +37,7 @@ from axelera.compiler.axten.ops.vision import convolution_dpu_chain as cdc
 from axelera.config import HardwareGeneration
 from axelera.runtime import Context
 import fused_conv
+import nn
 
 import lower
 
@@ -365,6 +366,87 @@ class Emitter:
                 lines.append(f"        fused_conv.slot_conv({self.plain(var, op.srcs[0])}, W_{n}, (1, 1), (1, 1), (0, 0), "
                              f"[cdc.mul(M_{n})], 1, {n}{sfx}, 0, out_stride={a['s']}, out_py={a['lo']}, out_px={a['lo']})")
                 self.place(lines, var, n, f"{n}{sfx}", batch, sfx)
+            elif op.kind == "attn":  # the SDK's fused SDPA kernel, one call per head on (B, 1, H*W, D/64) views
+                qt, kt, t = ir.t[op.srcs[0]], ir.t[op.srcs[1]], ir.t[n]
+                heads = a["heads"]
+                nq, nk = qt.h * qt.w, kt.h * kt.w
+                ctx = -(-nk // 64) * 64
+                qb, vb = qt.c // 64 // heads, t.c // 64 // heads
+                bc = lambda x: np.full((1, 1, 1, 1, 64), x, np.float32)
+                mask = np.zeros((nq, ctx // 64, 64), np.int8)
+                mask.reshape(nq, ctx)[:, nk:] = -127
+                oq = np.zeros((2 * vb, 64), np.float32)
+                oq[0::2] = np.broadcast_to(np.asarray(a["out_scale"], np.float32), (vb * 64,)).reshape(vb, 64)
+                ns.update({f"SDQ_{n}": bc(a["scale"]), f"EXP_{n}": np.stack([l.table() for l in a["exp_l"]]),
+                           f"INV_{n}": np.stack([l.table() for l in nn.inv_luts(float(ctx))]),
+                           f"WQ_{n}": bc(127.0), f"ODQ_{n}": bc(1 / 127.0), f"ZP_{n}": bc(0.0),
+                           f"QMIN_{n}": bc(-128.0), f"QMAX_{n}": bc(127.0), f"MASK_{n}": mask, f"OQ_{n}": oq})
+                self._alloc(lines, f"{n}{sfx}", t, batch)
+                c = lambda k, dt="float32x64": f'A.alloc_constant({k}_{n}, "{dt}")'
+                for h in range(heads):
+                    views = []
+                    for j, (s_, nb, cnt) in enumerate(zip(op.srcs, (qb, qb, vb), (nq, nk, nk))):
+                        b_ = self.plain(var, s_)
+                        if heads > 1:
+                            lines.append(f"        {n}_s{h}{j}{sfx} = axol.atomic.slice({b_}, dim=3, start={h * nb}, end={(h + 1) * nb})")
+                            b_ = f"{n}_s{h}{j}{sfx}"
+                        lines.append(f"        {n}_r{h}{j}{sfx} = axol.atomic.reshape({b_}, shape=({batch}, 1, {cnt}, {nb}))")
+                        v_ = f"{n}_r{h}{j}{sfx}"
+                        if j and ctx > nk:
+                            lines.append(f"        {n}_p{h}{j}{sfx} = axol.aten.constant_pad_nd({v_}, (0, 0, 0, {ctx - nk}), 0)")
+                            v_ = f"{n}_p{h}{j}{sfx}"
+                        views.append(v_)
+                    lines.append(f"        {n}_o{h}{sfx} = axol.core.scaled_dot_product_attention({', '.join(views)}, {c('SDQ')}, "
+                                 f"{c('EXP')}, {c('INV')}, {c('WQ')}, {c('ZP')}, {c('QMIN')}, {c('QMAX')}, {c('ODQ')}, "
+                                 f"{c('ZP')}, {c('ZP')}, {c('MASK', 'int8x64')}, is_causal=False, scale=1.0, "
+                                 f"use_newton_raphson=True, neg_exp_method=ChainedLUTMethod.ADDITIVE, "
+                                 f"inv_method=ChainedLUTMethod.ADDITIVE, attention_output_quantizer={c('OQ')})")
+                    lines.append(f"        {n}_o4{h}{sfx} = axol.atomic.reshape({n}_o{h}{sfx}, shape=({batch}, {t.h}, {t.w}, {vb}))")
+                    if heads > 1:
+                        lines.append(f"        axol.atomic.strided_write({n}{sfx}, {n}_o4{h}{sfx}, offset={h * vb}, dim=3)")
+                    else:
+                        lines.append(f"        axol.atomic.copy({n}_o4{h}{sfx}, output={n}{sfx})")
+                self.place(lines, var, n, f"{n}{sfx}", batch, sfx)
+            elif op.kind == "edgepad":  # replicate the border pixel: along W, then along H
+                x_, ti = self.plain(var, op.srcs[0]), ir.t[op.srcs[0]]
+                cb = ti.c // 64
+                lines.append(f'        {n}_w{sfx} = A.alloc_buffer(({batch}, {ti.h}, {ti.w + 2}, {cb}), "int8x64", scope=A.L1)')
+                for src_, off in ((x_, 1), (f"axol.atomic.slice({x_}, dim=2, start=0, end=1)", 0),
+                                  (f"axol.atomic.slice({x_}, dim=2, start={ti.w - 1}, end={ti.w})", ti.w + 1)):
+                    lines.append(f"        axol.atomic.strided_write({n}_w{sfx}, {src_}, offset={off}, dim=2)")
+                self._alloc(lines, f"{n}{sfx}", ir.t[n], batch)
+                for src_, off in ((f"{n}_w{sfx}", 1), (f"axol.atomic.slice({n}_w{sfx}, dim=1, start=0, end=1)", 0),
+                                  (f"axol.atomic.slice({n}_w{sfx}, dim=1, start={ti.h - 1}, end={ti.h})", ti.h + 1)):
+                    lines.append(f"        axol.atomic.strided_write({n}{sfx}, {src_}, offset={off}, dim=1)")
+                self.place(lines, var, n, f"{n}{sfx}", batch, sfx)
+            elif op.kind == "rsup":  # s^2 depthwise phase convs, each written to (s*i + ry, s*j + rx)
+                # each phase's 3x3 kernel has one nonzero 2x2 window at (oy, ox): a 2x2 conv on the padded input's
+                # (H + 1) x (W + 1) view at (oy, ox) (same accumulator, 4 IMC rows instead of 9)
+                sbuf = self.plain(var, op.srcs[0])
+                ti = ir.t[op.srcs[0]]
+                d, doff = self.dst(lines, var, n, batch, sfx)
+                st, c = a["s"], ir.t[n].c
+                icr = DW_ICR if ti.w > 3 else 1
+                views = {}
+                for ry in range(st):
+                    for rx in range(st):
+                        k3 = a["w"][ry, rx]
+                        oy, ox = int(k3[0].any() == 0), int(k3[:, 0].any() == 0)
+                        k2 = k3[oy:oy + 2, ox:ox + 2]
+                        assert k2.sum() == k3.sum()
+                        if (oy, ox) not in views:
+                            vy = f"{n}_v{oy}{ox}{sfx}"
+                            lines.append(f"        {vy}h = axol.atomic.slice({sbuf}, dim=1, start={oy}, end={oy + ti.h - 1})")
+                            lines.append(f"        {vy} = axol.atomic.slice({vy}h, dim=2, start={ox}, end={ox + ti.w - 1})")
+                            views[(oy, ox)] = vy
+                        w4 = np.tile(k2[None, None], (c, 1, 1, 1))
+                        for o0, w_op, i0, nib in group_ops(w4, c):
+                            tag = f"{n}_{ry}{rx}_{o0}"
+                            ns[f"W_{tag}"] = pack_weight(w_op, icr, 1)
+                            ns[f"M_{tag}"] = np.full(64, a["m"], np.float32)
+                            lines.append(f"        fused_conv.slot_conv({views[(oy, ox)]}, W_{tag}, (2, 2), (1, 1), (0, 0), "
+                                         f"[cdc.mul(M_{tag})], {icr}, {d}, {doff + o0}, dw=1, in_offset={i0}, "
+                                         f"in_blocks={nib}, out_stride={st}, out_py={ry}, out_px={rx})")
             elif op.kind == "resize":
                 src = ir.t[op.srcs[0]]
                 oh, ow = a["out_hw"]
@@ -419,7 +501,8 @@ class Emitter:
         if lower.is_dw(op):  # depthwise / grouped: per op a fixed range of input blocks
             sbuf = self.plain(var, op.srcs[0])
             d, doff = self.dst(lines, var, n, batch, sfx)
-            icr = DW_ICR if ir.t[n].w > 1 else 1  # dw_test.py: 56x56 s1 22 -> 14.4 cycles/output PWORD, s2 35 -> 29
+            # dw_test.py: 56x56 s1 22 -> 14.4 cycles/output PWORD, s2 35 -> 29; stride 4 (3x3) with ICR is wrong
+            icr = DW_ICR if ir.t[n].w > 1 and s <= 2 else 1
             gops = sparse_ops(a["w"]) if a.get("blockdiag") else group_ops(a["w"], a["groups"])
             for o0, w_op, i0, nib in gops:
                 tag = f"{n}_{o0}"
@@ -530,8 +613,10 @@ def build(ir, bb, half, tag="net"):
 def _build(ir, bb, half, tag, cap):
     set_pad_value(0)  # the pad value is per conv (slot_conv pad_val)
     from axelera.compiler.axten.ops.vision.bilinear_resize import bilinear_resize
+    from axelera.compiler.alto.axol.utils.lut_chain import ChainedLUTMethod
     ns = dict(A=A, axol=axol, cdc=cdc, add_op=add_op, fused_conv=fused_conv, PoolType=PoolType,
-              DwpuPoolType=DwpuPoolType, BufferInfo=BufferInfo, bilinear_resize=bilinear_resize)
+              DwpuPoolType=DwpuPoolType, BufferInfo=BufferInfo, bilinear_resize=bilinear_resize,
+              ChainedLUTMethod=ChainedLUTMethod)
     em = Emitter(ir, ns, cap)
     src = em.source(bb, half)
     print("segments:", [(s[0][0].name, s[0][-1].name, s[1]) for s in em.segs], flush=True)
@@ -580,6 +665,8 @@ class Runner:
 def main():
     d = pickle.load(open(sys.argv[1], "rb"))
     ir, img, ref = d["ir"], d["img"], d["ref"]
+    if "outputs" not in ir.__dict__:  # pickles from before multi-output IRs
+        ir.outputs = [ir.__dict__.pop("output")]
     bb, half = int(os.environ.get("BB", "8")), int(os.environ.get("HALF", "4"))
     assert len(img) % bb == 0, f"{len(img)} images, BB={bb}"
     upto = os.environ.get("UPTO")  # profiling: only the ops up to this tensor (no exactness check)

@@ -159,6 +159,8 @@ def quant(d, model):
             sw = sy / (k * sx)
         else:
             sw = wmax / 127
+            dead = wmax < 1e-6 * np.median(wmax)  # all-zero channels (BN gamma ~ 0): a typical scale, not ~0
+            sw[dead] = np.median(sw)
         q = np.round(W / sw[:, None, None, None])
         clipped += int((np.abs(q) > 127).sum())
         lay.w = np.clip(q, -127, 127).astype(np.int8)
@@ -182,16 +184,18 @@ def main_quant(prep_path, out):
     g = nn.trace(model, (3, 224, 224))
     xe, ye, logits = d["xe"], d["ye"], d["logits"]
     img = to_int8(xe, s["input"]).transpose(0, 2, 3, 1).copy()  # NHWC int8
-    ir = lower.lower(g)
+    ir = lower.lower(g, **lower.opts_from_env())
     print("\n".join(notes + ir.notes))
     bs, tr, lw = 25, [], []
     t = time.time()
     for i in range(0, len(img), bs):
         x = img[i:i + bs]
-        tr.append(g.run(Tensor(x.transpose(0, 3, 1, 2).copy())).numpy())
+        if os.environ.get("GRAPH", "1") != "0":  # GRAPH=0: the lowered IR only (lowering-option sweeps)
+            tr.append(g.run(Tensor(x.transpose(0, 3, 1, 2).copy())).numpy())
         lw.append(exec_tg.run(ir, Tensor(x)).numpy())
         print(f"  {i + len(x)}/{len(img)} ({time.time() - t:.0f} s)", flush=True)
-    tr, lw = np.concatenate(tr), np.concatenate(lw)
+    lw = np.concatenate(lw)
+    tr = np.concatenate(tr) if tr else lw
     f = (logits.argmax(1) == ye).mean()
     for k, v in (("torch float32", logits), ("mtg graph (tinygrad)", tr), ("mtg lowered IR (tinygrad)", lw)):
         print(f"{k:28s} top-1 {(v.argmax(1) == ye).mean() * 100:5.1f}%  agrees with float top-1 "

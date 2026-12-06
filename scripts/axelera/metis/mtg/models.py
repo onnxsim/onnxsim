@@ -2,7 +2,7 @@
 Weights are random int8 here; nn.calibrate sets the scales from data."""
 import numpy as np
 
-from nn import AvgPool2d, Concat, QConvTranspose2d, Resize, GlobalAvgPool, MaxPool2d, QAdd, QConv2d, QMul, Slice, Upsample
+from nn import Attention, AvgPool2d, Concat, QConvTranspose2d, Resize, GlobalAvgPool, MaxPool2d, QAdd, QConv2d, QMul, Slice, Upsample
 
 
 def _w(rng, co, ci, k):
@@ -379,3 +379,57 @@ class SegNet:
 
 
 MODELS["segnet"] = SegNet
+
+
+class AttnNet:
+    """a CNN with a transformer-style block: convs down to 14x14 (112x112 input; 196 tokens, not a multiple of 64),
+    q / k / v 1x1 convs, 2-head self-attention (head dim 64), a 1x1 projection + residual, then a conv head"""
+
+    def __init__(self, num_classes=10, seed=0):
+        rng = np.random.default_rng(seed)
+        self.stem = QConv2d(_w(rng, 64, 3, 3), stride=2, padding=1, relu=True, name="stem")
+        self.c1 = QConv2d(_w(rng, 64, 64, 3), stride=2, padding=1, relu=True, name="c1")
+        self.c2 = QConv2d(_w(rng, 128, 64, 3), stride=2, padding=1, relu=True, name="c2")
+        self.q, self.k, self.v = (QConv2d(_w(rng, 128, 128, 1), name=n) for n in ("q", "k", "v"))
+        self.attn = Attention(heads=2, name="attn")
+        self.proj = QConv2d(_w(rng, 128, 128, 1), out="float16", name="proj")
+        self.add = QAdd(relu=True, name="res")
+        self.c3 = QConv2d(_w(rng, 192, 128, 3), stride=2, padding=1, relu=True, name="c3")
+        self.fc = QConv2d(_w(rng, num_classes, 192, 1), name="fc")
+        self.gap = GlobalAvgPool(name="gpool")
+
+    def __call__(self, x):
+        x = self.c2(self.c1(self.stem(x)))
+        x = self.add(self.proj(self.attn(self.q(x), self.k(x), self.v(x))), x)
+        return self.gap(self.fc(self.c3(x)))
+
+
+MODELS["attnnet"] = AttnNet
+
+
+class RsNet:
+    """bilinear resizes on the fast path: x2 / x3 / x4 upsampling and /2 / /4 downsampling (128x128 input ->
+    48x48x16 int8 map)"""
+
+    def __init__(self, nc=16, seed=0):
+        rng = np.random.default_rng(seed)
+        self.stem = QConv2d(_w(rng, 64, 3, 3), stride=2, padding=1, relu=True, name="stem")   # 64
+        self.c1 = QConv2d(_w(rng, 128, 64, 3), stride=2, padding=1, relu=True, name="c1")    # 32
+        self.up2 = Resize((64, 64), name="up2")
+        self.c2 = QConv2d(_w(rng, 64, 128, 3), padding=1, relu=True, name="c2")
+        self.dn4 = Resize((16, 16), name="dn4")
+        self.up3 = Resize((48, 48), name="up3")
+        self.dn2 = Resize((24, 24), name="dn2")
+        self.up4 = Resize((96, 96), name="up4")
+        self.c3 = QConv2d(_w(rng, 64, 64, 3), stride=2, padding=1, name="c3")  # 48, int8 like the resized a
+        self.cat = Concat(name="cat")
+        self.head = QConv2d(_w(rng, nc, 128, 1), name="head")
+
+    def __call__(self, x):
+        y = self.c2(self.up2(self.c1(self.stem(x))))
+        a = self.up3(self.dn4(y))
+        b = self.c3(self.up4(self.dn2(a)))
+        return self.head(self.cat(a, b))
+
+
+MODELS["rsnet"] = RsNet

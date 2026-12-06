@@ -5,16 +5,18 @@ on the card. The device output is bit-exact with tinygrad.
 
 | file | what |
 |---|---|
-| `nn.py` | layers (`QConv2d`, `QAdd`, `QMul`, `MaxPool2d`, `AvgPool2d`, `Concat`, `Slice`, `Upsample`, `GlobalAvgPool`), `LUT`, `trace`, `calibrate`; tinygrad only |
+| `nn.py` | layers (`QConv2d`, `QAdd`, `QMul`, `MaxPool2d`, `AvgPool2d`, `Concat`, `Slice`, `Upsample`, `Resize`, `GlobalAvgPool`, `Attention`), `LUT`, `sdpa_np`, `trace`, `calibrate`; tinygrad + numpy only |
 | `lower.py` | traced graph -> Metis IR, with the rewrites the hand-written ResNet-50 found fast (see its docstring) |
 | `exec_tg.py` | runs the IR in tinygrad: the bit-exact reference for the device |
 | `metis.py` | IR -> AxScript program (segments at batch 1 / HALF / BB), compile, run, check, benchmark (needs the SDK and `../fused_conv.py`) |
-| `models.py` | ResNet-18/34/50/101, ResNeXt-50 32x4d, MobileNetV2, MobileNetV3-Small-like, YOLOv8-like (3 outputs), UNet, TinyDet, TinyNet, with random weights |
+| `models.py` | ResNet-18/34/50/101, ResNeXt-50 32x4d, MobileNetV2, MobileNetV3-Small-like, YOLOv8-like (3 outputs), UNet, SegNet, TinyDet, TinyNet, AttnNet (2-head self-attention), RsNet (bilinear x2/x3/x4, /2, /4), with random weights |
 | `check_cpu.py` | build + calibrate + lower a model, compare IR vs traced graph, save `MODEL.pkl` |
 | `oneop.py` | per-op check: each lowered op on the traced model's inputs (must be within 1-2 LSB; the `*o` add rows are not one-op tests) |
 | `dw_test.py` | device unit test + cycles of one depthwise conv: `ICR=2 python dw_test.py H CB STRIDE [batch]` |
 | `sim.py` | transfer / compute overlap simulator over the generated program: `python sim.py MODEL.pkl [measured_us]`, `--table`, `--fit` |
 | `real_resnet50.py` | accuracy with real weights: torchvision's pretrained ResNet-50 quantized into `models.resnet50`, top-1 on Imagenette in torch / tinygrad / on the card (`prep`, `quant`, `device`) |
+| `attn_test.py` | device unit test of one SDK SDPA call: card vs `nn.sdpa_np` vs the SDK's numpy emulation: `python attn_test.py B N D [NQ]` |
+| `upto_check.py` | device vs tinygrad for intermediate tensors (the program cut after each): `python upto_check.py MODEL.pkl NAME ...` |
 | `rs_test.py` | device unit test of one bilinear resize (SDK op, or `TILED=1` for the re-tiled one) vs `nn.resize_int` |
 
 ```
@@ -33,7 +35,9 @@ Supported layers:
 | `QConv2d` grouped, any group widths | dense block-sparse weight; one op per run of output blocks sharing an input-block range (`in_offset`, `in_blocks`) |
 | `QConvTranspose2d` kernel == stride, no padding (UNet 2x2/s2) | k^2 1x1 convs, one per output phase, written strided (`out_stride`, `out_py/px`); per-phase bias |
 | `QConvTranspose2d` any stride / padding / output_padding | zero-insertion (atomic.full + an identity conv written strided) and a regular conv with the flipped kernel |
-| `Resize` bilinear, any ratio, align_corners either way | the SDK's int8 blend-matrix resize, re-tiled (`fused_conv.bilinear_resize_tiled`): per 64-channel block, H pass in 64-row tiles |
+| `Resize` bilinear, integer factor x2 / x3 / x4 up or /2 / /3 / /4 down (same for H and W, align_corners=False) | depthwise convs on the MVM with exact bilinear weights (/(2s)^2): up = 1-pixel edge replication + s^2 phase convs (2x2 kernels on shifted views) written strided; down = one strided depthwise conv |
+| `Resize` bilinear, any other ratio / align_corners=True | the SDK's int8 blend-matrix resize, re-tiled (`fused_conv.bilinear_resize_tiled`): per 64-channel block, H pass in 64-row tiles (slow) |
+| `Attention(heads)` on q, k, v (N, heads * D, H, W) int8, D a multiple of 64, any token count | the SDK's fused SDPA kernel per head (`axol.core.scaled_dot_product_attention`: Q K^T, exp / reciprocal LUTs (2 chained each), f18 softmax, Newton-Raphson, int8 weights, P V, int8 output quantizer); keys padded to 64 on the device with a -127 mask |
 | activations: `relu`, `relu` + `clip_hi` (relu6), `lut` (any 16-bin PWL: SiLU, leaky relu, hardswish, ...) | DPU chain (relu is free when offset-stored) |
 | `QAdd` with or without relu | in-place binary DPU op, or fused into the conv's MVM |
 | `MaxPool2d` any k/stride/padding (pads -128) | atomic.pool |
@@ -69,14 +73,22 @@ Results (2026-12-06, random weights, 4 cores, all bit-exact device == tinygrad I
 | SegNet (groups of 24/48, convT k4s2p1 + k3s2p1op1, bilinear 64 -> 100) | 128 | 10821 | 276 (the resize is ~10 ms) |
 | TinyDet (SiLU, SPPF, concat, upsample; 20x20x64 map) | 160 | 359 | 7564 |
 | TinyNet | 160 | 416 | 7767 |
+| AttnNet (convs to 14x14, 2-head attention over 196 tokens, residual) | 112 | 234 | 12579 |
+| RsNet (bilinear x2, /4, x3, /2, x4) | 128 | 776 | 3739 (the old resize path: 26002 us/image) |
 
 IR vs traced graph (the rewrites round differently): every op within 1-2 LSB on the same inputs. Random deep nets
 are chaotic (a 0.01 bias change in the stem alone gives logit corr 0.997 for ResNet-50, 0.970 for MobileNetV2), so
 accuracy needs real weights.
 
 Lowering decisions worth knowing:
-* MVM bias row only when its rounding (64 * m output units) stays <= 0.25 LSB: convs on small inputs (SE blocks:
+* MVM bias row only when its rounding (64 * m output units) stays <= 1 LSB (`mvm_bias_err`, was 0.25; real-weight
+  ResNet-50: 35 -> 2 convs on the DPU add, top-1 within noise): convs on small inputs (SE blocks:
   1x1 maps, m ~ 0.08) keep the DPU add (they were off by up to 5 LSB).
+* the stem bias goes into the indicator channel's taps in steps of c0 * m: the lowering tries c0 = 32, 64, 96, 127
+  and takes the first that fits the free taps within the same guard (real-weight ResNet-50: 96).
+* depthwise ICR 2 only at stride <= 2: a 3x3 stride-4 depthwise conv with ICR 2 computed wrong values (RsNet's /4).
+* card speed drifts between sessions: on 2026-12-07 the hand-written r50_metis.py ran 1938 us/image (was ~1860) and the
+  frontend ResNet-50 1983 (was 1866) with unchanged programs; compare timings from the same session only.
 * a binary op's second operand must be float on the DPU (int8 arrives as int32 and is refused): an int8 one gets a
   dpu_cast pass to float16 (exact). `f16_branch=1` makes the branch conv output float16 instead (saves the pass,
   but drops the branch's int8 clip: YOLO-like logits corr 0.9999 -> 0.95).
@@ -96,8 +108,8 @@ Lowering decisions worth knowing:
 
 Limits / known costs: MobileNetV2 is slower than ResNet-50 per image: depthwise convs cost ~14-29 cycles per output
 PWORD (input feed, 9 loads per output with ICR sharing only 2 columns) plus a per-op setup per channel block, and the
-112x112 layers run at batch 1. Activation x activation matmul (attention) and softmax, average pooling other
-than global, and multi-output graphs are not supported. The stem pattern needs <= 4 input channels, k <= 7, stride 2
+112x112 layers run at batch 1. Attention is self/cross attention without causal masks (the SDK kernel's limit); other activation x activation
+matmuls and a standalone softmax are not supported. The stem pattern needs <= 4 input channels, k <= 7, stride 2
 and <= 64 output channels (else a generic conv on the input padded to 64 channels).
 
 ## Accuracy with real weights (`real_resnet50.py`)
@@ -105,20 +117,23 @@ and <= 64 output channels (else a generic conv on the input padded to 64 channel
 torchvision's pretrained ResNet-50 (IMAGENET1K_V1), BN folded, post-training quantized:
 - weights are per output channel; activations are per tensor, using the 99.99th percentile of 64 Imagenette train images;
 - each residual stage shares one scale;
-- the residual 1x1 conv's weight scale is chosen so that m = 1/K exactly, which keeps the fused residual.
+- the residual 1x1 conv's weight scale is chosen so that m = 1/K exactly, which keeps the fused residual;
+- all-zero weight channels (BN gamma ~ 0) get the median weight scale (a ~0 scale put the stem bias out of range).
 
-504 Imagenette val images (10 ImageNet classes; top-1 = argmax over all 1000 logits):
+504 Imagenette val images (10 ImageNet classes; top-1 = argmax over all 1000 logits), card 2026-12-07:
 
-| run | top-1 | same top-1 as float |
-|---|---|---|
-| torch float32 | 85.1% | 100% |
-| mtg graph (tinygrad) | 84.3% | 91.1% |
-| mtg lowered IR (tinygrad) | 84.9% | 91.3% |
-| card | **84.9%** | 91.3% |
+| lowering | lowered IR top-1 | card top-1 | same top-1 as float | us/image (1 core) | images/s (4 cores) |
+|---|---|---|---|---|---|
+| torch float32 | 85.1% | | 100% | | |
+| MVM bias guard 0.25 LSB, stem bias c0 = 32 (old defaults) | 84.9% | 84.9% | 91.3% | 2123 | 1574 |
+| guard 1.0 LSB | 84.1% | 84.1% | 91.3% | 2052 | 1600 |
+| guard 1.0 LSB + stem c0 = 96 (new defaults) | 83.9% | **83.9%** | 90.7% | **1986** | **1616** |
 
-The card output is bit-exact with the lowered IR on all 504 images. Speed is 2124 us/image on 1 core and 1571 images/s on
-4 cores, below the random-weight model's 1818. With real scales, 15 convs (mostly in stages 3-4, plus fc) fail the MVM
-bias-row precision guard (64 * m <= 0.25), so they keep the DPU bias add.
+(the traced tinygrad graph, before the lowering rewrites: 84.3%.) The card is bit-exact with the lowered IR on all 504
+images in every row. The random-weight ResNet-50 runs 1983 us/image on the same day, so the real-weight model now
+matches it. With the old guard 35 convs (every 1x1 whose 128 * m > 0.5: real scales put m near 1/128) and the stem
+kept a DPU bias add; with the new defaults 5 do (3 out of range, l2_0a, fc). The differences in top-1 are 1-5 images
+of 504; agreement with float stays ~91%.
 
 ## Overlap simulator and ideal-performance achievement (`sim.py`)
 

@@ -24,7 +24,10 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
+import nn
+
 from nn import Graph, rf18_np
+
 
 
 def ceil64(c):
@@ -74,7 +77,14 @@ class MIR:
 
 
 DEFAULTS = dict(stem=True, stem_bias=True, stem_c0=32, fuse_res=True, fuse_min_hw=28 * 28, res_kmax=127,
-                offsets=True, mvm_bias=True, f16_branch=False)
+                offsets=True, mvm_bias=True, mvm_bias_err=1.0, f16_branch=False)
+
+
+def opts_from_env(env="LOWER"):
+    """LOWER=mvm_bias=0,mvm_bias_err=0.5 -> dict"""
+    import os
+    kv = (x.split("=") for x in filter(None, os.environ.get(env, "").split(",")))
+    return {k: (int(v) if v.lstrip("-").isdigit() else float(v)) for k, v in kv}
 
 
 def lower(g: Graph, **opts) -> MIR:
@@ -87,9 +97,9 @@ def lower(g: Graph, **opts) -> MIR:
     if o["offsets"]:
         _offsets(ir)
     if o["stem"] and o["stem_bias"]:
-        _stem_bias(ir, o["stem_c0"])
+        _stem_bias(ir, o["stem_c0"], o["mvm_bias_err"])
     if o["mvm_bias"]:
-        _mvm_bias(ir)
+        _mvm_bias(ir, o["mvm_bias_err"])
     if o["f16_branch"]:
         _f16_branches(ir)
     _outputs_early(ir)
@@ -248,13 +258,34 @@ def _build(g: Graph) -> MIR:
                 m=np.full(src.c, 1.0 / (k * k), np.float32), b=np.zeros(src.c, np.float32), rows=None,
                 relu=u8, clip_hi=None, lut=None, out="int8", stem=None)))  # relu: a no-op on uint8, lets it offset
         elif n.kind == "resize":
+            plan = nn.resize_plan((src.h, src.w), lay.out_hw, lay.align)
             t[n.name] = TInfo(src.c, c, h, w, dt, cmap=src.cmap.copy())
-            ops.append(MOp("resize", n.name, list(n.srcs), dict(out_hw=lay.out_hw, align=lay.align)))
+            if plan and plan[0] == "down":  # one depthwise conv at stride s
+                wt, m = nn.resize_phase_weights(*plan)
+                ops.append(MOp("conv", n.name, list(n.srcs), dict(
+                    w=np.tile(wt, (src.c, 1, 1, 1)), groups=src.c, stride=plan[1], pad=0, pad_val=0,
+                    m=np.full(src.c, m, np.float32), b=np.zeros(src.c, np.float32), rows=None, relu=False,
+                    clip_hi=None, lut=None, out="int8", stem=None)))
+            elif plan:  # edge-replicate 1 pixel, then s^2 phase convs written interleaved
+                ep = n.name + "_ep"
+                t[ep] = TInfo(src.c, c, src.h + 2, src.w + 2, dt, cmap=src.cmap.copy())
+                ops.append(MOp("edgepad", ep, list(n.srcs), dict()))
+                wt, m = nn.resize_phase_weights(*plan)
+                ops.append(MOp("rsup", n.name, [ep], dict(s=plan[1], w=wt, m=m)))
+            else:
+                ops.append(MOp("resize", n.name, list(n.srcs), dict(out_hw=lay.out_hw, align=lay.align)))
         elif n.kind == "mul":
             gt = t[n.srcs[1]]
             assert np.array_equal(src.cmap, gt.cmap) and src.c == gt.c, f"{n.name}: operand layouts differ"
             t[n.name] = TInfo(src.c, c, h, w, dt, cmap=src.cmap.copy())
             ops.append(MOp("mul", n.name, list(n.srcs), dict(scale=lay.scale, bcast=gt.h == 1 and src.h > 1)))
+        elif n.kind == "attn":  # the SDK's fused SDPA kernel, per head
+            for s_ in n.srcs:
+                ts = t[s_]
+                assert ts.c == ts.creal and np.array_equal(ts.cmap, np.arange(ts.c)), f"{n.name}: {s_} is padded"
+            t[n.name] = TInfo(c, c, h, w, "int8", cmap=np.arange(c))
+            ops.append(MOp("attn", n.name, list(n.srcs), dict(heads=lay.heads, scale=lay.scale,
+                                                              out_scale=lay.out_scale, exp_l=lay.exp_l)))
         else:
             raise ValueError(n.kind)
     return MIR(ops, t, list(g.outputs))
@@ -319,27 +350,38 @@ def stem_free_taps(k):
     return (k - 2) * (k - 2)
 
 
-def _stem_bias(ir: MIR, c0):
+def _stem_bias(ir: MIR, c0, max_err=0.25):
+    """the stem's bias as weights on the constant indicator channel (value c0, see _stem): the bias moves in steps of
+    c0 * m output units and must fit the free taps; tries c0, then 64, 96, 127 (finer range, coarser steps)"""
     conv = next((op for op in ir.ops if op.kind == "conv" and op.a["stem"]), None)
     if conv is None or not conv.a["stem"]["border"]:
         return
-    st, w, m, b = conv.a["stem"], conv.a["w"].copy(), conv.a["m"], conv.a["b"]
+    st, m, b = conv.a["stem"], conv.a["m"], conv.a["b"]
     k = st["k"]
-    if c0 / 2 * float(rf18_np(m).max()) > 0.25:  # the bias moves in steps of c0 * m output units
-        ir.notes.append(f"stem bias: too coarse (c0 * m = {c0 * float(m.max()):.2g}), kept the DPU add")
-        return
-    s = np.rint(b.astype(np.float64) / (rf18_np(m).astype(np.float64) * c0)).astype(np.int64)
     nfree = stem_free_taps(k)
-    f = s - (k * k - nfree) * -127
-    if np.abs(f).max() > nfree * 127:
-        ir.notes.append(f"stem bias: out of range ({np.abs(f).max()}), kept the DPU add")
+    why = []
+    for c in sorted({c0, 64, 96, 127}):
+        if c < c0:
+            continue
+        if c / 2 * float(rf18_np(m).max()) > max_err:
+            why.append(f"c0 {c}: too coarse (c0 * m = {c * float(m.max()):.2g})")
+            break
+        s = np.rint(b.astype(np.float64) / (rf18_np(m).astype(np.float64) * c)).astype(np.int64)
+        f = s - (k * k - nfree) * -127
+        if np.abs(f).max() > nfree * 127:
+            why.append(f"c0 {c}: out of range ({np.abs(f).max()})")
+            continue
+        w = conv.a["w"].copy()
+        base = np.floor_divide(f, nfree)
+        taps = base[:, None] + (np.arange(nfree)[None, :] < (f - nfree * base)[:, None])
+        w[:, 3, 2:, 2:] = taps.reshape(-1, k - 2, k - 2).astype(np.int8)
+        conv.a.update(w=w, b=None)
+        st["c0"] = c
+        ir.ops[0].a["c0"] = c
+        if c != c0:
+            ir.notes.append(f"stem bias: indicator c0 = {c}")
         return
-    base = np.floor_divide(f, nfree)
-    taps = base[:, None] + (np.arange(nfree)[None, :] < (f - nfree * base)[:, None])
-    w[:, 3, 2:, 2:] = taps.reshape(-1, k - 2, k - 2).astype(np.int8)
-    conv.a.update(w=w, b=None)
-    st["c0"] = c0
-    ir.ops[0].a["c0"] = c0
+    ir.notes.append(f"stem bias: {'; '.join(why)}, kept the DPU add")
 
 
 # ----------------------------------------------------------------------------- fused residual

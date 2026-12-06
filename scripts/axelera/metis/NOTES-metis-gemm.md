@@ -408,3 +408,39 @@ Speed: 2124 us/image on 1 core and 1571 images/s on 4 cores, against 1818 with r
 convs (stages 3-4 and fc) fail the MVM bias-row guard (64*m <= 0.25), so they keep the DPU add.
 Possible fix: put the bias in the MVM at a finer granularity, e.g. a bias row of 2^k times the input with the weight
 pre-scaled.
+
+## Attention, fast bilinear resize, real-weight speed (2026-12-07)
+Attention:
+- The SDK has a fused quantized attention op, axol.core.scaled_dot_product_attention: Q K^T, exp and 1/x LUTs (2
+  chained each), f18 softmax, Newton-Raphson, int8 weights, P V, optional int8 output quantizer.
+- nn.sdpa_np ports it; with DEVICE_SDPA = False it is exactly the SDK's _sdpa_emulation.
+- The SDK emulation is NOT the card: it differs on ~0.3% of outputs (+-1). The device rounds rf18 after each multiply
+  of acc * odq * inv (the emulation rounds once). It also rounds the LUT input to f18 first; nn.LUT now does too, which
+  is a no-op for conv chains.
+- The f16 stores of the scores and 1/sum are exact (f18 has the same mantissa).
+- attn_test.py is bit-exact on the card for N 256 / 196 (keys padded to 64 with a -127 mask) and D 64 / 128.
+- Mean error vs float attention is ~0.85 LSB (max 7-10): quantizing exp weights to int8 drops weights < 0.5/127.
+- nn.Attention(heads) emits one SDK call per head on (B, 1, H*W, D/64) reshapes of the q / k / v conv outputs.
+- AttnNet (convs to 14x14, 2 heads, residual): bit-exact, 234 us/image, 12579 images/s.
+Fast bilinear resize:
+- Integer factors (x2/x3/x4 up, /2 /3 /4 down, align_corners False) are depthwise convs on the MVM with exact
+  bilinear weights / (2s)^2.
+- Up: edge-replicate 1 pixel (strided_write copies), then s^2 phase convs written strided (out_stride). Each phase uses
+  a 2x2 kernel on a shifted (H+1)x(W+1) view of the padded input.
+- Down: one strided depthwise conv.
+- Within 0.56 LSB of float bilinear.
+- RsNet: 776 us/image (846 with 3x3 phase kernels), against 26002 on the old matmul path, which was also not
+  bit-exact on these shapes.
+- Depthwise ICR 2 at stride 4 (3x3) computes wrong values; ICR is now only used at stride <= 2.
+Real-weight ResNet-50 speed (2124 -> 1986 us/image, = the random-weight model today):
+- With real scales, 128*m ~ 1 for most 1x1 convs, so 35 failed the 0.25-LSB MVM bias guard. The new default is
+  1.0 LSB: 2 left, and top-1 moves only within noise.
+- The stem bias was out of range with c0 = 32; it now tries 64/96/127 (picked 96).
+- Dead pretrained channels (BN gamma ~ 0) got a ~0 weight scale; they now get the median.
+- Card: 83.9% top-1 (float 85.1%), bit-exact on 504 images, 1616 images/s.
+- Tried and failed: an exact bias with a second constant +127 bias row (-128 a + 127 b = any integer).
+  - The SDK takes the else-value of the IFD load's if_then_else as a pad value, which must be a literal.
+  - A bias_in buffer with a second IFD push loop fails "Loop extent 8 is larger than reduction extent 4": the IFD
+    loops must mirror the single MatMul reduction loop.
+- Card drift: the hand-written r50_metis.py now runs 1938 us/image (was ~1860) with an unchanged program. The
+  frontend ResNet-50 gives 1983 both from the PR-base code and with today's changes.

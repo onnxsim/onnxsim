@@ -18,7 +18,7 @@ rng = np.random.default_rng(0)
 cal = rng.integers(-64, 64, (2, 3, hw, hw)).astype(np.int8)
 nn.calibrate(g, Tensor(cal))
 print(f"{name}: {len(g.nodes)} nodes, calibrated in {time.time() - t:.0f} s", flush=True)
-opts = {k: int(v) for k, v in (kv.split("=") for kv in filter(None, __import__("os").environ.get("LOWER", "").split(",")))}
+opts = lower.opts_from_env()
 ir = lower.lower(g, **opts)
 kinds = {}
 for op in ir.ops:

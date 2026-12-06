@@ -3,6 +3,7 @@ import numpy as np
 from tinygrad import Tensor, dtypes
 
 from lower import MIR
+import nn
 from nn import out_cast, resize_int, rf18, rf18_np, round_clip_i8
 
 
@@ -107,6 +108,14 @@ def run(ir: MIR, img: Tensor, keep=False):
             z = x.reshape(n, c, h, 1, w, 1).pad(((0, 0), (0, 0), (0, 0), (0, st - 1), (0, 0), (0, st - 1)), value=f)
             z = z.reshape(n, c, h * st, w * st)[:, :, :(h - 1) * st + 1, :(w - 1) * st + 1]
             y = z.pad(((0, 0), (0, 0), (lo, hi), (lo, hi)), value=f)
+        elif op.kind == "attn":
+            a = op.a
+            y = Tensor(nn.attention_np(*[acts[s].numpy() for s in op.srcs], a["heads"], a["scale"], a["out_scale"],
+                                       a["exp_l"]))
+        elif op.kind == "edgepad":
+            y = nn.edge_pad1(acts[op.srcs[0]].cast(dtypes.int32)).cast(dtypes.int8)
+        elif op.kind == "rsup":
+            y = nn.resize_up_padded(acts[op.srcs[0]], op.a["s"])
         elif op.kind == "resize":
             y = resize_int(acts[op.srcs[0]], op.a["out_hw"], op.a["align"])
         elif op.kind == "slice":
