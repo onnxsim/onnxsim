@@ -673,12 +673,20 @@ def build_policy_step(
         opt_grads[s] = grads[s]
 
     # Global-norm clip over everything that trains.
+    # One Concat + ReduceSum rather than a chain of scalar Adds: OpenVINO's GPU
+    # plugin fuses a long Add chain into a single kernel, which fails to build
+    # (CL_BUILD_PROGRAM_FAILURE) at Qwen2.5-0.5B's 289 trainable tensors.
     sq = [
-        b.op("ReduceSum", [b.mul(g, g)], "sq", keepdims=0) for g in opt_grads.values()
+        b.op(
+            "Reshape",
+            [b.op("ReduceSum", [b.mul(g, g)], "sq", keepdims=0), _i64(b, [1])],
+            "sq_1",
+        )
+        for g in opt_grads.values()
     ]
-    acc = sq[0]
-    for s in sq[1:]:
-        acc = b.add(acc, s)
+    acc = b.op(
+        "ReduceSum", [b.op("Concat", sq, "sq_all", axis=0)], "sq_total", keepdims=0
+    )
     grad_norm = b.op("Reshape", [b.sqrt(acc), _i64(b, [1])], "grad_norm")
     clip = b.op(
         "Min",
