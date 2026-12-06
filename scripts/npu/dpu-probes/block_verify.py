@@ -49,41 +49,55 @@ def compile_block(work, name, c, h, w, qs, out_scale):
 
 
 def compile_blocks(work, name, c, h, w, quants):
-    """Compile the graph of the blocks given as [(three conv quantization dicts, output scale)], one after another."""
+    """Compile the graph of identity blocks given as [(three conv quantization dicts, output scale)], one after another."""
+    return compile_run(work, name, h, w, [dict(c=c, qs=qs, out_scale=s) for qs, s in quants])
+
+
+def compile_run(work, name, h, w, specs):
+    """Compile the graph of the residual blocks `specs` one after another: dicts of `c` (input, two inner and output
+    channels), `qs`, `out_scale` and, for a block with a convolution shortcut, `short` and `stride` (of the middle conv and
+    the shortcut)."""
     inits, nodes = [], []
 
     def const(n, a):
         inits.append(numpy_helper.from_array(np.asarray(a), n))
         return n
 
-    source, scale = "x", const("s", np.float32(quants[0][0][0]["x_scale"]))
+    def conv(n, t, q, cout, k, stride):
+        nodes.append(helper.make_node("DequantizeLinear", [
+            const("W" + n, q["weights"]), const("ws" + n, q["w_scale"].astype(np.float32)),
+            const("wz" + n, np.zeros(cout, np.int8))], ["Wf" + n], axis=0))
+        inputs = [t, "Wf" + n]
+        if q["bias"] is not None:
+            nodes.append(helper.make_node("DequantizeLinear", [
+                const("B" + n, q["bias"].astype(np.int32)),
+                const("bs" + n, (q["x_scale"] * q["w_scale"]).astype(np.float32)),
+                const("bz" + n, np.zeros(cout, np.int32))], ["Bf" + n], axis=0))
+            inputs.append("Bf" + n)
+        nodes.append(helper.make_node("Conv", inputs, ["c" + n], pads=[k // 2] * 4, strides=[stride] * 2))
+        ys, yz = const("ys" + n, np.float32(q["y_scale"])), const("yz" + n, np.uint8(q["y_zp"]))
+        nodes.append(helper.make_node("QuantizeLinear", ["c" + n, ys, yz], ["q" + n]))
+        nodes.append(helper.make_node("DequantizeLinear", ["q" + n, ys, yz], ["d" + n]))
+        return "d" + n
+
+    source, scale = "x", const("s", np.float32(specs[0]["qs"][0]["x_scale"]))
     zero = const("z", np.uint8(0))
-    for j, (qs, out_scale) in enumerate(quants):
-        tag = "_%d" % j
+    total = 1
+    for j, spec in enumerate(specs):
+        tag, c, short = "_%d" % j, spec["c"], spec.get("short")
+        stride = spec.get("stride", 1)
+        total *= stride
         nodes.append(helper.make_node("DequantizeLinear", [source, scale, zero], ["x0" + tag]))
         t = "x0" + tag
-        for i, q in enumerate(qs):
-            n = "%d%s" % (i, tag)
-            nodes.append(helper.make_node("DequantizeLinear", [
-                const("W" + n, q["weights"]), const("ws" + n, q["w_scale"].astype(np.float32)),
-                const("wz" + n, np.zeros(c[i + 1], np.int8))], ["Wf" + n], axis=0))
-            inputs = [t, "Wf" + n]
-            if q["bias"] is not None:
-                nodes.append(helper.make_node("DequantizeLinear", [
-                    const("B" + n, q["bias"].astype(np.int32)),
-                    const("bs" + n, (q["x_scale"] * q["w_scale"]).astype(np.float32)),
-                    const("bz" + n, np.zeros(c[i + 1], np.int32))], ["Bf" + n], axis=0))
-                inputs.append("Bf" + n)
-            nodes.append(helper.make_node("Conv", inputs, ["c" + n], pads=[KERNELS[i] // 2] * 4))
-            ys, yz = const("ys" + n, np.float32(q["y_scale"])), const("yz" + n, np.uint8(q["y_zp"]))
-            nodes.append(helper.make_node("QuantizeLinear", ["c" + n, ys, yz], ["q" + n]))
-            nodes.append(helper.make_node("DequantizeLinear", ["q" + n, ys, yz], ["d" + n]))
-            t = "d" + n
-        nodes.append(helper.make_node("Add", [t, "x0" + tag], ["a" + tag]))
-        source, scale = "y" if j == len(quants) - 1 else "y" + tag, const("os" + tag, np.float32(out_scale))
+        for i, q in enumerate(spec["qs"]):
+            t = conv("%d%s" % (i, tag), t, q, c[i + 1], KERNELS[i], stride if i == 1 else 1)
+        other = "x0" + tag if short is None else conv("s" + tag, "x0" + tag, short, c[3], 1, stride)
+        nodes.append(helper.make_node("Add", [t, other], ["a" + tag]))
+        source, scale = "y" if j == len(specs) - 1 else "y" + tag, const("os" + tag, np.float32(spec["out_scale"]))
         nodes.append(helper.make_node("QuantizeLinear", ["a" + tag, scale, zero], [source]))
-    graph = helper.make_graph(nodes, "g", [helper.make_tensor_value_info("x", TensorProto.UINT8, [1, c[0], h, w])],
-                              [helper.make_tensor_value_info("y", TensorProto.UINT8, [1, c[3], h, w])], inits)
+    graph = helper.make_graph(nodes, "g", [helper.make_tensor_value_info("x", TensorProto.UINT8, [1, specs[0]["c"][0], h, w])],
+                              [helper.make_tensor_value_info("y", TensorProto.UINT8, [1, specs[-1]["c"][3], h // total,
+                                                                                        w // total])], inits)
     model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 17)])
     model.ir_version = 9
     path = os.path.join(work, name + ".onnx")

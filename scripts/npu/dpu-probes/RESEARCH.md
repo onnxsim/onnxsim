@@ -180,7 +180,8 @@ Most items below now have a register name (above); the behaviour behind them is 
 - `nchain_retarget.py`, `nchain_verify.py`, `nchain_speed.py`: chains of several int8 convs in one blob.
 - `int8_group.py`: int8 convs as several output-channel blobs (used by `int8_resnet_cover.py`).
 - `block_retarget.py`, `block_verify.py`, `block_speed.py`: int8 identity blocks (three convs and the add) in one blob.
-- `blob_sched.py`, `blob_sched_verify.py`, `blob_sched_speed.py`: our own scheduler, several identity blocks in one blob.
+- `blob_sched.py`, `blob_sched_verify.py`, `blob_sched_speed.py`, `barrier_check.py`: our own scheduler, several residual
+  blocks in one blob; `down_block.py`, `blob_sched_run_verify.py`: blocks with a convolution shortcut, and mixed runs.
 - `e2e_resnet50.py`: quantized ResNet50 end to end on real images.
 - `launch_slowdown.py`: NPU launch time against what the host did before it, with and without `NPU_TURBO`.
 
@@ -770,8 +771,8 @@ weights are loaded as early as they fit, a later load waiting for the barrier of
 block's add may write over its first operand. The second block reads the first block's add output where it is: no second
 input load, its first task reorders it.
 
-**Limits.** 5N + 3 barriers and no reuse of physical barriers yet, so two blocks at most. Only identity blocks, all of one
-shape.
+**Limits.** (Of this first version: no reuse of physical barriers, so two blocks at most; lifted below.) Only identity
+blocks, all of one shape.
 
 **Device** (`blob_sched_verify.py`, random quantization, 12 cases and 12 held-out ones, one and two blocks):
 
@@ -816,3 +817,165 @@ Making our blob took 9-22 ms in Python, against 132-154 ms for `compile_tool` in
 compiler-made one-block template of the same channels.
 
 A first timing pass overlapped another job on the host and is not used.
+
+### Reusing barriers: up to six blocks
+
+5N + 3 barriers are needed, so from three blocks on physical barriers are used more than once.
+
+**The hazard.** Masks name physical barriers only. Anything that looks at or signals use v while use v - 16 is not yet over
+would act on the wrong one. The compiler's longer chains guard against it in two ways, both copied here:
+
+- a load waits for a barrier close below the one it posts (here at most 8 below);
+- the output list does not wait for its barrier from the start: it first holds empty transfers ("relays"), each waiting for
+  use w and posting w + 1, ahead of the output transfer. Without them the head of that list would look at its barrier before
+  its earlier uses are over.
+
+The relays need a relocation section for list 0.1 that a one-block blob lacks; it is appended to the ELF.
+
+**Past 32 tasks** (read from compiler chains of 40 and 70 convs, not implemented): one descriptor load holds 32 invariants
+and 32 variants; the compiler uses a second region and refills the first, and beyond 64 barrier uses it refills the barrier
+FIFO with DMAs. So `blob_sched.py` stops at 30 tasks, six blocks, 33 barrier uses.
+
+**Host check** (`barrier_check.py`): builds what must happen before what from task order, list order and waits, and requires
+that every signal and waiter of use v - 16 is done before anything can look at or signal use v. The model is ours. Compiler
+blobs of 2 to 41 tasks pass it; every program of ours with three or more blocks fails it when built without relays.
+`blob_sched_verify.py` runs it, and the position check, on every blob before it goes to the device.
+
+**Device** (`blob_sched_verify.py --blocks 1 2 3 4 6`, default and `--held-out` sets):
+
+| | cases | refused | bit-equal to the compiler's one-block blobs in turn | compiler's one blob of all blocks differs from ours |
+|---|---|---|---|---|
+| default | 30 | 3 (256 channels at 56x56, three blocks or more: activations do not fit our first-fit placement) | 27 of 27 | 0 of 21 |
+| `--held-out` | 30 | 0 | 30 of 30 | 0 of 24 |
+
+Against numpy rounded after every block the difference grows with the number of blocks, to 4 steps at six; the compiler's
+blobs share it bit for bit. No device errors in these runs.
+
+- `barrier_check.py` first rejected a correct held-out program: it assumed the barriers posted along a list only increase,
+  but a weight for a later task may be loaded earlier. A posted use is now taken relative to its own transfer's wait.
+- Chaining four random quantizations drove scales to 1e-7, which `compile_tool` refused ("postShift is not supported").
+  The test now keeps each block's output scale near its input scale, so the one- and two-block numbers above this subsection
+  were measured with different quantizations from these.
+
+**Speed** (`blob_sched_speed.py`, two runs with no other load before or after, medians, ms; all outputs equal):
+
+| blocks | ours, one blob | ours, one blob per block | compiler, one blob |
+|---|---|---|---|
+| 2 x 64-16-16-64, 28x28 | 0.127-0.137 | 0.207-0.227 | 0.116-0.125 |
+| 4 x 64-16-16-64, 28x28 | 0.141-0.148 | 0.386-0.395 | 0.116-0.124 |
+| 6 x 64-16-16-64, 28x28 | 0.166 | 0.574-0.575 | 0.124 |
+| 2 x 256-64-64-256, 56x56 | 0.609-0.611 | 0.746-0.748 | 0.481-0.486 |
+| 2 x 512-128-128-512, 28x28 | 0.380 | 0.502 | 0.310-0.311 |
+| 3 x 512-128-128-512, 28x28 | 0.491-0.492 | 0.722-0.726 | 0.347 |
+| 6 x 256-64-64-256, 28x28 | 0.423-0.424 | 0.957-0.958 | 0.247-0.249 |
+| 2 x 64-16-16-64, `NPU_TURBO` | 0.092 | 0.154-0.155 | 0.084-0.085 |
+| 4 x 64-16-16-64, `NPU_TURBO` | 0.105 | 0.266 | 0.080 |
+| 6 x 64-16-16-64, `NPU_TURBO` | 0.128-0.129 | 0.396-0.398 | 0.088-0.089 |
+| 2 x 256-64-64-256, 56x56, `NPU_TURBO` | 0.479-0.480 | 0.578-0.579 | 0.342 |
+| 2 x 512-128-128-512, `NPU_TURBO` | 0.293 | 0.367 | 0.221 |
+| 3 x 512-128-128-512, `NPU_TURBO` | 0.397 | 0.544-0.545 | 0.258 |
+| 6 x 256-64-64-256, `NPU_TURBO` | 0.347-0.349 | 0.657-0.659 | 0.177-0.178 |
+
+The longer the run, the more one blob saves over a launch per block (6 blocks: 2.3 to 3.5 times faster, turbo 1.9 to 3.1),
+and the further we fall behind the compiler's one blob (6 x 256 channels: 1.7 times its time, turbo 2.0): each further block
+costs us more than it costs the compiler (third 512-channel block: 0.11 ms against 0.04 ms). Not investigated. Making our
+blob took 6-35 ms in Python.
+
+In these runs turbo was faster than the default on the 56x56 case, unlike the two-block table above; that observation did
+not repeat.
+
+### Joining blocks as the compiler does: one task fewer per block
+
+Why we fell behind with each block: the compiler's blob of three identity blocks has 13 tasks, ours had 15. It copies only
+the first block's input into the layout the convs read. From then on, third convs and adds work in that layout, each later
+block's first conv and add read the add before directly, and only the last add writes the network's output layout.
+
+Against our one-block descriptors this changes little (compiler chains at eight shapes):
+
+- third conv: `odu_cfg.mode` 0 and `permutation` 0;
+- add: size `(x, y, z) = (width, height, channels)` for every width; the last one has `permutation` 5 and, for widths that
+  are not multiples of 16, `mode` 1; its second operand (`weight_start`) is what the block's first conv reads;
+- an add that does not change layout may write over its first operand, as the compiler does at 56x56.
+
+`position()` now also sets the invariant's `nvar_tag` (task index + 1). It had been left as the template's in all earlier
+multi-block blobs, which nevertheless ran correctly.
+
+`blob_sched.py` builds this ("chained", 4 N + 1 tasks, no second input load, up to seven blocks) and falls back to the
+old five tasks per block ("separate") when the activations do not fit: the last add cannot write over its operand, so two
+blocks of 256 channels at 56x56 use the old layout. (For that shape the compiler splits the last tasks in two.)
+
+**Host check:** `blob_sched_verify.py` compares every DPU field of a chained program of two or more blocks with the
+compiler's blob of the same blocks, apart from placement and ordering, and does not run a program with a difference.
+
+**Device** (`blob_sched_verify.py --blocks 1 2 3 4 6 7`, default and `--held-out` sets; one block is built the old way):
+
+| | cases | refused | bit-equal to the compiler's one-block blobs in turn | compiler's one blob of all blocks differs from ours |
+|---|---|---|---|---|
+| default | 36 | 4 (256 channels at 56x56, three blocks or more) | 32 of 32 | 0 of 26 |
+| `--held-out` | 36 | 0 | 36 of 36 | 0 of 30 |
+
+All DPU fields equalled the compiler's in all 55 chained programs it was compared on. No device errors.
+
+**Speed** (`blob_sched_speed.py`, `NPU_TURBO`, two runs agreeing to about 1 %, medians, ms; all outputs equal). Each run
+started with the host idle; another job's python process was seen right after each.
+
+| blocks | ours, chained | ours, separate | ours, one blob per block | compiler, one blob |
+|---|---|---|---|---|
+| 2 x 64-16-16-64, 28x28 | 0.085 | 0.092-0.093 | 0.156 | 0.085 |
+| 4 x 64-16-16-64, 28x28 | 0.092 | 0.116 | 0.304-0.306 | 0.092 |
+| 6 x 64-16-16-64, 28x28 | 0.100 | 0.140 | 0.455-0.456 | 0.100 |
+| 2 x 512-128-128-512, 28x28 | 0.249-0.250 | 0.312 | 0.395 | 0.241-0.242 |
+| 3 x 512-128-128-512, 28x28 | 0.286-0.287 | 0.412 | 0.579-0.580 | 0.279 |
+| 6 x 256-64-64-256, 28x28 | 0.197 | 0.358 | 0.713-0.715 | 0.191 |
+| 2 x 256-64-64-256, 56x56 | (does not fit: separate) | 0.506-0.507 | 0.614 | 0.370 |
+
+Chained, our one blob is within 4 % of the compiler's on every case that fits, at the default clock too. The gap that grew
+with each block was the extra copy and what came with it. What is left is the 56x56 pair (1.37 times the compiler's time),
+which needs the compiler's splitting of the last tasks or a placement that makes room otherwise.
+
+### Blocks with a convolution shortcut, and runs that change shape
+
+ResNet50's downsample blocks. The compiler's unsplit blob of one is six tasks in a chain: the input copy, the shortcut
+conv, the three convs and the add. `down_block.py` rewrites the descriptors of a stride 2 template for either stride and
+checks first that the rules reproduce the template's own values. Against the identity block, the only new quantization
+field is the add's second zero point, in `mpe_wtbias`; its multipliers follow `add_constants()` with that zero point.
+
+`blob_sched.run()` now takes a list of blocks whose channels and size change along the run. Blocks after the first read
+the add before them directly, shortcut included, so only the run's last add changes layout. The refactoring left every
+byte of the identity-only blobs as it was (120 combinations compared by hash).
+
+**The first downsample blob hung the NPU** (`ZE_RESULT_ERROR_DEVICE_LOST`; the device reset itself and the control run
+passed). Cause, found on the host and not by retrying: the graph metadata declared the skeleton's output channels (64),
+not the run's (128), so the runtime would have given the output transfer a buffer half the size it writes. The retargeters
+never write the channel counts, which they keep. With the counts written the same case ran, bit-equal to the compiler's.
+The DPU field comparison could not see this; `blob_sched_run_verify.py` now also requires the graph's input and output to
+be declared as in the compiler's blob of the same run.
+
+**Device** (`blob_sched_run_verify.py`, random int8 quantization):
+
+| set | cases | refused | bit-equal to the compiler's one-block blobs in turn, and to its one blob of the run | DPU fields compared and equal |
+|---|---|---|---|---|
+| default | 12 | 2 (a 64-256 shortcut block at 56x56 whose add must change layout, alone or before one identity block: activations do not fit) | 10 of 10 | 10 |
+| `--held-out` | 8 | 0 | 8 of 8 | 8 |
+
+Among them ResNet50's first two stages (layer1 and layer2: seven blocks, 56x56 to 28x28, 31 tasks) as one blob. Against
+numpy rounded after every block the difference reaches 5 steps there; the compiler's blobs give the same bytes as ours.
+One held-out case of my list had a width of 64, outside the retargeter's scope, and was changed to 32 before any device
+run. Control runs passed before, between and after.
+
+**Speed** (`blob_sched_speed.py --runs`, random quantization, two runs with no other load before or after, medians, ms;
+all outputs equal):
+
+| ResNet50 stages, input 56x56 | ours, one blob | compiler, one blob | compiler, one blob per block |
+|---|---|---|---|
+| layer2.0 (one downsample block) | 0.317-0.325 | 0.305-0.306 | 0.305-0.310 |
+| layer2 (4 blocks) | 0.470-0.477 | 0.458-0.463 | 0.928-0.961 |
+| layer1 + layer2 (7 blocks) | 0.544-0.546 | 0.555-0.560 | 1.806-1.862 |
+| layer2.0, `NPU_TURBO` | 0.248-0.251 | 0.235-0.236 | 0.234-0.239 |
+| layer2, `NPU_TURBO` | 0.365-0.366 | 0.354 | 0.735 |
+| layer1 + layer2, `NPU_TURBO` | 0.469-0.470 | 0.478-0.480 | 1.475-1.477 |
+
+On the seven blocks ours took about 2 % less time than the compiler's one blob, and on one blob a third or less of the
+time of one compiler blob per block; on one downsample block it takes 4 to 7 % more. Making ours took 17-48 ms in Python,
+not counting the one-block templates the compiler makes for each block shape. Not yet run inside the end-to-end ResNet50.
+

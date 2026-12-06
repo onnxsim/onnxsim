@@ -11,10 +11,12 @@ import os
 import sys
 import tempfile
 
+import barrier_check
 import blob_sched as sched
 import block_verify as B
 import chain_decode as C
 import int8_common as Q
+import nchain_verify as V
 import numpy as np
 
 CASES = [((64, 16, 16, 64), (16, 16)), ((64, 16, 16, 64), (28, 28)), ((32, 16, 32, 32), (32, 32)),
@@ -25,10 +27,17 @@ HELD_OUT = [((48, 32, 16, 48), (24, 16)), ((96, 48, 48, 96), (40, 24)), ((512, 1
 
 def chained(c, n, seed):
     """Quantization of n blocks, each reading what the one before writes: every scale of a later block is multiplied by the
-    ratio that makes its input scale the earlier block's output scale."""
+    ratio that makes its input scale the earlier block's output scale. So that scales do not run away over many blocks, each
+    block's output scale is first brought near its input scale, the last conv's weight scales moving with it so that the
+    conv's multipliers stay."""
     out = []
     for j in range(n):
         qs, out_scale = B.quantization(c, seed + 31 * j, bool(j % 2))
+        rng = np.random.default_rng(seed + 31 * j + 5)
+        g = qs[0]["x_scale"] * rng.uniform(0.6, 1.6) / qs[2]["y_scale"]
+        qs[2]["y_scale"] = float(np.float32(qs[2]["y_scale"] * g))
+        qs[2]["w_scale"] = (qs[2]["w_scale"] * g).astype(np.float32)
+        out_scale = float(np.float32(max(qs[2]["y_scale"], qs[0]["x_scale"]) * rng.uniform(0.85, 1.3)))
         if out:
             r = out[-1][1] / qs[0]["x_scale"]
             for q in qs:
@@ -50,7 +59,7 @@ def chained(c, n, seed):
     return out
 
 
-def check_positions(paths, layouts):
+def check_positions(paths, layouts, quiet=False):
     """blob_sched.position() on every task of compiler blobs holding a linear sequence of tasks must change nothing."""
     regs, bad = sched.Registers(layouts), 0
     for path in paths:
@@ -66,8 +75,21 @@ def check_positions(paths, layouts):
             wrong += ["task %d %s byte 0x%x" % (task, kind, i) for kind, old, new in (("invariant", a, x), ("variant", b, y))
                       for i in range(len(old)) if old[i] != new[i]]
         bad += bool(wrong)
-        print("%s: %d tasks, %s" % (os.path.basename(path), n, "positions as the compiler's" if not wrong else wrong[:6]))
+        if not quiet:
+            print("%s: %d tasks, %s" % (os.path.basename(path), n, "positions as the compiler's" if not wrong else wrong[:6]))
     return bad
+
+
+def task_count(path):
+    return len(sched.Elf(open(path, "rb").read()).section(sched.VAR + ".0.0")) // sched.VAR_BYTES
+
+
+def differing_fields(ours, theirs, layouts, work):
+    """DPU fields of a chained program that differ from the compiler's and are not about placement or ordering. As for one
+    block, tensor_start is an address, and the output layout choice of a conv task is the one shown harmless on single convs
+    (nchain_verify.LAYOUT_FIELDS)."""
+    return [u for u in V.other_fields(ours, theirs, layouts, work)
+            if "tensor_start" not in u and u.split()[2] not in V.LAYOUT_FIELDS]
 
 
 def main():
@@ -76,6 +98,7 @@ def main():
     ap.add_argument("--held-out", action="store_true")
     ap.add_argument("--no-device", action="store_true")
     ap.add_argument("--cases", type=int, nargs="+", help="only these case numbers")
+    ap.add_argument("--layout", choices=("chained", "separate"), help="force blob_sched's way of joining blocks")
     ap.add_argument("--positions", nargs="+", metavar="BLOB", help="only check blob_sched.position() against compiler blobs")
     args = ap.parse_args()
     layouts = C.load_layouts(os.environ["NPU_COMPILER_SRC"])
@@ -83,7 +106,7 @@ def main():
         sys.exit(check_positions(args.positions, layouts))
     work = tempfile.mkdtemp(prefix="sched_")
     cases = HELD_OUT if args.held_out else CASES
-    templates, ran, good, equal, refused = {}, 0, 0, 0, 0
+    templates, ran, good, equal, refused, compared = {}, 0, 0, 0, 0, 0
     for n in args.blocks:
         for number, (c, (h, w)) in enumerate(cases):
             if args.cases is not None and number not in args.cases:
@@ -94,13 +117,34 @@ def main():
                 tq, ts = B.quantization(c, 5)
                 templates[c] = B.compile_block(work, "t%d" % len(templates), c, 16, 16, tq, ts)
             try:
-                blob = sched.blocks(templates[c], h, w, layouts, quants)
+                blob = sched.blocks(templates[c], h, w, layouts, quants, layout=args.layout)
             except ValueError as e:
                 refused += 1
                 print("%-34s refused: %s" % (label, e), flush=True)
                 continue
+            # nothing goes to the device that fails the host checks
+            checked = os.path.join(work, "ours%d_%d.blob" % (n, number))
+            open(checked, "wb").write(blob)
+            wrong = barrier_check.check(checked, layouts) + ["positions"] * bool(check_positions([checked], layouts, quiet=True))
+            if wrong:
+                sys.exit("%s: fails the host checks, not run: %s" % (label, wrong[:4]))
+            chain = n > 1 and task_count(checked) == 4 * n + 1  # one block has 4 n + 1 = 5 tasks either way
+            label += " chained" if chain else ""
+            compiled = None
+            if n > 1:  # the compiler's own single blob of the same blocks, also to compare DPU fields with
+                compiled = B.compile_blocks(work, "a%d_%d" % (n, number), c, h, w, quants)
+                if chain and task_count(compiled) == 4 * n + 1:
+                    compared += 1
+                    unexplained = differing_fields(blob, open(compiled, "rb").read(), layouts, work)
+                    if unexplained:
+                        sys.exit("%s: DPU fields differ from the compiler's, not run: %s" % (label, unexplained[:6]))
+            reuses = task_count(checked) + 1 >= sched.PHYSICAL_BARRIERS  # barriers waited for are used again
+            if args.no_device and reuses:  # and the check does notice a program whose barrier reuse is unsafe
+                open(checked, "wb").write(sched.blocks(templates[c], h, w, layouts, quants, relays=False, layout=args.layout))
+                assert barrier_check.check(checked, layouts), "barrier_check passes a program without relays"
             if args.no_device:
-                print("%-34s built, %d bytes" % (label, len(blob)), flush=True)
+                print("%-34s built, %d bytes, passes the host checks%s" % (
+                    label, len(blob), "; without relays it does not" if reuses else ""), flush=True)
                 continue
             theirs = [open(B.compile_block(work, "r%d_%d_%d" % (n, number, j), c, h, w, *quants[j]), "rb").read()
                       for j in range(n)]
@@ -121,7 +165,7 @@ def main():
             same = np.array_equal(got, separate)
             others = ["compiler in turn: numpy max %d step(s), %.5f equal" % Q.errors(separate, real)]
             if n > 1:  # and the compiler's own single blob of the same blocks
-                whole = Q.infer(work, open(B.compile_blocks(work, "a%d_%d" % (n, number), c, h, w, quants), "rb").read(), x)
+                whole = Q.infer(work, open(compiled, "rb").read(), x)
                 if whole is None:
                     sys.exit(label + ": DEVICE ERROR in the compiler's blob of all blocks, stopping")
                 whole = whole.reshape(x.shape)
@@ -134,6 +178,7 @@ def main():
                 label, steps, frac, "equals" if same else "DIFFERS from", n,
                 "" if same else " in %d of %d elements" % ((got != separate).sum(), got.size)), flush=True)
             print("    " + "; ".join(others), flush=True)
+    print("chained programs whose DPU fields were compared with a compiler blob of as many tasks, all equal: %d" % compared)
     print("cases %d, refused %d | run %d: within 1 step and over 99%% equal to numpy %d, bit-equal to the compiler's blobs %d" % (
         len(args.blocks) * len(args.cases or cases), refused, ran, good, equal))
 
