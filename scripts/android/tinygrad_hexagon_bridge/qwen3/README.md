@@ -1,0 +1,66 @@
+# Qwen3 on a Hexagon cDSP through onnx-remote (Radxa Dragon Q8B, V68)
+
+`Qwen/Qwen3-1.7B` decodes on the cDSP of a Radxa Dragon Q8B (SC8280XP, Hexagon V68, Linux). The pipeline is the same as
+`../plamo3`. The decoder layers become row-block ONNX programs, each a group of layers over a block of 32 token positions,
+with the KV caches kept on the DSP. The tinygrad fork's `examples/dsp_graph_onnx.py` compiles them (`../onnx_remote/compile_v69.sh`,
+`HEXAGON_ARCH=v68`) and `onnx-remote-hexagon-worker` runs them. The host keeps the embedding, the final norm and the tied LM head.
+
+```sh
+export_blocks.py CHECKPOINT blk --chunk 7 --terms 2                     # 4 programs x 7 layers, two int4 terms per matrix
+compile_blocks.sh blk tghx       # needs TINYGRAD_ROOT (onnxsim/tinygrad), HEXAGON_SDK_ROOT, HEXAGON_TOOLCHAIN (.../Tools)
+run_q8b.py CHECKPOINT tghx --prompt "The capital of France is" --max-new 20 --profile
+run_q8b.py CHECKPOINT tghx --eval-text held_out.txt                     # top-1 agreement and perplexity against fp32
+```
+
+- `export_blocks.py`: layer matrices are group-wise int4, with 128 input rows per scale (`plamo3_onnx._qconst4_grouped`'s
+  form, which the fork lowers to its HMX int4 GEMM with `ONNX_Q4_HMX=1`). `--terms 2` adds a second int4 matrix that quantizes
+  the first one's residual. `--terms 0` keeps fp32 weights. `--qdir` takes precomputed codes from `gptq.py`.
+- `gptq.py`: GPTQ codes in the same format, from `../../../axera/plamo3_gptq.gptq_int4_group` on the fp32 reference's
+  activations.
+- `run_q8b.py`: greedy decoding with `../plamo3/run_phone_spec.py`'s loop, one chained `run_compiled` request per pass and
+  prompt-lookup drafts (`--max-drafts`, default 8; each draft costs a row of the host LM head). Artifact ids carry a content
+  hash, because the worker treats an already-loaded id as attached.
+
+## The worker on the Q8B
+
+The board runs Linux, so the worker is built natively. Generate the FastRPC stub on the host with the SDK's `qaic` from the
+fork's `tg_graph.idl` (as `../openpilot_v65/build_worker.sh` does), copy it and the SDK's `incs/` to the board, then build:
+
+```sh
+gcc -O2 -c -I. -Iincs -Iincs/stddef tg_graph_stub.c
+g++ -std=c++17 -O2 -I. -Iincs -Iincs/stddef -o onnx-remote-hexagon-worker remote_hexagon_worker.cpp remote_transport.cpp \
+  tg_graph_stub.o -lcdsprpc
+onnx-remote-hexagon-worker --port 39520 --cache-dir ~/onnx-remote/cache    # listens on all interfaces: reach it over ssh -L
+```
+
+Killing the worker does not free the DSP heap its programs grew. About 1 GB per build stays used until a reboot, and later
+loads then fail with `fastrpc-cb ... failed to allocate buffer` in dmesg. Restart it only after a reboot. A fresh board holds
+the two-term model (about 1.5 GB) resident.
+
+## Measured (2026-12-06)
+
+Qwen3-1.7B, 32-row passes, a cache of 256 slots, a 224-token held-out text (fp32 perplexity 4.654):
+
+| weights | programs | s/token greedy / speculative | device per pass | top-1 vs fp32 | perplexity |
+|---|---|---|---|---|---|
+| int4, one term | 7 x 4 layers | 0.28 / - | 0.246 s | 74.1% | 7.69 |
+| int4, GPTQ (8k calibration tokens) | 7 x 4 | 0.28 / - | 0.246 s | 76.8% | 7.49 |
+| int4, two terms | 7 x 4 | 0.400 / 0.325 | 0.363 s | 97.8% | 4.668 |
+| int4, two terms, threaded int4 GEMM (onnxsim/tinygrad#19) | 4 x 7 | **0.254 / 0.221** | 0.220 s | 97.8% | 4.666 |
+
+The device output matches onnxruntime on the same graph (max relative difference 5e-4), so all the error is quantization.
+Layers 2 and 27 and the `down_proj` matrices are the most sensitive to int4. Speculative decoding produced the same tokens as
+greedy decoding. The speculative numbers are for a Python prompt that repeats its own text.
+
+Where the time went, and what changed it:
+
+- The int4 GEMM was bound by DDR latency, not by the HMX. Its two small `l2fetch`es per group replaced each other. With one
+  prefetch box per column block, and the int4 unpacking and the per-group scale-and-sum spread over the DSP thread pool, the
+  GEMMs reach 9-11 GB/s of codes (32x6144x2048: 905 -> 564 us).
+- RoPE and the q/k norm run on `[rows, heads, hd]`, before the transpose to heads. After the transpose, the q kernel compiled
+  to scalar code (994 -> 373 us per layer).
+- Each program run costs about 3 ms of fixed time: the FastRPC call, the graph thread, and acquiring VTCM and the HMX. Going
+  from 7 programs of 4 layers to 4 programs of 7 layers saves about 20 ms per pass. Each 7-layer program is 379 MB, under the
+  512 MB wire cap.
+- Over Tailscale, check that the path is direct (`tailscale status`). Through a DERP relay, the transfer per pass went from
+  0.02 s to 0.36 s.
