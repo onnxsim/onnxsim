@@ -100,7 +100,15 @@ Where the time went, and what changed it:
 - KV caches in fp16 (in-place fp16 state on the DSP) made the V `Concat` 150 -> 101 us and the cache writes 55 -> 37 us, but
   the transposed K `Concat` 230 -> 870-1140 us: the fork's transpose works on fp32 lanes, and fp16 rows came through as
   half-register vectors widened lane by lane. Not used until that transpose handles fp16; fp16 attention MatMuls are worse
-  (the HMX lowering takes FLOAT MatMuls only).
+  (the HMX lowering takes FLOAT MatMuls only). A 64 x 64 fp16 transpose tile (one register per row) doesn't fit the 288 cache
+  + block positions either, and a single fp16 graph output isn't supported by the compiler.
+- Streaming the int4 weights with the cDSP's user DMA engine did not help. One thread streams 16 MB at 6.4 GB/s with plain HVX
+  loads, 20 GB/s with `l2fetch`, 22 GB/s by user DMA into DDR and 28 GB/s by user DMA into VTCM. Stage-dropped GEMM builds point
+  at delivery: without the int4 expansion or without the HMX MACs the time barely moves, and without the prefetch it grows
+  50%. Copying each column block's codes into VTCM, three blocks ahead, made the four GEMM shapes 4-20% faster alone, but the
+  whole model is unchanged (0.195 s per pass against 0.193), so the fork keeps `l2fetch`. Pitfalls: a copy whose source or
+  VTCM destination page the core had not touched yet never completed (the engine translates through the core's TLB), and
+  the descriptor's cache-bypass bits killed the DSP process.
 - A K cache kept transposed (`[nkv, hd, C]`) fused RoPE with a transposed store into a kernel with a 605 KB stack frame.
   That overruns the 192 KB pool-thread stack and kills the DSP process: `tg_graph_run failed: 78`, then 39 for every
   program until a reboot. The fork's compile now rejects kernels with frames over 160 KB.
