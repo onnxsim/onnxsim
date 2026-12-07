@@ -1566,3 +1566,39 @@ medians):
 A PLaMo 3 decoder layer comes out of our scheduler as one program, at the compiler's accuracy and speed. Still to do for
 a real decode: caches longer than on-chip memory (PLaMo's sliding window is 2048 positions; its rows would be streamed
 in like weights), and the model's actual int4/int8 weights and RoPE tables.
+
+### Caches longer than on-chip memory: PLaMo's 2048-position window (`Program.stream()`, `attn_long_verify.py`)
+
+At C = 2047 the caches are 2 MB each (4 KV heads x 2047 x 128 fp16), as much as all of on-chip memory. The compiler's
+blob of the attention half (S = 1) copies both whole caches in DDR (the Concat with the step's k and v; DMAs of 2 MB) and
+then streams them: 71 DPU tasks, 241 transfers, 1.0 to 1.3 ms against 0.58 ms at 128 positions.
+
+Ours reads every cache row from DDR once, into the weight buffers, as a layer's chunks are loaded:
+
+- The program's input is a head part loaded on chip at the start (x, cos, sin, q x k^T's table, the mask) and the caches
+  after it, left in DDR: k [4, C, 128] and v already transposed, [4, 128, C] (the host appends the step's v as a column).
+- `Program.stream(task, at, src, nbytes, dst, rows)`: a DPU task whose "weights" are bytes of the graph's input, loaded
+  double-buffered into w0 / w1 like a layer's chunk (the same waits: the buffer's task two before, at most 8 barriers
+  below its own). q x k^T of head h streams the head's k rows; its table (host-written) points at the step's k rows, then
+  into the weight buffer. p x v streams the head's v^T rows into rows of S + C (from column S, a strided load); the
+  step's own v goes into columns 0 .. S - 1 by one on-chip transfer of 2-byte pieces (`Program.copy()` with two
+  destination dims, the encoding read off the compiler's own transposing DMAs: num_dim 2, dim and list sizes, list_addr,
+  remote_width_store), placed right before p x v (its buffer is free then; the load writes other columns).
+- Head by head (q x k^T, mask, Softmax, p x v of one head, then the next): one head's scores on chip, and while a head's
+  Softmax runs the next head's k rows load. Faster than all heads' q x k^T first even at one token (0.631 against 0.693
+  ms), at the cost of a SHAVE stage a head.
+
+**Device** (C = 2048 - S; all slots but 7 in use; relative error against numpy; the compiler's blob of the same graph;
+interleaved medians):
+
+| graph | tokens | out, ours | compiler's | ms, ours | compiler's |
+|---|---|---|---|---|---|
+| attention half, heads together | 1 | 0.00950 | 0.00985 | 0.693 | 1.039 |
+| attention half, head by head | 1 | 0.00950 | 0.00985 | 0.631 | 1.002 |
+| attention half, head by head | 4 | 0.00719 | 0.00716 | 0.660 | 0.969 |
+| whole layer, head by head | 1 | 0.01062 | 0.01024 | 2.391 | 2.732 |
+| whole layer, head by head | 4 | 0.00758 | 0.00734 | 2.408 | 2.706 |
+
+(The error grows with C, ours and the compiler's alike: fp16 sums over 2048 positions.) With the cache at PLaMo's window
+a decoder layer of ours is 12 % faster than the compiler's. Sixteen tokens do not fit: one head's scores and their
+Softmax output are 384 KB each, the mask 384 KB more, beside 1 MB of weight buffers (blocks of 4 tokens do).

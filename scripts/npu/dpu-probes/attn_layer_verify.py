@@ -197,11 +197,13 @@ def tables(p, S, Cn, offs):
     return tk_table
 
 
-def attention(p, S, Cn, k, offs, h1, upto=None):
+def attention(p, S, Cn, k, offs, h1, upto=None, core=None):
     """The attention half's items, on buffers already placed: "in" (the input, parts at `offs`), the constants g_pre,
     g_post, g_q, g_k, eye, tp, tv, and xn, q, kn, vn, qn, kn2, kr, vt, s, pr, o, oc, op, on; x + the half's output goes
-    to `h1` (a name or (name, offset)). With `upto`, raises Cut after that many steps."""
-    e, L, R = 2, S + Cn, G * S
+    to `h1` (a name or (name, offset)). With `upto`, raises Cut after that many steps. `core`, if given, adds the items
+    from the RoPE'd q and k ("q", "kr") and the step's v ("vn") to the attention output "o" ([24, S, 128]) in place of
+    the ones here (v^T, q x k^T, the mask, Softmax, p x v)."""
+    e = 2
     p.shave([(k["rms"], u, [("in", offs["x"] + r0 * H * e, (H, n), None), ("g_pre", 0, (H, 1), None), ("xn", r0 * H * e, (H, n), None)], None)
              for u, r0, n in tiles(S)])
 
@@ -222,6 +224,24 @@ def attention(p, S, Cn, k, offs, h1, upto=None):
              for src, dst, heads in (("qn", "q", NH), ("kn2", "kr", NKV)) for u, h0, n in tiles(heads)])
     if upto == 2:
         raise Cut("q", NH * S * HD * e)
+    if core:
+        core(p)
+    else:
+        core_items(p, S, Cn, k, offs, upto)
+    p.copy([(("o", hh * S * HD * e), ("oc", hh * HD * e), S * HD * e, (S, NH * HD * e) if S > 1 else None) for hh in range(NH)])
+    if upto == 7:
+        raise Cut("oc", NH * S * HD * e)
+    p.linear(k["o"], k["q_o"], "oc", lambda col: ("op", col * e, H * e))
+    if upto == 8:
+        raise Cut("op", S * H * e)
+    p.shave([(k["rms"], u, [("op", r0 * H * e, (H, n), None), ("g_post", 0, (H, 1), None), ("on", r0 * H * e, (H, n), None)], None)
+             for u, r0, n in tiles(S)])
+    p.add(k["add"], ("in", offs["x"]), "on", h1)
+
+
+def core_items(p, S, Cn, k, offs, upto=None):
+    """Attention's core with the caches on chip (in the input): v^T, q x k^T, the mask, Softmax, p x v."""
+    e, L, R = 2, S + Cn, G * S
     for hh in range(NKV):
         p.task(k["vt"], "eye", ("tv", hh * L * 16), ("vt", hh * HD * L * e))
     if upto == 3:
@@ -241,15 +261,6 @@ def attention(p, S, Cn, k, offs, h1, upto=None):
         p.task(k["pv"], ("pr", hh * R * L * e), ("tp", hh * HD * 16), ("o", hh * R * HD * e))
     if upto == 6:
         raise Cut("o", NH * S * HD * e)
-    p.copy([(("o", hh * S * HD * e), ("oc", hh * HD * e), S * HD * e, (S, NH * HD * e) if S > 1 else None) for hh in range(NH)])
-    if upto == 7:
-        raise Cut("oc", NH * S * HD * e)
-    p.linear(k["o"], k["q_o"], "oc", lambda col: ("op", col * e, H * e))
-    if upto == 8:
-        raise Cut("op", S * H * e)
-    p.shave([(k["rms"], u, [("op", r0 * H * e, (H, n), None), ("g_post", 0, (H, 1), None), ("on", r0 * H * e, (H, n), None)], None)
-             for u, r0, n in tiles(S)])
-    p.add(k["add"], ("in", offs["x"]), "on", h1)
 
 
 def program(skeleton, S, Cn, w, k, upto=None):

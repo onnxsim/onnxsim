@@ -156,6 +156,20 @@ def test_layer_program_barriers():
     assert b0 == 1 and stages == {0: (5, 6)} and late == {0}
     assert tasks == [(b, b + 1) for b in (1, 2, 3, 4, 6, 7, 8, 9)]
     assert moves == [(10, 11)] and nbar == 12
+    # a long cache, head by head: q x k^T streams the head's k rows (a task with weights but no output transfer, so no
+    # extra barrier), Softmax, the step's v copied in, p x v streaming v^T
+    b0, stages, tasks, nbar, late, moves = LP.plan(
+        [
+            ("linear", 2),
+            ("stream", 1),
+            ("shave", 0),
+            ("copy", 0),
+            ("stream", 1),
+            ("store", 0),
+        ]
+    )
+    assert tasks == [(1, 2), (2, 3), (4, 5), (7, 8)] and stages == {0: (5, 6)}
+    assert moves == [(6, 7), (8, 9)] and nbar == 10 and late == {0}
 
 
 def test_table_task_records():
