@@ -246,3 +246,44 @@ def test_layer_program_relays():
         ("store", 50),
     ]
     assert LP.relayed(entries[:2], relay) == entries[:2]
+
+
+def test_zenpu_sequence_puts_a_barrier_between_steps():
+    # zenpu.Sequence (one submit for a whole decode pass) with a fake driver: graph executes and copies in order, a
+    # barrier between every two steps, copies of the arrays' own addresses and sizes
+    import numpy as np
+
+    sys.path.insert(0, os.path.join(HERE, "..", "scripts", "npu"))
+    import zenpu
+
+    calls = []
+
+    class Fake:
+        def __getattr__(self, name):
+            return lambda *a: calls.append((name, a)) or 0
+
+    dev = type("Dev", (), {})()
+    dev.ze, dev.g, dev.ctx, dev.device, dev.ordinal = Fake(), Fake(), None, None, 0
+    seq = zenpu.Sequence(dev)
+    graph = type("G", (), {"handle": "g0"})()
+    src, dst = np.zeros(8, np.float16), np.zeros(16, np.uint8)
+    seq.execute(graph)
+    seq.copy(dst, src.view(np.uint8))
+    seq.execute(graph)
+    with pytest.raises(ValueError):
+        seq.copy(dst[:8], src.view(np.uint8))
+    assert [n for n, _ in calls] == [
+        "zeCommandListCreate",
+        "AppendGraphExecute",
+        "zeCommandListAppendBarrier",
+        "zeCommandListAppendMemoryCopy",
+        "zeCommandListAppendBarrier",
+        "AppendGraphExecute",
+    ]
+    copy = calls[3][1]
+    assert (copy[1].value, copy[2].value, copy[3]) == (
+        dst.ctypes.data,
+        src.ctypes.data,
+        16,
+    )
+    seq.list = None  # nothing to destroy

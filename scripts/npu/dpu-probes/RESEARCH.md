@@ -1730,3 +1730,40 @@ second, 44 GB/s of int4 bytes, whatever the DMA does; a task costs about 0.6 us 
 layer: about 97 M weights, 1.1 ms of it; the attention half's core (2048 keys, head by head) and the SHAVE stages
 the rest. Programs of 256, 512, 1024 and 2048 keys (random int4 weights; a probe build with the scores buffer made
 large enough for the MLP's sums) took 1.28, 1.28, 1.30 and 1.34 ms: a shorter cache would gain 0.06 ms a layer at most.
+
+### A decode pass as one submit (`zenpu.Sequence`, `plamo_decode.py run`, `--turbo`)
+
+A pass ran the 24 layer graphs one submit each (`zeCommandQueueExecuteCommandLists`, then synchronize), the host copying
+each layer's h2 into the next one's input. `zenpu.Sequence` puts graphs and copies between their argument buffers in one
+command list (`zeCommandListAppendMemoryCopy` between `AppendGraphExecute`s, a barrier between every two steps), and the
+NPU driver runs the copies itself: two layers with a device copy gave the same bytes as with the host's. `plamo_decode`
+now writes x into the first layer's input and cos and sin into every layer's, runs the whole pass as one submit, and then
+appends the caches and opens the table slots of every layer (the next pass needs them, this one does not).
+`--no-chain` keeps a submit a layer. The token's logits are bit-equal either way.
+
+Where a generated token's time goes (int4 layers of the chunks above, 28 prompt tokens then 20 greedy steps, medians,
+ms; two runs each, alternated):
+
+| launches | turbo | token | layer runs | the rest (LM head 3.0, host) |
+|---|---|---|---|---|
+| a submit a layer | no | 37.15, 37.03 | 32.63, 32.64 | 4.51, 4.38 |
+| a submit a layer | yes | 36.73 | 32.60 | 4.18 |
+| one submit a pass | no | 36.16, 36.27 | 32.01, 32.06 | 4.15, 4.19 |
+| one submit a pass | yes | 35.90 | 31.85 | 4.03 |
+
+About 25 us saved per layer boundary, and the host's numpy between layers. Turbo (the driver's NPU_TURBO, now `run
+--turbo`) adds a little here but not reliably in whole runs (below), so it stays off by default.
+
+`plamo_decode.py run` on a longer text (two sentences, 26 generated tokens; median ms per token, two runs each,
+alternated; the same translation in every run):
+
+| layers | launches | ms per token |
+|---|---|---|
+| int4, the old chunks (before this) | a submit a layer | 40, 41 |
+| int4, the new chunks | a submit a layer | 39, 39 |
+| int4, the new chunks | one submit a pass | 36, 36 |
+| int4, the new chunks | one submit a pass, `--turbo` | 37, 39 |
+
+On the short prompt with `--check`: 37-38 ms per token, 8 of 9 the reference's greedy choices, logit error first 0.1695,
+median 0.2327, worst 0.3250, as before (the logits are bit-equal to the old build's). The LM head (the compiler's int4 blob, 275 M weights, 3.0 ms) already runs at the DPU's int4
+rate measured above, so a head of ours would not be faster.

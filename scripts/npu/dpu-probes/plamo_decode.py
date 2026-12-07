@@ -6,12 +6,15 @@ embeddings from an export of ../plamo3/plamo3_npu.py (its head.blob and embed.np
   build: the 24 layer blobs from the checkpoint (per-output-column int8 weights, as real_layer_verify.py), into OUT.
   run:   ../plamo3/plamo3_npu.py's run() (prompt, greedy decoding, timing, --check against the fp32 reference) on them.
 
-Each pass writes the token's hidden state, cos and sin of its position into a layer's input, runs it, and writes the
-token's k row and v column (v^T is the cache's layout) into the caches there and opens the slot in q x k^T's table (the
-bias of its record goes from -inf to 0): nothing else crosses per token.
+Each pass writes the token's hidden state into the first layer's input and cos and sin of its position into every
+layer's, runs the 24 layers as one submit (one command list, each layer's output hidden state copied into the next one's
+input on the device; --no-chain: a submit a layer, the host passing it on), then writes each layer's k row and v column
+(v^T is the cache's layout) into the caches there and opens the slot in q x k^T's table (the bias of its record goes
+from -inf to 0): nothing else crosses per token.
 
 Usage: NPU_COMPILER_SRC=... python plamo_decode.py build CHECKPOINT OUT [--rows 4] [--int4 QDIR]
        NPU_COMPILER_SRC=... TOKENIZER_PYTHON=... python plamo_decode.py run CHECKPOINT OUT HEAD_DIR [--text ...] [--check]
+           [--turbo] [--no-chain]
 """
 import argparse
 import json
@@ -93,7 +96,7 @@ def build(checkpoint, out, S, int4=None):
 class Ours:
     """plamo3_npu.Npu's interface (feed(), meta, layer_s) on our layer programs."""
 
-    def __init__(self, out, head_dir, checkpoint, turbo=False):
+    def __init__(self, out, head_dir, checkpoint, turbo=False, chain=True):
         import zenpu
 
         meta = json.load(open(os.path.join(out, "ours.json")))
@@ -118,6 +121,16 @@ class Ours:
             self.layers.append(g)
             self.raw.append(raw)
             self.y.append(next(iter(g.outputs.values())).reshape(-1))
+        # with `chain`, a pass is one submit: the 24 layers in one command list, each layer's h2 copied into the next
+        # one's x on the device (zenpu.Sequence); the host writes the caches after the pass
+        self.seq = None
+        if chain:
+            self.seq = zenpu.Sequence(dev)
+            for i, g in enumerate(self.layers):
+                self.seq.execute(g)
+                if i + 1 < len(self.layers):
+                    self.seq.copy(self.raw[i + 1][self.offs["x"]:self.offs["x"] + S * H * 2], self.y[i][:S * H].view(np.uint8))
+            self.seq.close()
         with open(os.path.join(head_dir, "head.blob"), "rb") as f:
             self.head = dev.graph(f.read())
         self.embed = np.load(os.path.join(head_dir, "embed.npy"), mmap_mode="r")
@@ -146,12 +159,19 @@ class Ours:
             tables[full] = ((np.cos(ang) * conc).astype(np.float16), (np.sin(ang) * conc).astype(np.float16))
         for i, g in enumerate(self.layers):
             cos, sin = tables[(i + 1) % self.pattern == 0]
-            self.put(i, "x", x)
             self.put(i, "cos", cos)
             self.put(i, "sin", sin)
+        if self.seq:
+            self.put(0, "x", x)
             t = time.perf_counter()
-            g.run()
-            self.layer_s[i] += time.perf_counter() - t
+            self.seq.run()
+            self.layer_s[0] += time.perf_counter() - t
+        for i, g in enumerate(self.layers):
+            if not self.seq:
+                self.put(i, "x", x)
+                t = time.perf_counter()
+                g.run()
+                self.layer_s[i] += time.perf_counter() - t
             y = self.y[i]
             x = y[:S * H].reshape(S, H).copy()
             k = y[S * H:S * H + NKV * S * HD].reshape(NKV, S, HD)
@@ -183,12 +203,14 @@ def main():
     ap.add_argument("--check", action="store_true")
     ap.add_argument("--rows", type=int, default=4, help="build: tokens a pass (1 or 4)")
     ap.add_argument("--int4", help="build: a directory of GPTQ codes (int4 layers)")
+    ap.add_argument("--turbo", action="store_true", help="run: the driver's turbo mode (NPU_TURBO)")
+    ap.add_argument("--no-chain", action="store_true", help="run: one submit a layer, the host passing h2 on")
     a = ap.parse_args()
     if a.what == "build":
         build(a.checkpoint, a.out, a.rows, a.int4)
         return
-    P.Npu = lambda out, turbo: Ours(out, a.head_dir, a.checkpoint, turbo)  # plamo3_npu.run() on our programs
-    P.run(a.checkpoint, a.out, a.text, a.target, a.max_new, False, a.check)
+    P.Npu = lambda out, turbo: Ours(out, a.head_dir, a.checkpoint, turbo, not a.no_chain)  # plamo3_npu.run() on our programs
+    P.run(a.checkpoint, a.out, a.text, a.target, a.max_new, a.turbo, a.check)
 
 
 layouts = C.load_layouts(os.environ["NPU_COMPILER_SRC"])

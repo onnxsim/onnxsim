@@ -127,8 +127,10 @@ class Device:
                      "zeCommandListCreate", "zeCommandListClose", "zeCommandListReset",
                      "zeCommandQueueExecuteCommandLists", "zeCommandQueueSynchronize", "zeMemAllocHost", "zeMemFree",
                      "zeDriverGetExtensionProperties", "zeDriverGetExtensionFunctionAddress",
-                     "zeDeviceGetCommandQueueGroupProperties", "zeCommandListDestroy", "zeDeviceGetProperties"]:
+                     "zeDeviceGetCommandQueueGroupProperties", "zeCommandListDestroy", "zeDeviceGetProperties",
+                     "zeCommandListAppendBarrier", "zeCommandListAppendMemoryCopy"]:
             getattr(ze, name).restype = R
+        ze.zeCommandListAppendMemoryCopy.argtypes = [H, H, H, C.c_size_t, H, C.c_uint32, H]
         check(ze.zeInit(0), "zeInit")
         self.driver, self.device, self.graph_ext = self._find_npu()
         self.ctx = H()
@@ -312,6 +314,51 @@ class Graph:
         buf = (C.c_uint8 * n.value)()
         check(self.dev.g.GetNativeBinary(self.handle, C.byref(n), C.cast(buf, H)), "zeGraphGetNativeBinary")
         return bytes(buf)
+
+
+class Sequence:
+    """Graphs and copies between their argument buffers in one command list, each step after the one before (a barrier
+    between): one submit runs them all, where Graph.run() is one submit a graph.
+
+        s = Sequence(dev); s.execute(g0); s.copy(dst, src); s.execute(g1); s.close(); s.run()
+    """
+
+    def __init__(self, dev):
+        self.dev, self.steps = dev, 0
+        self.list = H()
+        ld = ListDesc(STYPE_LIST_DESC, None, dev.ordinal, 0)
+        check(dev.ze.zeCommandListCreate(dev.ctx, dev.device, C.byref(ld), C.byref(self.list)), "zeCommandListCreate")
+
+    def _step(self):
+        if self.steps:
+            check(self.dev.ze.zeCommandListAppendBarrier(self.list, None, 0, None), "zeCommandListAppendBarrier")
+        self.steps += 1
+
+    def execute(self, graph):
+        self._step()
+        check(self.dev.g.AppendGraphExecute(self.list, graph.handle, None, None, 0, None), "zeAppendGraphExecute")
+
+    def copy(self, dst, src):
+        """Copy numpy array `src` into `dst` (both views of argument buffers, contiguous, the same number of bytes)."""
+        if dst.nbytes != src.nbytes or not (dst.flags.c_contiguous and src.flags.c_contiguous):
+            raise ValueError("copy: %d bytes into %d, or not contiguous" % (src.nbytes, dst.nbytes))
+        self._step()
+        check(self.dev.ze.zeCommandListAppendMemoryCopy(self.list, H(dst.ctypes.data), H(src.ctypes.data), src.nbytes,
+                                                        None, 0, None), "zeCommandListAppendMemoryCopy")
+
+    def close(self):
+        check(self.dev.ze.zeCommandListClose(self.list), "zeCommandListClose")
+
+    def run(self, timeout=None):
+        lists = (H * 1)(self.list)
+        check(self.dev.ze.zeCommandQueueExecuteCommandLists(self.dev.queue, 1, lists, None), "ExecuteCommandLists")
+        ns = 2**64 - 1 if timeout is None else int(timeout * 1e9)
+        check(self.dev.ze.zeCommandQueueSynchronize(self.dev.queue, C.c_uint64(ns)), "zeCommandQueueSynchronize")
+
+    def __del__(self):
+        if getattr(self, "list", None):
+            self.dev.ze.zeCommandListDestroy(self.list)
+            self.list = None
 
 
 def compile_onnx(model, input_precision=None, output_precision=None, turbo=False, device=None):
