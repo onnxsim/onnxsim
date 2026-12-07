@@ -544,8 +544,18 @@ def receive_response(sock: socket.socket) -> Response:
 
 
 # ---- client ------------------------------------------------------------------
+class _Unanswered(Exception):
+    """A reused connection the worker had already closed: the request was never read, so it is safe to send again."""
+
+
 class Client:
-    """One worker endpoint. Each call is one connection (the workers serve one request per socket)."""
+    """One worker endpoint. By default each call is one connection (most workers serve one request per socket).
+
+    keepalive=True reuses the connection for the next call, for workers that serve several requests on one socket
+    (onnx-remote-hexagon-worker). A fresh connection per call restarts TCP slow start: over the network that cost the
+    Q8B's Qwen3 decode 10-14 ms per pass, ~0.6 MB each way. When the worker has closed the kept connection (it waits
+    only a few seconds for the next request, and older workers close after every response), the call reconnects and
+    sends again: a closed kept connection means the request was never read."""
 
     def __init__(
         self,
@@ -554,10 +564,47 @@ class Client:
         *,
         connect_timeout: Optional[float] = 10.0,
         io_timeout: Optional[float] = 3600.0,
+        keepalive: bool = False,
     ):
         self.host, self.port = host, int(port)
         self.connect_timeout, self.io_timeout = connect_timeout, io_timeout
         self._next_id = 1
+        self.keepalive = keepalive
+        self._sock: Optional[socket.socket] = None
+
+    def close(self) -> None:
+        """Close a kept connection (keepalive); the next call opens a new one."""
+        if self._sock is not None:
+            self._sock.close()
+            self._sock = None
+
+    def __enter__(self) -> "Client":
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.close()
+
+    def _exchange(self, parts) -> Response:
+        """One request on the kept connection (opened if there is none). _Unanswered when a reused one was closed."""
+        reused = self._sock is not None
+        if self._sock is None:
+            self._sock = self.connect()
+        sock = self._sock
+        try:
+            try:
+                send_parts(sock, parts)
+                # the first response byte, or end of stream: a worker that closed between requests never read this one
+                if not sock.recv(1, socket.MSG_PEEK):
+                    raise ConnectionResetError("connection closed before a response")
+            except OSError as e:
+                # (not a timeout: the worker may be busy with the request)
+                if reused and not isinstance(e, TimeoutError):
+                    raise _Unanswered() from e
+                raise
+            return receive_response(sock)
+        except BaseException:
+            self.close()
+            raise
 
     def connect(self) -> socket.socket:
         sock = socket.create_connection(
@@ -591,9 +638,15 @@ class Client:
             profiling=profiling,
             request_id=request_id,
         )
-        with self.connect() as sock:
-            send_parts(sock, parts)
-            response = receive_response(sock)
+        if self.keepalive:
+            try:
+                response = self._exchange(parts)
+            except _Unanswered:
+                response = self._exchange(parts)
+        else:
+            with self.connect() as sock:
+                send_parts(sock, parts)
+                response = receive_response(sock)
         if response.ok and response.request_id != request_id:
             raise ProtocolError(
                 f"response is for request {response.request_id}, sent {request_id}"

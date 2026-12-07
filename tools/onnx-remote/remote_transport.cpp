@@ -4,7 +4,10 @@
 #include <cerrno>
 #include <cstring>
 #include <netdb.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <sys/select.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -395,7 +398,14 @@ int listen_tcp(uint16_t port, int backlog) {
   if (::bind(fd, reinterpret_cast<sockaddr*>(&a), sizeof(a)) || ::listen(fd, backlog)) { ::close(fd); return -1; }
   return fd;
 }
-int accept_tcp(int listener) { return ::accept(listener, nullptr, nullptr); }
+// TCP_NODELAY on every accepted connection: a response goes out as several writes (header, then each tensor), and with
+// Nagle the later ones waited for the client's delayed ACK. Through an ssh tunnel this never showed (the worker talks to
+// sshd on loopback); straight over the network it cost the Q8B's Qwen3 decode 10-14 ms per pass.
+int accept_tcp(int listener) {
+  const int fd = ::accept(listener, nullptr, nullptr);
+  if (fd >= 0) { int one = 1; ::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one)); }
+  return fd;
+}
 int connect_tcp_timeout(const std::string& host, uint16_t port,
                         int timeout_ms) {
   addrinfo hints{}; hints.ai_socktype = SOCK_STREAM; hints.ai_family = AF_UNSPEC;
@@ -447,6 +457,12 @@ bool set_socket_io_timeout(int fd, int timeout_ms) {
              0 &&
          ::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout)) ==
              0;
+}
+bool wait_readable(int fd, int timeout_ms) {
+  pollfd p{fd, POLLIN, 0};
+  int rc;
+  do { rc = ::poll(&p, 1, timeout_ms); } while (rc < 0 && errno == EINTR);
+  return rc > 0;
 }
 void close_socket(int fd) { if (fd >= 0) ::close(fd); }
 

@@ -115,6 +115,9 @@ int connect_tcp_timeout(const std::string& host, uint16_t port,
 // Set send/receive deadlines on an established socket. A non-positive value
 // leaves the platform defaults unchanged.
 bool set_socket_io_timeout(int fd, int timeout_ms);
+// True when fd has bytes to read (or the peer closed it) within timeout_ms: a worker keeping a connection open for the
+// client's next request waits this long before it goes back to accept().
+bool wait_readable(int fd, int timeout_ms);
 void close_socket(int fd);
 
 bool receive_request(int fd, Request& request, std::string& error);
