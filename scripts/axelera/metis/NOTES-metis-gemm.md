@@ -444,3 +444,28 @@ Real-weight ResNet-50 speed (2124 -> 1986 us/image, = the random-weight model to
     loops must mirror the single MatMul reduction loop.
 - Card drift: the hand-written r50_metis.py now runs 1938 us/image (was ~1860) with an unchanged program. The
   frontend ResNet-50 gives 1983 both from the PR-base code and with today's changes.
+
+## Segment batching: B28, cuts at homed tensors (2026-12-07)
+- Before, segments ran batch 1 for every map >= 28 px. Now 28..55 px run at B28 = 4.
+- A cut may also end at a homed tensor: its whole home buffer (z / concat) is strided-written into the next
+  segment's copy of that buffer, at the same offset.
+- On an L1 overflow, build() halves B28 before capping all segments. ResNet-50's layer 2 at batch 4 overflows, and
+  capping everything to 2 instead gave 2348 us.
+- Same-day device us/image, all bit-exact (9 outputs):
+
+  | model | before | after |
+  |---|---|---|
+  | ResNet-50 | 1978 | 1889 |
+  | ResNet-18 | 876 | 807 |
+  | MobileNetV2 | 2219 | 2132 |
+  | YOLOv8-like | 1417 | 1144 |
+  | TinyDet | 359 | 351 |
+  | UNet | 523 | 523 |
+  | ResNeXt-50 | 2756 | 2758 |
+
+- The 4-core images/s figure is noisy, so use device cycles. YOLO at batch 1: 1850 (R=10), then 1575 (R=40).
+- No gain:
+  - IMC_ALT, alternating weightset partitions (_make_partitioned_imc_map) between consecutive convs: 1983 = 1983.
+    load_imc is not overlapped across ops.
+  - fuse_min_hw=1: L1 overflow even at batch 1.
+  - fuse_min_hw=196: 2642 us/image.

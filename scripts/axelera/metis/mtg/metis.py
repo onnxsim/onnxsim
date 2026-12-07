@@ -146,6 +146,8 @@ CHUNK = int(os.environ.get("CHUNK", str(1 << 20)))  # max weight bytes per conv 
 # strided 1x1 at batch 8 overflows L1)
 CHUNK_S1 = int(os.environ.get("CHUNK_S1", str(5 << 19)))
 DW_ICR = int(os.environ.get("DW_ICR", "2"))
+B28 = int(os.environ.get("B28", "4"))  # segment batch for 28..55 px maps (build halves it on an L1 overflow first)
+CUT_HOMES = os.environ.get("CUT_HOMES", "1") == "1"  # segments may also end at a tensor that lives in a home buffer
 RESIZE_SCOPE = os.environ.get("RESIZE_SCOPE", "DDR")
 DT = {"int8": "int8x64", "float16": "float16x64", "float32": "float32x64"}
 
@@ -190,13 +192,13 @@ class Emitter:
 
     # -- segments
     def segments(self, bb, half):
-        """[(ops, batch)]: batch 1 while outputs are >= 28 px, HALF while >= 14, then BB; cuts only where one
-        plain tensor is live."""
+        """[(ops, batch)]: batch 1 while outputs are >= 56 px, B28 (default 1) while >= 28, HALF while >= 14, then BB;
+        cuts only where one plain tensor is live."""
         ir = self.ir
         want = []
         for op in ir.ops[1:]:
             h = max([ir.t[op.name].h] + [ir.t[s].h for s in op.srcs])
-            want.append(min(self.max_batch, 1 if h >= 28 else half if h >= 14 else bb))
+            want.append(min(self.max_batch, 1 if h >= 56 else B28 if h >= 28 else half if h >= 14 else bb))
         for i in range(len(want) - 2, -1, -1):  # a segment's batch must suit every later op (an SE block's 1x1
             want[i] = min(want[i], want[i + 1])  # convs inside a 56x56 stage must not raise it)
         ops = ir.ops[1:]
@@ -218,7 +220,8 @@ class Emitter:
     def _cut_ok(self, op):
         i = self.order[op.name]
         live = {self.root(s) for o in self.ir.ops[i + 1:] for s in o.srcs if self.order[s] <= i}
-        return (live == {op.name} and op.kind != "slice" and op.name not in self.homes
+        # a homed tensor (inside a fused-residual z / concat buffer) crosses the cut as its whole home buffer
+        return (live == {op.name} and op.kind != "slice" and (op.name not in self.homes or CUT_HOMES)
                 and self.ir.t[op.name].dtype == "int8")
 
     # -- buffers
@@ -575,16 +578,23 @@ class Emitter:
                 prev_ops, pb = segs[i - 1]
                 t = prev_ops[-1].name
                 ti = ir.t[t]
+                key, off, total = self.homes.get(t, (None, 0, ti.c // 64))
                 mid = f"mid{sfx}"
-                lines.append(f'        {mid} = A.alloc_buffer(({batch}, {ti.h}, {ti.w}, {ti.c // 64}), "int8x64", scope=A.L2)')
+                lines.append(f'        {mid} = A.alloc_buffer(({batch}, {ti.h}, {ti.w}, {total}), "int8x64", scope=A.L2)')
                 for g in range(batch // pb):
                     v = run_seg(i - 1, base + g * pb)
                     lines.append(f"        axol.atomic.strided_write({mid}, {v}, offset={g * pb}, dim=0)")
-                self._alloc(lines, f"{mid}_l1", ti, batch)
-                lines.append(f"        axol.atomic.copy({mid}, output={mid}_l1)")
-                var[t] = (f"{mid}_l1", 0, ti.c // 64)
+                l1 = f"{key}{sfx}" if key else f"{mid}_l1"  # a home buffer keeps its name: later ops write into it
+                self._alloc(lines, l1, ti, batch, total)
+                if key:
+                    self.allocated.add(l1)
+                lines.append(f"        axol.atomic.copy({mid}, output={l1})")
+                var[t] = (l1, off, total)
             self.emit(ops, batch, lines, var, sfx, base, bb)
-            return None if i == len(segs) - 1 else self.plain(var, ops[-1].name)
+            if i == len(segs) - 1:
+                return None
+            last = ops[-1].name
+            return var[last][0] if last in self.homes else self.plain(var, last)
 
         assert bb % segs[-1][1] == 0 and all(segs[j + 1][1] % segs[j][1] == 0 for j in range(len(segs) - 1)), segs
         for base in range(0, bb, segs[-1][1]):  # the last segment may run on fewer than bb images at a time
@@ -594,7 +604,9 @@ class Emitter:
 
 
 def build(ir, bb, half, tag="net"):
-    """compile; when L1 overflows, retry with the segment batches capped at half the previous cap"""
+    """compile; when L1 overflows, retry with the 28..55 px batch (B28) halved, then with every segment batch capped
+    at half the previous cap"""
+    global B28
     if os.environ.get("REUSE") == "1" and (WORK / f"{tag}_ddr.axm").exists():
         return WORK / f"{tag}_ddr.axm", None
     cap = int(os.environ.get("MAXB", bb))
@@ -606,6 +618,10 @@ def build(ir, bb, half, tag="net"):
             if cap == 1 or not ("INFEASIBLE" in msg or "exceeds memory size" in msg or "co-live" in msg
                                 or "Failed to enforce memory constraint" in msg):
                 raise
+            if B28 > 1:
+                B28 //= 2
+                print(f"{tag}: L1 overflow, retrying with B28 = {B28}", flush=True)
+                continue
             cap //= 2
             print(f"{tag}: L1 overflow, retrying with segment batches <= {cap}", flush=True)
 

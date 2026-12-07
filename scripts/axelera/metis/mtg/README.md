@@ -112,6 +112,29 @@ PWORD (input feed, 9 loads per output with ICR sharing only 2 columns) plus a pe
 matmuls and a standalone softmax are not supported. The stem pattern needs <= 4 input channels, k <= 7, stride 2
 and <= 64 output channels (else a generic conv on the input padded to 64 channels).
 
+## Segment batching (2026-12-07)
+
+Segments now run 28..55 px maps at batch 4 (`B28`, was 1). They may also end at a tensor that lives inside another
+op's buffer (a fused-residual z or concat buffer), by carrying the whole buffer across the cut (`CUT_HOMES`). On an L1
+overflow, the build first halves B28 (ResNet-50's layer 2 settles at batch 2), and only then caps every segment.
+
+Same-day device time (us/image, 1 core), all bit-exact:
+
+| model | before | after | segments after |
+|---|---|---|---|
+| ResNet-50 | 1978 | **1889** | stem..l2_0o @1, l2_1a..l3_0o @2, l3..l4_0o @4, rest @8 |
+| ResNet-18 | 876 | **807** | |
+| MobileNetV2 | 2219 | **2132** | |
+| YOLOv8-like | 1417 | **1144** | stem..d2 @1, c2cv1..ncat4 @4, rest @8 |
+| TinyDet | 359 | **351** | |
+| UNet | 523 | 523 | |
+| ResNeXt-50 | 2756 | 2758 | |
+
+The 4-core images/s swing by up to 20% between identical runs, so compare device times. Tried and dropped:
+- Alternating IMC weightset halves between consecutive convs gives no change: the compiler does not overlap one op's
+  load_imc with another op's datapath.
+- Fusing the residual adds below 28x28: L1 overflow (7x7), or 2642 us/image (14x14) from the smaller batches.
+
 ## Accuracy with real weights (`real_resnet50.py`)
 
 torchvision's pretrained ResNet-50 (IMAGENET1K_V1), BN folded, post-training quantized:
