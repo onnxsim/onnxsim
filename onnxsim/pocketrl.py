@@ -1567,7 +1567,25 @@ def _tinygrad_ops(onnx_ops):
             indices = Tensor(indices, device=x.device)
         return gather(x, indices, axis)
 
-    return {**onnx_ops, "Gather": Gather}
+    concat = onnx_ops["Concat"]
+
+    def Concat(*xs, axis):
+        # The step's global-norm Concat has one input per trainable tensor
+        # (289 at Qwen2.5-0.5B). tinygrad fuses it with every producer into one
+        # kernel, which Intel's OpenCL compiler fails to build, and unfused it
+        # would still exceed the driver's 2 KB kernel-argument limit. Materialize
+        # the inputs and concatenate in groups of 32.
+        if len(xs) <= 32:
+            return concat(*xs, axis=axis)
+        xs = [x.contiguous() for x in xs]
+        while len(xs) > 32:
+            xs = [
+                concat(*xs[i : i + 32], axis=axis).contiguous()
+                for i in range(0, len(xs), 32)
+            ]
+        return concat(*xs, axis=axis)
+
+    return {**onnx_ops, "Gather": Gather, "Concat": Concat}
 
 
 class _TinygradRunner:
@@ -1653,6 +1671,11 @@ class _TinygradRunner:
         value = np.asarray(value)
         if value.dtype == np.float64:
             value = value.astype(np.float32)
+        if not value.flags.writeable:
+            # tinygrad's OpenCL copy-in re-buffers a source that is not
+            # 16-byte aligned through ctypes, which needs a writable buffer;
+            # onnx.numpy_helper.to_array can return read-only views.
+            value = value.copy()
         with self._device():
             return self._Tensor(
                 np.ascontiguousarray(value) if value.ndim else value
