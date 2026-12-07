@@ -107,14 +107,19 @@ jobs:
   build:
     name: build + smoke test (native)
     runs-on: ubuntu-latest
-    # The first build compiles ONNX Runtime, onnx, and protobuf from source
-    # (sccache warms subsequent runs), so allow generous headroom.
+    # The first build compiles onnx and protobuf from source (sccache warms
+    # subsequent runs), so allow generous headroom.
     timeout-minutes: 120
     env:
       CMAKE_GENERATOR: Ninja
       CMAKE_CXX_COMPILER_LAUNCHER: sccache
       SCCACHE_GHA_ENABLED: "on"
       ACTIONS_CACHE_SERVICE_V2: "on"
+      # Link a prebuilt ONNX Runtime (cmake/prebuilt_ort.cmake: the NuGet
+      # package) instead of building it from source: the source archive
+      # onnxsim-sys downloaded (github.com/microsoft/onnxruntime) answers 404
+      # since December 2026. The coverage workflow builds the same way.
+      ONNXSIM_PREBUILT_ORT: "1"
     steps:
       - uses: actions/checkout@v7
         with:
@@ -129,13 +134,6 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - name: Install build tools
         run: sudo apt-get update && sudo apt-get install -y ninja-build
-      # ONNX Runtime source is not a git submodule; onnxsim-sys downloads it on
-      # demand. Cache it so it is fetched at most once per version.
-      - name: Cache ONNX Runtime source
-        uses: actions/cache@v6
-        with:
-          path: third_party/onnxruntime-1.32.0
-          key: onnxruntime-src-1.32.0
       - name: Build the workspace (compiles and links the native library)
         run: cargo build --release --workspace
       - name: Run tests (unit + linked integration tests)

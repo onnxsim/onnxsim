@@ -206,8 +206,10 @@ fn download(url: &str, dest: &Path) {
         return;
     }
     panic!(
-        "failed to download ONNX Runtime from {url}. Install curl or wget, or pre-place the \
-         extracted source at <repo>/third_party/onnxruntime-{ONNXRUNTIME_VERSION}."
+        "failed to download ONNX Runtime from {url} (the GitHub repository answers 404 since \
+         December 2026). Set ONNXSIM_PREBUILT_ORT=1 to link a prebuilt ONNX Runtime instead (the \
+         NuGet package, or ONNXSIM_ORT_HOME), or pre-place the extracted source at \
+         <repo>/third_party/onnxruntime-{ONNXRUNTIME_VERSION}."
     );
 }
 
