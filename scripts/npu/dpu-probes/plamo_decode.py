@@ -10,7 +10,7 @@ Each pass writes the token's hidden state, cos and sin of its position into a la
 token's k row and v column (v^T is the cache's layout) into the caches there and opens the slot in q x k^T's table (the
 bias of its record goes from -inf to 0): nothing else crosses per token.
 
-Usage: NPU_COMPILER_SRC=... python plamo_decode.py build CHECKPOINT OUT [--rows 4]
+Usage: NPU_COMPILER_SRC=... python plamo_decode.py build CHECKPOINT OUT [--rows 4] [--int4 QDIR]
        NPU_COMPILER_SRC=... TOKENIZER_PYTHON=... python plamo_decode.py run CHECKPOINT OUT HEAD_DIR [--text ...] [--check]
 """
 import argparse
@@ -36,7 +36,9 @@ H, NKV, HD = A.H, A.NKV, A.HD
 L = RL.L
 
 
-def build(checkpoint, out, S):
+def build(checkpoint, out, S, int4=None):
+    """`int4`: a directory of GPTQ codes (plamo3_gptq.py --group 0: NN.npz of qkv, o, gu, d codes [N, K] in -8 .. 7 and
+    per-column scales), for int4 layers (palette tasks); else per-column int8 from the checkpoint."""
     Cn = L - S
     os.makedirs(out, exist_ok=True)
     work = tempfile.mkdtemp(prefix="plamo_decode_")
@@ -44,6 +46,10 @@ def build(checkpoint, out, S):
     skeleton, _, kern = A.setup(work, rng)
     LV.mlp_setup(work, rng, {}, kern)
     AL.shaped(work, kern, S, L)
+    if int4:  # the same chunks, int4 templates
+        Hd = LV.F // 2
+        for name, (Kin, c) in (("qkv", (H, HD)), ("o", (A.NH * HD, 128)), ("gu", (H, LV.LB.chunk(H, 2 * LV.F))), ("dh", (Hd, LV.LB.chunk(Hd, H)))):
+            kern[name] = LV.MLP.linear_template4(work, 4, Kin, c, rng)
     model = R.Plamo3Reference.from_checkpoint(checkpoint)
     q = lambda W, s: {"weights": W.T.reshape(W.shape[1], W.shape[0], 1, 1).copy(), "w_scale": s.astype(np.float32), "bias": None}  # noqa: E731
     Fh = LV.F // 2
@@ -52,10 +58,18 @@ def build(checkpoint, out, S):
         if os.path.exists(path):
             continue
         t = time.time()
-        w = RL.layer_weights(model, i)
+        if int4:
+            w = RL.gains(model, i)
+            z = np.load(os.path.join(int4, "%02d.npz" % i))
+            q4 = lambda codes, s: {"weights": codes.reshape(codes.shape[0], codes.shape[1], 1, 1), "w_scale": s[0].astype(np.float32),  # noqa: E731
+                                   "bias": None}
+            kern.update(q_qkv=q4(z["qkv_q"], z["qkv_s"]), q_o=q4(z["o_q"], z["o_s"]), q_gu=q4(z["gu_q"], z["gu_s"]),
+                        q_d0=q4(np.ascontiguousarray(z["d_q"][:, :Fh]), z["d_s"]), q_d1=q4(np.ascontiguousarray(z["d_q"][:, Fh:]), z["d_s"]))
+        else:
+            w = RL.layer_weights(model, i)
+            kern.update(q_qkv=q(w["Wqkv"], w["sqkv"]), q_o=q(w["Wo"], w["so"]), q_gu=q(w["Wgu"], w["sgu"]),
+                        q_d0=q(w["Wd"][:Fh], w["sd"]), q_d1=q(w["Wd"][Fh:], w["sd"]))
         model._cache.clear()
-        kern.update(q_qkv=q(w["Wqkv"], w["sqkv"]), q_o=q(w["Wo"], w["so"]), q_gu=q(w["Wgu"], w["sgu"]),
-                    q_d0=q(w["Wd"][:Fh], w["sd"]), q_d1=q(w["Wd"][Fh:], w["sd"]))
         blob, tk_table, _ = AL.program(skeleton, S, Cn, w, kern, per_head=True, layer=True)
         bias = np.full(L, -np.inf, np.float32)
         bias[:S] = 0  # the block's own rows (the mask orders them); cache slots open as they fill
@@ -161,9 +175,10 @@ def main():
     ap.add_argument("--max-new", type=int, default=40)
     ap.add_argument("--check", action="store_true")
     ap.add_argument("--rows", type=int, default=4, help="build: tokens a pass (1 or 4)")
+    ap.add_argument("--int4", help="build: a directory of GPTQ codes (int4 layers)")
     a = ap.parse_args()
     if a.what == "build":
-        build(a.checkpoint, a.out, a.rows)
+        build(a.checkpoint, a.out, a.rows, a.int4)
         return
     P.Npu = lambda out, turbo: Ours(out, a.head_dir, a.checkpoint, turbo)  # plamo3_npu.run() on our programs
     P.run(a.checkpoint, a.out, a.text, a.target, a.max_new, False, a.check)

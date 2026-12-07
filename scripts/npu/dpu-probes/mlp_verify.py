@@ -45,6 +45,23 @@ def linear_template(work, S, Kin, c, rng):
                          [nh.from_array(Wq, "Wq"), nh.from_array(ws.reshape(1, c), "ws")])
 
 
+def linear_template4(work, S, Kin, c, rng):
+    """The compiler's blob of [S, Kin] x DequantizeLinear(int4 [Kin, c], per-column scale), fp16 (opset 21): a palette
+    task whose weights are 4-bit indices (linear_block.Template.int4)."""
+    Wq = rng.integers(-8, 8, (Kin, c)).astype(np.int8).reshape(-1)
+    packed = ((Wq[0::2] & 15) | ((Wq[1::2] & 15) << 4)).astype(np.uint8)
+    nodes = [h.make_node("DequantizeLinear", ["Wq4", "ws"], ["W32"], axis=1), h.make_node("Cast", ["W32"], ["W"], to=TP.FLOAT16),
+             h.make_node("MatMul", ["x", "W"], ["y"])]
+    g = h.make_graph(nodes, "lin4_%d_%d" % (Kin, c), [vi("x", [1, S, Kin])], [vi("y", [1, S, c])],
+                     [h.make_tensor("Wq4", TP.INT4, [Kin, c], packed.tobytes(), raw=True),
+                      nh.from_array((rng.uniform(0.5, 1.5, c) * 0.01).astype(np.float32), "ws")])
+    m = h.make_model(g, opset_imports=[h.make_opsetid("", 21)])
+    m.ir_version = 10
+    p = os.path.join(work, "lin4_%d_%d.onnx" % (Kin, c))
+    save(m, p)
+    return zenpu.compile_tool(p, p[:-5] + ".blob", "FP16", "FP16")
+
+
 def mlp_graph(work, S, F, g, Wgu, sgu, Wd, sd):
     nodes = [h.make_node("Mul", ["x", "x"], ["sq"]), h.make_node("ReduceMean", ["sq"], ["m"], axes=[-1]),
              h.make_node("Add", ["m", "eps"], ["me"]), h.make_node("Sqrt", ["me"], ["r"]), h.make_node("Div", ["x", "r"], ["n"]),

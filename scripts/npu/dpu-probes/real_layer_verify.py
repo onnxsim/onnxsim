@@ -43,6 +43,14 @@ def layer_weights(model, i):
     for name, key in (("qkv", "mixer.qkv_proj.weight"), ("o", "mixer.o_proj.weight"), ("gu", "mlp.gate_up_proj.weight"),
                       ("d", "mlp.down_proj.weight")):
         w["W" + name], w["s" + name] = int8_columns(model.w(p + key).T)
+    w.update(gains(model, i))
+    return w
+
+
+def gains(model, i):
+    """The layer's norm gains, the model's offsets added, fp16."""
+    p = "model.layers.layers.%d." % i
+    w = {}
     for name, key, offset in (("g_pre", "pre_mixer_norm", 1.0), ("g_post", "post_mixer_norm", 1 / 5), ("g_q", "mixer.q_norm", 1.0),
                               ("g_k", "mixer.k_norm", 1.0), ("g_mpre", "pre_mlp_norm", 1.0), ("g_mpost", "post_mlp_norm", 1 / 5 ** 1.5)):
         w[name] = (offset + model.w(p + key + ".weight")).astype(np.float16)
