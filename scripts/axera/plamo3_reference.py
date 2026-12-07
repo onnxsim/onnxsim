@@ -9,8 +9,13 @@ Differences from a Qwen3/Llama decoder:
 - full-attention layers (every ``sliding_window_pattern``-th) use RoPE base ``rope_theta``
   with YaRN scaling and cos/sin multiplied by the YaRN concentration; the other layers use
   ``rope_local_theta`` and no scaling;
-- sliding-window attention (``window_size``) on the other layers. It is a no-op while the
-  context is at most ``window_size`` tokens, so this reference does not implement the window.
+- sliding-window attention on the other layers: a query at position p attends the keys at
+  positions p - window_size + 1 .. p (``swa_mask`` of the modeling code: key > p - window_size;
+  its cache keeps window_size - 1 earlier keys). A no-op while the context is at most
+  ``window_size`` tokens; ``window`` set to None turns it off (full causal attention everywhere).
+
+Attention goes ``BLOCK`` query rows at a time and the MLP ``BLOCK`` rows at a time, so that a
+few thousand tokens fit in a few GB.
 
 No remote code is needed: the config and the weights are read from the checkpoint directory
 (``config.json`` and the safetensors shards), and the forward is written out below.
@@ -23,6 +28,7 @@ import os
 import numpy as np
 
 EPS = 1e-6
+BLOCK = 256  # query rows a step of attention, rows a step of the MLP
 
 
 class DictWeights:
@@ -63,6 +69,7 @@ class Plamo3Reference:
         self.nkv = cfg["num_key_value_heads"]
         self.hd = cfg["head_dim"]
         self.pattern = cfg["sliding_window_pattern"]
+        self.window = cfg.get("window_size")
         self._cache = {}
         rp = cfg.get("rope_parameters", {})
         yarn = rp.get("full_attention", {})
@@ -149,26 +156,45 @@ class Plamo3Reference:
         if capture is not None:
             capture["k"] = k.copy()
             capture["v"] = v.copy()
-        g = self.nh // self.nkv
-        k = np.repeat(k, g, axis=0)
-        v = np.repeat(v, g, axis=0)
-        s = q @ k.transpose(0, 2, 1) / math.sqrt(self.hd)
-        mask = np.triu(np.full((T, T), -np.inf, np.float32), 1)
-        s = s + mask[None]
-        s = s - s.max(-1, keepdims=True)
-        pr = np.exp(s)
-        pr = pr / pr.sum(-1, keepdims=True)
-        att = (pr @ v).transpose(1, 0, 2).reshape(T, q_dim)
+        att = self.attend(q, k, v, None if full else self.window)
         o = att @ self.w(p + "mixer.o_proj.weight").T
         o = self.rms(o, self.w(p + "post_mixer_norm.weight"), 1.0 / 5)
         h = res + o
-        res = h
-        x = self.rms(h, self.w(p + "pre_mlp_norm.weight"), 1.0)
-        gu = x @ self.w(p + "mlp.gate_up_proj.weight").T
-        a = gu[:, : self.I] / (1 + np.exp(-gu[:, : self.I])) * gu[:, self.I :]
-        m = a @ self.w(p + "mlp.down_proj.weight").T
-        m = self.rms(m, self.w(p + "post_mlp_norm.weight"), 1.0 / 5**1.5)
-        return res + m
+        out = np.empty_like(h)
+        for a in range(0, T, BLOCK):
+            x = self.rms(h[a : a + BLOCK], self.w(p + "pre_mlp_norm.weight"), 1.0)
+            gu = x @ self.w(p + "mlp.gate_up_proj.weight").T
+            act = gu[:, : self.I] / (1 + np.exp(-gu[:, : self.I])) * gu[:, self.I :]
+            m = act @ self.w(p + "mlp.down_proj.weight").T
+            m = self.rms(m, self.w(p + "post_mlp_norm.weight"), 1.0 / 5**1.5)
+            out[a : a + BLOCK] = h[a : a + BLOCK] + m
+        return out
+
+    def attend(self, q, k, v, window):
+        """Causal attention of q [nh, T, hd] over k, v [nkv, T, hd] (grouped heads), ``BLOCK``
+        query rows at a time; with ``window``, a query at position p sees keys p - window + 1 .. p.
+        Returns [T, nh * hd]."""
+        g = self.nh // self.nkv
+        T = q.shape[1]
+        out = np.empty((T, self.nh, self.hd), np.float32)
+        for a in range(0, T, BLOCK):
+            b = min(T, a + BLOCK)
+            lo = 0 if window is None else max(0, a - window + 1)
+            qp = np.arange(a, b)[:, None]
+            kp = np.arange(lo, b)[None]
+            seen = kp <= qp
+            if window is not None:
+                seen &= kp > qp - window
+            mask = np.where(seen, 0.0, -np.inf).astype(np.float32)
+            qq = q[:, a:b].reshape(self.nkv, g, b - a, self.hd)
+            s = qq @ k[:, None, lo:b].transpose(0, 1, 3, 2) / math.sqrt(self.hd)
+            s = s + mask
+            s = s - s.max(-1, keepdims=True)
+            pr = np.exp(s)
+            pr = pr / pr.sum(-1, keepdims=True)
+            att = pr @ v[:, None, lo:b]  # [nkv, g, rows, hd]
+            out[a:b] = att.reshape(self.nh, b - a, self.hd).transpose(1, 0, 2)
+        return out.reshape(T, self.nh * self.hd)
 
     def logits(self, ids):
         h = self.w("model.embed_tokens.weight")[np.asarray(ids)].astype(np.float32)

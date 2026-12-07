@@ -1113,8 +1113,61 @@ The same speed as the compiler's blob, with all outputs on one list instead of t
 With turbo, about 35 GB/s of weights: bound by the weight stream, as the whole-model decode is. Making ours took 18-43 ms;
 the one-chunk template is compiled once per (K, c).
 
-Not done: layers of more than 32 tasks (PLaMo's gate/up, 129 tasks, needs the second descriptor region and refills) and
-the K split the compiler uses for the down projection (10240 -> 2560).
+Not done here: layers of more than 32 tasks (below) and the K split the compiler uses for the down projection
+(10240 -> 2560).
+
+### Linear layers of more than 32 tasks (`blob_sched.linear()`, `--big`)
+
+How the driver's compiler (8.3) runs 64 and 129 tasks, read from its blobs of 2560 -> 10240 and 2560 -> 20480:
+
+- **Descriptors** go in a ring of 64 slots in two regions of 32: invariants at 0x3C00 (region A, which ends at 0x6800
+  where up to 32 tasks have always ended) and 0x6800 (B); variants at 0xB000 and 0xE800. Batch b of 32 tasks goes to
+  region b % 2; a last batch of fewer than 32 sits at the end of its region (task 128 of 129 in slot 31 of A). Each
+  variant links to the next task's slot, across regions too. The head of list 0.0 loads both regions (4 transfers); a
+  later batch is reloaded mid-program into its region; `mapped_inference` changes only in the final barrier and the
+  barrier count.
+- **Barriers past 64.** The first FIFO write (256 bytes to 0x2F010000) gives each of the 16 physical barriers the counts
+  of its first four uses (rows of 16 bytes, 0x20 apart). Later uses are pushed: 128 bytes, the next four uses of eight
+  physical barriers (0-7 at 0x2F010000, 8-15 at 0x2F010100), from blocks of the constant buffer right after the first
+  table; a block for the last round holds zeros for barriers that do not exist. The compiler waits, before pushing a
+  half, for the barrier just after that half's last earlier use (56 and 64 for round 1, 120 for round 2).
+- `dma_cfg_fields_ord` is set on the list heads, the DPU FIFO write and the pushes only; we read it as "wait for what came
+  before in this list". The compiler's reloads are not ordered; it adds three barriers of its own around them (135 for
+  129 tasks, where our chain would have 132).
+
+What `linear()` does past 32 tasks: the same ring and slots, both regions at the start, and our own simpler ordering for
+the rest. Batch b (b >= 2) is reloaded by two transfers placed in the list of chunk 32 b - 16's weight load, just before it,
+waiting for what that load waits for (its region's earlier tasks are long done), and that load is ordered, so its signal,
+and every task after it, comes after the reload. The push of round r, half h goes the same way before the load that
+signals barrier 64 r + 8 h - 1, the barrier just below the pushed ones; `check_pushes()` checks that every transfer and
+task that touches a pushed barrier comes after its push in the list or waits for a barrier that implies it. Up to 32 tasks
+nothing changed: 53 block, MLP and linear programs are byte-identical to before.
+
+**Device** (`blob_sched_linear_verify.py --big`, random int8 quantization; controls before and after each case, no device
+errors):
+
+| layer | tasks (compiler's) | against numpy | against the compiler's blob |
+|---|---|---|---|
+| 4 tokens, 2560 -> 8000 (region B, no reload or push) | 50 (50) | equal | bit-equal, DPU fields equal |
+| 4 tokens, 2560 -> 10240 (a push) | 64 (64) | equal | bit-equal, DPU fields equal |
+| 4 tokens, 2560 -> 12800 (a reload) | 80 (80) | equal | bit-equal, DPU fields equal |
+| 4 tokens, 2560 -> 15040 | 94 (94) | equal | bit-equal, DPU fields equal |
+| PLaMo gate/up, 1 token, 2560 -> 20480 | 128 (129) | equal | bit-equal |
+| PLaMo gate/up, 4 tokens | 128 (129) | equal | bit-equal |
+| PLaMo gate/up, 16 tokens | 128 (129) | within 1 step | 1 of 327680 elements one step apart |
+
+The compiler splits 20480 into 129 chunks of mixed sizes; ours are 128 of 160.
+
+**Speed** (`blob_sched_speed.py --linear --big`, two runs, medians, ms; outputs equal except that one element):
+
+| layer | ours | compiler | ours, turbo | compiler, turbo |
+|---|---|---|---|---|
+| 4 tokens, 2560 -> 10240 (25 MB) | 0.635 | 0.626-0.632 | 0.610-0.668 | 0.607-0.652 |
+| 4 tokens, 2560 -> 20480 (50 MB) | 1.200-1.331 | 1.209-1.333 | 1.250-1.263 | 1.232-1.237 |
+| 16 tokens, 2560 -> 20480 | 1.276-1.341 | 1.334-1.335 | 1.215-1.326 | 1.211-1.304 |
+
+The same as the compiler: about 40 GB/s of weights. Reloading 16 tasks ahead was enough here; how far the DPU reads ahead
+is not known; the margin is a guess (the region is free about 15 tasks before the reload).
 
 ## Without OpenVINO (driver compiler 8.3, `../zenpu.py`)
 
@@ -1148,3 +1201,556 @@ Two things changed from 8.5:
   descriptions (MetadataSection, symbol sizes) are equal, and `io_differences` now allows our I/O buffer to be smaller
   than the compiler's but not larger (a too-small description, the hang of the first downsample blob, is still caught
   by the metadata comparison).
+
+### K cut in two: PLaMo's down projection (`linear_block.SplitTemplate`, `blob_sched.linear_split()`, `--split`)
+
+The compiler gives one task at most 8192 input channels: 8192 stays whole; 8704, 9216, 10240 and 12288 go in two parts,
+20480 in three (probed with [4, K] x [K, 1024]). For two parts, read from its blobs of [4, 10240] x [10240, c], c = 80,
+160, 2560:
+
+- each chunk of c output channels (the usual chunk rule on K / 2: 80 for N = 2560) is two 1x1 tasks, one per half of K,
+  whose output is fp16 partial sums (odu dtype 4, no output quantization; `mpe_actbias` the input zero point) written into
+  a partial tensor of all N channels (`te_dim_z` N - 1, the chunk at its offset); all chunks of half 0 run first;
+- one elementwise task (`elop_wload` 1) adds the two partial tensors (`tensor_start` half 1's, `weight_start` half 0's,
+  `weight_size` S N) and quantizes to uint8: `ppe_fp_scale` 1 / y, bias y_zp, clamps 255 - y_zp and -y_zp;
+- the input arrives as two half tensors [S, K / 2], one transfer each (rows of K / 2 bytes, K apart); one transfer writes
+  the output [S, N] after relays in list 0.1; the compiler then lays half 1's partial tensor over input half 0;
+- the partial tasks' weight records: multiplier x_scale * w_scale, bias (accumulator units, fp32) on half 1 only; the
+  record word after the address is no longer 0xFFFFFF but an offset per channel, which we keep from the template.
+  The 8.3 compiler rounds about one record in eight, and now and then the add's scale, one ulp otherwise (as before an Add).
+- `tensor_mode.pad_value` steps by 11 per task in every compiler blob (a sequence number, also in the plain linear
+  layers); we keep the template's.
+
+`linear_split()` builds that: the template is the compiler's blob of one chunk ([4, K] x [K, c]: two partial tasks and an
+add), each half's partial tensor and the input halves in their own buffers, weights double-buffered, and the descriptor
+ring and barrier pushes of the previous section (PLaMo's case is 65 tasks).
+
+**Host gates** (`blob_sched_linear_verify.py --split`): all six cases have the compiler's DPU fields (a one-ulp
+`ppe_fp_scale` allowed) and transfers, and pass the barrier and push checks.
+
+**Device** (random int8 quantization; controls before and after each case, no device errors):
+
+| layer | tasks | ours against numpy, within 1 step and equal | the compiler's blob against numpy | ours against the compiler |
+|---|---|---|---|---|
+| 4 tokens, 10240 -> 160 | 5 | 0.98594 | 0.98281 | 16 of 640 elements differ |
+| 4 tokens, 10240 -> 640 | 17 | 0.99219 | | 27 of 2560 |
+| 4 tokens, 10240 -> 1024 | 33 | 0.99243 | | 34 of 4096 |
+| PLaMo down, 1 token | 65 | 0.99336 | | 28 of 2560 |
+| PLaMo down, 16 tokens | 65 | 0.99026 | | 528 of 40960 |
+| PLaMo down, 4 tokens | 65 | 0.99092 | 0.98965 | 129 of 10240 |
+
+All within one step of numpy, as the compiler's blobs are; where they differ from the compiler's, ours are as close to
+numpy or closer (fp16 partial sums leave about 1 % one step off either way).
+
+**Speed** (`blob_sched_speed.py --linear --split`, two runs, ms): 1 token 0.616-0.639 (compiler 0.636), 4 tokens
+0.628-0.664 (0.629-0.657), 16 tokens 0.643-0.740 (0.645-0.730); with turbo 0.605-0.624 against 0.606-0.618. The same.
+
+With this, all four of PLaMo 3's projections (qkv, o, gate/up, down) come out of our scheduler at the compiler's speed.
+What a whole layer still needs from the compiler: RMSNorm, RoPE, attention and SiLU (SHAVE), and joining the pieces.
+
+## SHAVE tasks (`shave_task.py`)
+
+PLaMo's other ops run on the two SHAVE units, from kernels the compiler ships (`sw_runtime_kernels`). What a SHAVE task
+is in a blob, read from the driver compiler's blobs of single ops on fp16 tensors (`chain_decode` now also decodes
+`VpuActKernelRange` and `VpuActKernelInvocation` from types.td):
+
+- `shave.text` holds the kernels' code, `shave.data` their data, `shave.runtime` the SHAVE runtime (`program.nnrt_config`
+  points at it). A range (`task.shave.range.0.k`, 40 bytes) is one kernel: entry 0x1D000000, code size, a relocation to
+  its text. An invocation (`task.shave.invocation.0.k`, 96 bytes) is one call on SHAVE unit k: its range's on-chip address,
+  wait and post barriers, `invo_index`, `kernel_range_index`, the next invocation's address (`next_aki_wl_addr`), and
+  relocations to its argument block in `shave.params` and to `shave.data`.
+- The head of DMA list 0.0 copies each unit's ranges and invocations on chip, then two 4-byte writes to 0x2F00C000 and
+  0x2F00C020 start the units (words of the constant buffer), as the DPU FIFO write does; each unit is a work item.
+- An argument block holds the kernel's arguments. Its tensors are memref descriptors of 40 bytes: address, 0, 1, rank, a
+  pointer to the dims (u32, innermost first) and one to the strides (u64, in bits), element type (2 = fp16), order 0x4321,
+  0, 2. Those two pointers are the block's relocations, so any kernel's tensors can be found without its argument struct;
+  scalars sit between (Swish's beta 1.0, RMSNorm's epsilon, Softmax's axis and sizes).
+
+What the compiler makes of PLaMo's ops alone, at 4 tokens: RMSNorm (x / sqrt(mean(x^2) + eps) * g) is one kernel, two
+invocations (input, gain broadcast as one row, output); Softmax over [24, 16, 271] one kernel, two invocations of 12
+heads; SiLU(a) * b two kernels in eight invocations (channels and tokens tiled); Add a DPU task.
+
+**Retargeting** (`ElementwiseTemplate`, `shave_retarget_verify.py`): an elementwise kernel's blob, whose invocations each
+take a share of the tokens, rewritten for another [1, S, N]: the argument blocks' addresses, dims and strides, the input
+and output transfers, the on-chip size and the graph's input and output descriptions (`reshape_tokens16`). From the
+compiler's Swish on [1, 4, 2560], our blobs for 4 x 2560, 8 x 2560, 2 x 4096, 16 x 4096 and 16 x 10240 give the same
+bytes as the compiler's own blob of each size on the device (and numpy within 0.0058).
+
+### Our own SHAVE programs (`TokenKernel.program()`, `shave_program_verify.py`)
+
+`TokenKernel` reads one invocation of a one-kernel blob (a kernel whose tensors are [H, tokens] or one row [H, 1]); its
+`program()` builds the whole program for [S, H] in tiles of our choosing: one argument block per tile (per-token tensors
+at the tile's tokens, rows shared), one range and one invocation per tile, the tiles alternating between the two units,
+each unit's ranges and invocations right-aligned where the template's end, chained by `next_aki_wl_addr`, `invo_index`
+and `kernel_range_index` counting from 0, the doorbell words (first invocation's address >> 5) at 0 and 0x40 of the
+constant buffer and the barrier table after them (0x80). Transfers on two lists only: the table, the ranges and
+invocations, the start, the doorbells, the input and the row tensors (from the constant buffer) on list 0.0, the output
+on list 0.1; work items for those two, and `mapped_inference`'s work item counts and engine masks to match. Barriers: 0
+start, 1 loads, 2 every invocation (each waits for 1), 3 the output (final). `blob_sched.finish()` writes the lists and
+counts (it now takes the table's offset and the barrier uses of SHAVE invocations, and allows a blob without DPU tasks).
+
+Three things that cost a debugging round each:
+
+- Relocations of the argument block's pointers are type 4 (a 32-bit write); written as type 0 (64-bit, as the transfers'
+  addresses are) each one overwrote the strides pointer after it, and every invocation ran on nothing: the output was
+  all zeros, with no error. Found by moving section groups from our blob into the compiler's one by one.
+- After a failed launch (`0x7ffffffe`) every later launch in the same process fails; each variant of a bisection needs
+  its own process. The device itself stayed healthy.
+- With a gain that is not constant, the compiler does RMSNorm partly on the DPU: a template must be a blob of the kernel
+  alone (`TokenKernel` refuses one with DPU tasks).
+
+**Device** (RMSNorm on fp16 [1, S, 2560], a random gain; the compiler's blob of the same graph):
+
+| S | tokens per invocation | invocations | ours, max error | compiler's | bit-equal | ours, ms | compiler's, ms |
+|---|---|---|---|---|---|---|---|
+| 4 | 2 | 2 | 0.0044 | 0.0044 | yes | 0.077 | 0.084 |
+| 4 | 1 | 4 | 0.0027 | 0.0027 | yes | 0.083 | 0.084 |
+| 16 | 1 | 16 | 0.0037 | 0.0037 | yes | 0.103 | 0.100 |
+| 16 | 2 | 8 | 0.0039 | 0.0039 | yes | 0.095 | 0.099 |
+| 16 | 4 | 4 | 0.0045 | 0.0045 | yes | 0.092 | 0.100 |
+| 32 | 2 | 16 | 0.0041 | 0.0041 | no (the compiler tiles it otherwise) | 0.119 | 0.121 |
+
+### fp16 activations with int8 weights (`linear_block.Template`, `blob_sched.linear()`)
+
+PLaMo's layers are fp16 activations times int8 weights. The compiler's linear task for that differs from the uint8 one in
+its modes only (`odu_cfg.dtype` 4, `wmode` 2, fp16 PPE with open clamps); the shape rules of `linear_block.values()` hold
+as they are. Its weight records hold the multiplier (the weight scale, fp32) and no bias, and the weights are stored as
+they are (uint8 layers store them offset by 0x80). The compiler does not keep our codes: it folds `Cast(int8) * scale` to
+fp16 weights and quantizes them again with its own scales, so its blob is compared by error. `Template` reads either kind
+(`fp16` when the output is dtype 4), finds its transfers by what they move rather than by position, and `linear()` sizes
+the input, output buffers, output transfers and graph descriptions by the element size.
+
+On the NPU (relative error against numpy; interleaved medians, ms): 2560 -> 2560 at 4 and 16 tokens 0.00033 and 0.00028
+(compiler 0.00035, 0.00033), 0.252 ms (compiler 0.214); gate/up 2560 -> 20480, 128 tasks, 0.00031 (0.00040), 1.22 ms
+(1.21). The small layer is 17 % slower: the compiler splits each fp16 weight load in two across both DMA lists and its
+outputs over two lists (not tried yet). A first timing that showed 1.0 ms for 16 tokens was the benchmark: it reopened
+graphs; the same blobs timed alternately in one process are equal.
+
+### SHAVE and DPU tasks in one program (`linear(..., pre=...)`, `mixed_verify.py`)
+
+`linear()` with `pre` puts a SHAVE kernel before the layer: the template is the compiler's blob of RMSNorm (constant gain)
+followed by one chunk of the layer, whose program shows where things go when both engines are used. Its constant buffer
+holds the SHAVE units' FIFO words at 0 and 0x40, the DPU's at 0x80 and the barrier table at 0xC0, and its SHAVE ranges and
+invocations end at 0x10680 / 0x10F00 (unit 0) and 0x11780 / 0x12000 (unit 1), clear of the DPU ring (up to 0x10400). The
+program: the table, the DPU descriptors, the SHAVE descriptors, the start, the graph's input and the gain (both signalling
+barrier 0, and placed before the DPU FIFO write, which waits for barrier 0 and would otherwise block the list before them),
+the DPU FIFO write, the SHAVE FIFO writes; the SHAVE invocations wait for barrier 0 and signal barrier 1, which DPU task 0
+waits for anyway. `TokenKernel.attach()` writes a kernel's argument blocks, ranges and invocations into any program,
+`set_work_items()` the work items of the lists used. Programs without SHAVE are unchanged (53 byte-identical).
+
+| tokens | outputs | DPU tasks | SHAVE invocations | relative error, ours | compiler's | ms, ours | compiler's |
+|---|---|---|---|---|---|---|---|
+| 4 | 2560 | 16 | 2 | 0.00066 | 0.00071 | 0.27-0.31 | 0.24-0.26 |
+| 16 | 2560 | 16 | 4 | 0.00056 | 0.00057 | 0.27-0.32 | 0.25-0.27 |
+| 4 | 20480 | 128 | 4 | 0.00070 | 0.00060 | 1.24-1.37 | 1.23-1.32 |
+| 16 | 20480 | 128 | 2 | 0.00056 | 0.00056 | 1.25-1.26 | 1.24-1.26 |
+
+The small layer's gap is the fp16 linear's (above); the SHAVE part costs nothing visible. What a PLaMo layer still needs:
+the other kernels (RoPE, Softmax, SwiGLU's product) through the same `attach()`, attention's matmuls on the DPU, and
+programs that chain more than one stage.
+
+### Several kernels and stages in one SHAVE program (`Kernel`, `ShaveProgram`, `shave_multi_verify.py`)
+
+`Kernel` takes one kernel out of any compiler blob: its code (the part of `shave.text` its range points at), its data, one
+argument block with its tensor descriptors, and its range and invocation records. `ShaveProgram` places on-chip buffers
+(the graph's input, its output, constants from the constant buffer, intermediates), takes calls (kernel, unit, stage,
+tensors as address, dims and strides, and scalar words) and builds the program around the transfers of a SHAVE-only
+template: every kernel's code once in `shave.text` (at multiples of 0x800, as the compiler places a blob's second
+kernel), argument blocks in `shave.params`, one range and one invocation per call, each unit's invocations in stage order.
+Stage s waits for barrier 1 + s (1 is the loads) and signals 2 + s; the output store waits for the last stage.
+
+What the compiler makes of PLaMo's other ops (fp16): RoPE in the rotate-half form fuses into one kernel (`rope`,
+tensors x (D, tokens, heads), cos and sin (D, tokens), y; each unit takes half of the heads); SiLU(a) * b is Swish (one
+scalar, beta = 1.0) then an elementwise product; Softmax over the last axis is one kernel whose block also holds shape
+words after its tensors (axis, pad, mode, rank, then each dim and its input and output strides in elements, as the
+compiler's `generateVpuipSoftmaxAttr` writes them; `softmax_scalars()`).
+
+Two rules found on the device:
+
+- These kernels read packed tensors only: with strides that are not the packed ones (a token-major [S, heads, D] read as
+  (D, tokens, heads), or the gate columns of a [S, 2F] gate|up output) the first token is right and the rest are wrong.
+  So data has to be laid out packed by whatever writes it: the gates of all tokens then the ups, head-major RoPE input.
+- Softmax's shape words must be written for the shape the call runs on; with the template's (192 rows a unit) a call on
+  fewer rows still came out right for 271 columns (it ran past its rows) and wrong for 512 and 2048.
+
+**Device** (max error against numpy, the compiler's blob of the same graph, interleaved medians in ms):
+
+| op | shape | calls | ours | compiler's | bit-equal | ours, ms | compiler's, ms |
+|---|---|---|---|---|---|---|---|
+| SwiGLU | 1 x 10240 | 2 + 2 (column tiles) | 0.0145 | 0.0145 | no | 0.081 | 0.110 |
+| SwiGLU | 4 x 10240 | 2 + 2 | 0.0155 | 0.0155 | yes | 0.091 | 0.097 |
+| SwiGLU | 4 x 10240 | 4 + 4 | 0.0249 | 0.0249 | yes | 0.105 | 0.101 |
+| SwiGLU | 16 x 10240 | 2 + 2 | 0.0177 | 0.0177 | yes | 0.145 | 0.145 |
+| SwiGLU | 16 x 10240 | 8 + 8 | 0.0190 | 0.0190 | yes | 0.160 | 0.145 |
+| RoPE | 16 heads, 1 token | 2 | 0.0034 | 0.0034 | yes | 0.084 | 0.085 |
+| RoPE | 16 heads, 4 tokens | 2 | 0.0039 | 0.0039 | yes | 0.087 | 0.087 |
+| RoPE | 16 heads, 16 tokens | 2 | 0.0065 | 0.0065 | yes | 0.095 | 0.093 |
+| Softmax | 16 x 271 | 2 | 0.0015 | 0.0015 | yes | 0.091 | 0.090 |
+| Softmax | 64 x 512 | 2 | 0.0031 | 0.0031 | yes | 0.095 | 0.095 |
+| Softmax | 384 x 271 | 2 | 0.0020 | 0.0020 | yes | 0.252 | 0.251 |
+| Softmax | 32 x 2048 | 2 | 0.0058 | 0.0058 | yes | 0.108 | 0.108 |
+
+(The compiler's SwiGLU graph takes the same packed [2S, F] input.) The one token SwiGLU differs from the compiler's in
+some bits at the same error: the compiler tiles it otherwise. With these, every SHAVE op of a PLaMo layer (RMSNorm,
+q/k norm, RoPE, Softmax, SwiGLU) can come out of our programs; what a layer still needs is attention's matmuls on the
+DPU and DPU layers writing their outputs in the packed layouts these kernels read.
+
+Also fixed on the way: `ov_ir` wrote Neg of an fp16 tensor as a product with an f32 -1, which the compiler refuses.
+
+### Programs of several layers and SHAVE stages: PLaMo's MLP in one program (`layer_program.py`, `mlp_verify.py`)
+
+`layer_program.Program` takes on-chip buffers, SHAVE stages (`ShaveProgram` calls) and fp16 linear layers in any order
+and builds one program, every activation between them staying on chip. A layer is `linear()`'s streaming (one task per
+chunk of output channels, weights double-buffered on both DMA lists, the descriptor ring and barrier FIFO pushes past 32
+tasks and 64 barriers); its output goes to the graph's output or, chunk by chunk, to any on-chip buffer with any row
+stride: gate/up writes the gates of all tokens and then the ups, the packed tensors the SwiGLU kernels need.
+
+Barriers (`plan()`): every item (a SHAVE stage or a DPU task) waits for the barrier the one before signals and signals
+the next; a weight load signals the barrier its task waits for, once the task two before (in the whole program) is done;
+a chunk's output transfer waits for its task and signals the next barrier, so the task two after (reusing its output
+buffer) and, after a layer's last task, the next item (reading the layer's output) wait for it: a layer takes one
+barrier more than its tasks. `position()`, `finish()` and `check_pushes()` take explicit task barriers for this (their
+defaults are the old 1 + i, 2 + i: 48 earlier programs come out byte for byte the same).
+
+One thing found on the device: a SHAVE stage after DPU tasks must not be in its unit's chain from the start. A unit
+given all its invocations at once runs into the later stage's as soon as the earlier ones end and waits on its physical
+barrier, whose earlier use (16 barriers back) is not consumed yet: the launch fails (0x70000001, the device stays
+healthy). Such a stage starts its own chain on each unit, by doorbell writes (`enqueues`) placed in the DMA lists before
+the first weight load waiting for the barrier before the stage's (the compiler's "enqueue" ops do the same). A stage right
+after another stays in the chain: its doorbell written early could reach the unit before the earlier stage's, and both
+would wait.
+
+The compiler's blob of the same graph does only RMSNorm on SHAVE; it makes SwiGLU DPU work (45 DPU tasks at F = 2048).
+
+**Device** (RMSNorm -> gate/up 2560 -> 2F -> Swish, product -> down F -> 2560; relative error against numpy;
+interleaved medians):
+
+| tokens | F | DPU tasks | ours | compiler's | ms, ours | compiler's |
+|---|---|---|---|---|---|---|
+| 4 | 2048 | 32 + 10 | 0.00095 | 0.00091 | 0.503 | 0.492 |
+| 16 | 2048 | 32 + 10 | 0.00112 | 0.00095 | 0.517 | 0.479 |
+| 4 | 4096 | 64 + 20 | 0.00125 | 0.00080 | 0.841 | 0.811 |
+| 16 | 4096 | 64 + 20 | 0.00107 | 0.00110 | 0.863 | 0.849 |
+| 4 | 8192 | 128 + 40 | 0.00078 | 0.00083 | 1.523 | 1.479 |
+| 16 | 8192 | 128 + 40 | 0.00122 | 0.00108 | 1.547 | 1.519 |
+
+Within 2-8 % of the compiler's time. `mlp_bisect.py` builds the program up stage by stage, one variant a process.
+
+**PLaMo 3's own MLP (F = 10240)**: its down layer has K = 10240, past the 8192 a task takes. `linear_split()`'s K split
+is for uint8 layers (its add quantizes); in a program the split is simpler done by hand. gate/up writes each of the gates
+and the ups as two packed halves of 5120 columns, SwiGLU runs over them in place (the kernels are elementwise, so the
+halves change only gate/up's output addresses), two ordinary fp16 layers of K = 5120 write partial sums p0 and p1 on chip,
+and one DPU task adds them (`Program.add()`, then `Program.store()` writes the sum out). The add is the compiler's own
+fp16 Add of [S, 2560] (`AddTask`; every fp16 Add form tried, 1-D, broadcast, odd sizes, it puts on the DPU): one
+elementwise task whose first input is act_offset1..3 and tensor_start, the second weight_start (the weight port), the
+output odu_ac_base; only those move. A task without weights takes one barrier like any other; weight loads and the
+double buffers count the weighted tasks only. On chip at 16 tokens: x, xn, gate|up (640 KB), p0, p1, y and two weight
+buffers of 410 KB, 1.97 MB of 2.03.
+
+| tokens | DPU tasks | ours | compiler's | ms, ours | compiler's |
+|---|---|---|---|---|---|
+| 4 | 128 + 2 x 32 + add | 0.00074 | 0.00092 | 1.824 | 1.813 |
+| 16 | 128 + 2 x 32 + add | 0.00154 | 0.00125 | 1.866 | 1.856 |
+
+PLaMo 3's MLP block comes out of our scheduler at the compiler's speed. What a whole decoder layer still needs: the
+attention half (qkv written head-major for RoPE, q/k norm, the attention products on the DPU, Softmax), and the residual
+adds (`Program.add()`).
+
+### Attention's core: products of two activations through a weight table (`layer_program.TableTask`, `attn_verify.py`)
+
+PLaMo 3 has 24 query heads in 4 groups (one key/value head each), head size 128. The compiler builds q x k^T
+(MatMul(q [4, R, 128], Transpose(k [4, C, 128])), fp16) as one 1x1 conv task per KV head: the input is the group's
+queries (R = 6 heads x S tokens rows of 128), the output channels the C cache positions, and the weights are k's rows
+where they lie on chip, reached through a weight table: C records of 16 bytes (the row's on-chip address, 0xffffff, a
+scale and a bias as fp32), loaded from the constant buffer. Nothing else moves k. Its task takes the scale and bias from
+its own registers (`ppe_fp_scale_override`, 1.0 and 0; the records hold 1.0 and 0.0), and a Mul by 1 / sqrt(hd) or an Add
+of a mask in the graph become tasks of their own. p x v the compiler builds the same way after one DPU task that
+transposes v (workload operation 2).
+
+`TableTask` takes the compiler's task of one such product (any shape: q x k^T and p x v are two templates) and moves its
+input (act_offset0..3), table (weight_start) and output (odu_ac_base); our tasks clear the override, so every output
+channel takes its record's scale and bias as the fp16 linear layers' weight records do. That puts attention's scale and
+a mask in the table: the records of q x k^T carry 1 / sqrt(hd) and a bias of 0 or -inf per cache position (an unused
+slot, or one outside the sliding window, is the same for every row), and Softmax needs nothing else. v is kept
+transposed ([hd, C] a head), so p x v reads its rows through a table too and needs no transpose task. A program holds
+4 q x k^T tasks, Softmax (two SHAVE calls of half the rows each), 4 p x v tasks.
+
+**Device** (max error against numpy, the compiler's blob of the same graph with the mask as an input, interleaved
+medians; our input is q, k and v^T of each head packed in one tensor):
+
+| tokens | cache | masked | ours | compiler's | ms, ours | compiler's |
+|---|---|---|---|---|---|---|
+| 1 | 128 | 0 | 0.0004 | 0.0003 | 0.137 | 0.164 |
+| 1 | 128 | 32 (-inf) | 0.0004 | 0.0004 | 0.139 | 0.173 |
+| 4 | 128 | 0 | 0.0006 | 0.0006 | 0.138 | 0.173 |
+| 4 | 128 | 32 (-inf) | 0.0005 | 0.0005 | 0.139 | 0.164 |
+| 16 | 256 | 0 | 0.0008 | 0.0007 | 0.196 | 0.201 |
+| 16 | 256 | 64 (-inf) | 0.0007 | 0.0009 | 0.186 | 0.194 |
+
+(-30000 as the mask gives the same.) With the override kept, the records' bias is ignored: the masked runs were 0.34 to
+0.58 off. A per-position bias is the same for every row: a decode step's mask. Causality inside a block of several new
+tokens differs by row and still needs an elementwise add (`Program.add()`) before Softmax.
+
+Not done yet: caches longer than on-chip memory holds (4 heads of k and v^T at C = 2048 are 4 MB; their rows have to be
+streamed like weights, table records pointing into the buffer each head's rows are loaded to), and appending a step's
+k and v to the caches (v^T takes a column per token).
+
+### The attention half of a decoder layer in one program (`attn_layer_verify.py`, `attn_bisect.py`)
+
+RMSNorm -> qkv (2560 -> 4096, 32 tasks) -> q and k RMSNorm per head -> RoPE -> attention over the step's S tokens and C
+cached positions -> o (3072 -> 2560, 20 tasks) -> RMSNorm -> + x, as one program, every activation on chip. The input is
+one tensor holding x, cos and sin of the step's positions, the caches k (after RoPE) and v [4, C, 128], the mask (S > 1)
+and q x k^T's weight table (the host writes it: its bias is the step's mask); the output h1, then the step's k and v
+for the caches. How the pieces fit:
+
+- qkv writes each head's 128 columns (one chunk) head-major, [24, S, 128] q and [4, S, 128] k and v: the packed layout
+  the per-head norm and the RoPE kernels read, and a KV head's queries (6 heads x S tokens) are q x k^T's packed input.
+- Keys need not be in order (a bias masks what is not attended): q x k^T's table points first at the step's k rows
+  where RoPE wrote them, then at the cache's. Nothing is copied into a cache.
+- v^T, which p x v reads through its table, is one more product a KV head: the identity [128, 128] times v's rows (the
+  step's, then the cache's), exact in fp16. So the cache v stays [C, 128] like k.
+- Causality among the step's tokens differs by row: for S > 1 one DPU add a KV head adds the mask to the scores in place.
+- The attention output [24, S, 128] becomes o's input [S, 3072] by 24 on-chip transfers (`Program.copy()`).
+- Buffers whose use begins after another's ends share its place (`Program.alias()`): 1.8 MB at 16 tokens with o's
+  weights double-buffered in chunks of 128 columns.
+
+Three rules the program builder lacked, found by cutting the program after each step (`attn_bisect.py`):
+
+- A SHAVE unit whose first call is in a stage that starts on its own doorbell (one token: the first RMSNorm runs on one
+  unit) must get no doorbell at the start, or it runs into that stage early (launch failure, `ShaveProgram.attach`).
+- The waits along a DMA list must not jump by more than 8 barriers (`relayed()`, the relays blob_sched has): the copies
+  after qkv's last output waited for barrier 49 right after one waiting for 33, the same physical barrier; the first
+  copy passed at once (33 was done) and copied head 0 before p x v had written it, the other 23 waited correctly. A store
+  in the same place hung the launch.
+- A weight load waits for a barrier at most 8 below the one it signals (blob_sched's WINDOW): o's first loads would
+  otherwise wait inside qkv and signal past the whole attention.
+
+And a fourth, of the descriptor ring: batch b's reload must wait until the task two before REFILL_AHEAD tasks before
+the batch is done, as linear() does; placed by task index (before the load of task 32 b - 16) it waited, with tasks
+without weights between, only for task 41 of 68, and the launch failed. All MLP programs stay byte for byte the same.
+
+**Device** (relative error against numpy of h1, the step's k and v; the compiler's blob of the same graph; interleaved
+medians; L = S + C = 128 keys, 40 cache slots in use, the rest masked):
+
+| tokens | DPU tasks | h1, ours | compiler's | k | v | ms, ours | compiler's |
+|---|---|---|---|---|---|---|---|
+| 1 | 32 + 12 + 20 + 1 | 0.00068 | 0.00056 | 0.00092 / 0.00092 | 0.00035 / 0.00042 | 0.581 | 0.576 |
+| 4 | 32 + 16 + 20 + 1 | 0.00074 | 0.00083 | 0.00073 / 0.00118 | 0.00060 / 0.00060 | 0.599 | 0.584 |
+| 16 | 32 + 16 + 20 + 1 | 0.00073 | 0.00072 | 0.00092 / 0.00095 | 0.00061 / 0.00069 | 0.632 | 0.666 |
+
+(A second run: 0.610 / 0.589, 0.614 / 0.601, 0.652 / 0.667.) The attention half of PLaMo 3's layer comes out of our
+scheduler at the compiler's accuracy and speed; with the MLP half, a whole layer is these two programs. Still to do:
+both halves in one program, and caches longer than on-chip memory (rows streamed like weights; PLaMo's window is 2048
+positions, its full-attention layers longer).
+
+### A whole decoder layer in one program (`layer_verify.py`)
+
+The attention half (`attn_layer_verify.attention()`, now items added to any Program) and PLaMo 3's MLP (F = 10240,
+down's K cut in two by hand as in `mlp_verify.program_split()`), with the MLP's post-norm and residual add, as one
+program of 32 + (12 or 16) + 20 + 1 + 128 + 2 x 32 + 2 DPU tasks and 11 SHAVE calls a unit. At 16 tokens both halves'
+buffers do not fit side by side (the MLP's gate|up alone is 640 KB), so they share an arena (`Program.alias(name,
+other, offset)`): the attention half's buffers, then, once the step's k and v are written out, gate|up. h1 is written
+over x in the input, the MLP's norm over the k cache (both read for the last time by then), and the partial sums, their
+sum, its norm and h2 where the ups were. 1.93 MB of on-chip memory at 16 tokens, o's and the MLP's weights
+double-buffered. Nothing new was needed in the builder: it ran right the first time.
+
+**Device** (relative error against numpy of h2, the step's k and v; the compiler's blob of the same graph; interleaved
+medians):
+
+| tokens | h2, ours | compiler's | k | v | ms, ours | compiler's |
+|---|---|---|---|---|---|---|
+| 1 | 0.00078 | 0.00088 | 0.00110 / 0.00110 | 0.00060 / 0.00060 | 2.480 | 2.430 |
+| 4 | 0.00077 | 0.00061 | 0.00146 / 0.00146 | 0.00044 / 0.00044 | 2.329 | 2.331 |
+| 16 | 0.00092 | 0.00095 | 0.00076 / 0.00076 | 0.00084 / 0.00084 | 2.392 | 2.424 |
+
+A PLaMo 3 decoder layer comes out of our scheduler as one program, at the compiler's accuracy and speed. Still to do for
+a real decode: caches longer than on-chip memory (PLaMo's sliding window is 2048 positions; its rows would be streamed
+in like weights), and the model's actual int4/int8 weights and RoPE tables.
+
+### Caches longer than on-chip memory: PLaMo's 2048-position window (`Program.stream()`, `attn_long_verify.py`)
+
+At C = 2047 the caches are 2 MB each (4 KV heads x 2047 x 128 fp16), as much as all of on-chip memory. The compiler's
+blob of the attention half (S = 1) copies both whole caches in DDR (the Concat with the step's k and v; DMAs of 2 MB) and
+then streams them: 71 DPU tasks, 241 transfers, 1.0 to 1.3 ms against 0.58 ms at 128 positions.
+
+Ours reads every cache row from DDR once, into the weight buffers, as a layer's chunks are loaded:
+
+- The program's input is a head part loaded on chip at the start (x, cos, sin, q x k^T's table, the mask) and the caches
+  after it, left in DDR: k [4, C, 128] and v already transposed, [4, 128, C] (the host appends the step's v as a column).
+- `Program.stream(task, at, src, nbytes, dst, rows)`: a DPU task whose "weights" are bytes of the graph's input, loaded
+  double-buffered into w0 / w1 like a layer's chunk (the same waits: the buffer's task two before, at most 8 barriers
+  below its own). q x k^T of head h streams the head's k rows; its table (host-written) points at the step's k rows, then
+  into the weight buffer. p x v streams the head's v^T rows into rows of S + C (from column S, a strided load); the
+  step's own v goes into columns 0 .. S - 1 by one on-chip transfer of 2-byte pieces (`Program.copy()` with two
+  destination dims, the encoding read off the compiler's own transposing DMAs: num_dim 2, dim and list sizes, list_addr,
+  remote_width_store), placed right before p x v (its buffer is free then; the load writes other columns).
+- Head by head (q x k^T, mask, Softmax, p x v of one head, then the next): one head's scores on chip, and while a head's
+  Softmax runs the next head's k rows load. Faster than all heads' q x k^T first even at one token (0.631 against 0.693
+  ms), at the cost of a SHAVE stage a head.
+
+**Device** (C = 2048 - S; all slots but 7 in use; relative error against numpy; the compiler's blob of the same graph;
+interleaved medians):
+
+| graph | tokens | out, ours | compiler's | ms, ours | compiler's |
+|---|---|---|---|---|---|
+| attention half, heads together | 1 | 0.00950 | 0.00985 | 0.693 | 1.039 |
+| attention half, head by head | 1 | 0.00950 | 0.00985 | 0.631 | 1.002 |
+| attention half, head by head | 4 | 0.00719 | 0.00716 | 0.660 | 0.969 |
+| whole layer, head by head | 1 | 0.01062 | 0.01024 | 2.391 | 2.732 |
+| whole layer, head by head | 4 | 0.00758 | 0.00734 | 2.408 | 2.706 |
+
+(The error grows with C, ours and the compiler's alike: fp16 sums over 2048 positions.) With the cache at PLaMo's window
+a decoder layer of ours is 12 % faster than the compiler's. Sixteen tokens do not fit: one head's scores and their
+Softmax output are 384 KB each, the mask 384 KB more, beside 1 MB of weight buffers (blocks of 4 tokens do).
+
+### PLaMo 3's own weights (`real_layer_verify.py`)
+
+One decode step of a real layer: the reference model (`axera/plamo3_reference.py`, fp32) runs T + 1 = 101 tokens through
+layers 0 .. i; layer i's input row T is the step's x, its post-RoPE keys and values of positions 0 .. 99 the caches (2047
+slots, the rest masked), and its output row T and position T's k and v are what the step must give. The weights are
+per-output-column symmetric int8 with fp16 scales (as `plamo3_onnx._qconst`), the norms' gains with the model's offsets,
+RoPE tables of the layer's kind (layer 7 is a full-attention layer: YaRN frequencies, tables scaled by its attention
+factor). Our program is `attn_long_verify.program(layer=True)`, head by head.
+
+| layer | h2 against the fp32 model, ours | compiler's | against int8 numpy, ours | compiler's | ms, ours | compiler's |
+|---|---|---|---|---|---|---|
+| 0 (window; \|x\| up to 7.5) | 0.00230 | 0.00230 | 0.00014 | 0.00016 | 2.409 | 2.753 |
+| 7 (full; \|x\| up to 93) | 0.00055 | 0.00133 | 0.00051 | 0.00027 | 2.562 | 2.864 |
+
+(The step's k: 0.0032 / 0.0072 against the model, the same for both; against int8 numpy ours 0.0004 / 0.0006.) The int8
+weights make the error against the model, the same for us and the compiler; the device adds a tenth of it or less. Real
+activations stay well inside fp16.
+
+### PLaMo 3 Translate 2B end to end on our programs (`plamo_decode.py`)
+
+`build` makes the 24 decoder layers' programs from the checkpoint (per-column int8, 93 MB each, about a second each
+after the templates); `run` is `../plamo3/plamo3_npu.py`'s run() (prompt, greedy decode, timing, `--check` against the
+fp32 reference) on them, with that export's int8 LM head and embeddings. One token a pass: the step writes the token's
+hidden state, cos and sin into a layer's input, runs it, then writes the token's k row and v column into the caches held
+in that graph's own input (2047 slots, streamed from DDR by the program) and opens the slot in q x k^T's table (its
+record's bias from -inf to 0). Nothing else crosses per token.
+
+"The weather is nice today, so let's go for a walk in the park." -> Japanese, 28 prompt tokens:
+
+| | cache slots | translation | ms per generated token | layer launches a pass |
+|---|---|---|---|---|
+| ours | 2047 | 今日はいい天気だから、公園に散歩に行こうよ。 | 64 | 61 ms |
+| compiler's int8 blobs (`plamo3_npu.py`, m255) | 255 | the same | 67 | 65 ms |
+
+`--check`: the reference's greedy choice is ours at 10 of 10 generated positions; logit error (max abs / max) 0.0086
+first, 0.0105 median, 0.0134 worst. PLaMo 3 runs on programs our scheduler wrote, every layer, at the compiler's
+accuracy, a little faster with eight times the context. (Prompt tokens go one a pass; blocks of 4 would cut the prompt's
+2 s about fourfold. The int4 GPTQ path of plamo3_npu.py, 53 ms/token, halves weight bytes; our layers are int8.)
+
+**Blocks of 4 tokens** (`--rows 4`): a layer program of 4 rows costs about what one of 1 row does (2.41 against 2.39 ms),
+so one set of 4-row blobs serves both: the prompt goes 4 tokens a pass, a generated token is a block with one real row
+(the rest zeros, their outputs dropped). The mask splits in two: cache slots open through q x k^T's table bias as
+before, and causality inside the block is a fixed pattern written once into each graph's input (a padded row sees only
+rows before it, never a real row a later one).
+
+| rows a pass | prompt (28 tokens) | ms per generated token |
+|---|---|---|
+| 1 | 2.01 s | 64 |
+| 4 | 0.61 s | 68 |
+
+The same translation, 10 of 10 tokens the reference's greedy choices. A longer paragraph (107 prompt tokens, 104
+generated, positions to 211): prompt 1.98 s, 66 ms per token, 104 of 104 the reference's choices, logit error median
+0.0089, worst 0.0225.
+
+### int4 weights (`linear_block.Template.int4`, `mlp_verify.linear_template4()`, `plamo_decode.py build --int4`)
+
+The compiler builds an fp16 layer whose weights are DequantizeLinear of an INT4 initializer (per column) as the same one
+1x1 conv task a chunk, with a weight palette: `wt_plt_cfg` 3 and the 16 fp16 values 0, 1 .. 7, -8 .. -1 in the task's
+`pallet*` fields (`wmode` 0 rather than 2); the weights are 4-bit indices into it, two a byte (the first in the low half,
+ONNX's order), after the same 16-byte records (address, scale, bias). A chunk of 128 x 2560 is 166 KB instead of 330 KB.
+Every field our layers move is the same, so `Template` takes such a template unchanged but for the block's size and
+packing; our block of the template's own weights is the template's byte for byte, and RMSNorm + int4 [2560 -> 4096]
+comes out at relative error 0.0005 to 0.0008 (S 1 to 16).
+
+PLaMo 3 with the GPTQ codes of `plamo3_gptq.py --group 0` (per-column int4) in our layers and the int4 LM head of that
+export (`i4h`):
+
+| | cache slots | prompt (28 tokens) | ms per generated token | against the fp32 reference |
+|---|---|---|---|---|
+| ours, int4 | 2047 | 0.40 s (4 a pass) | 39 | 8 of 9; logit error median 0.2327 |
+| compiler's int4 blobs (`plamo3_npu.py`, i4h) | 255 | 0.23 s (16 a pass) | 49 | 8 of 9; median 0.2328 |
+| ours, int8 | 2047 | 0.61 s | 68 | 10 of 10; median 0.0103 |
+
+The same translation (今日はいい天気だから、公園を散歩しよう。), the same logit errors to the fourth digit: the error is
+the int4 codes', the programs add nothing visible. On the long paragraph (107 + 102 tokens): 39 ms per token, 95 of 102
+the reference's choices (int4 GPTQ's own drift), a fluent translation. Our int4 layers decode 20 % faster than the
+compiler's with eight times the context.
+
+### Past 2048 positions: a ring for the window, keys in chunks for full attention (`kv_slots.py`, `long_layer_verify.py`)
+
+What the model does (pfnet's `modeling_plamo.py`): `swa_mask` lets a query at position p see keys p - 2047 .. p on
+the sliding-window layers (key > p - window_size; the cache keeps window_size - 1 = 2047 earlier keys, and RoPE is applied
+after the cache in a local frame, which is the same relative rotation); the full-attention layers (7, 15, 23) see every
+earlier position. `axera/plamo3_reference.py` applied full causal attention to every layer (its docstring called the
+window a no-op up to 2048 tokens, which it is); it now applies the window, attention and MLP a block of 256 rows at a
+time (a few thousand tokens fit in the host's RAM; `reference_logits(first=...)` computes logits only for the rows asked).
+
+**Sliding-window layers: a ring.** The slot of position p is p mod Cn, overwriting the oldest. A pass at positions
+p .. p + S - 1 needs the 2047 positions before p for its first row, so Cn >= 2047: at 4 rows L = 2051 keys, rounded to
+2064 (`window_keys()`; 2060 slots). One row a pass keeps L = 2048 (2047 slots, the window exactly). q x k^T's table bias
+opens the slots of p - 2047 .. p - 1, the same for every row; the mask the program already adds for the block's
+causality (S > 1, in the input) closes, for row r, the r oldest of them (positions before p + r - 2047). Keys need not
+be in order: each was stored after RoPE at its own position. The program is the 2048-key one with L = 2064; the host
+rewrites the bias and the mask's cache columns each pass (a few hundred microseconds for all 21 layers).
+
+**Full-attention layers: keys in chunks** (`attn_long_verify.program(chunk=...)`). They need every position, more keys
+than a weight buffer holds (k of one head at 4096 positions is 1 MB). Head by head: q x k^T `chunk` keys at a time
+(1024: the same task templates at N = 1024), each [R, 1024] output copied into its columns of the head's [R, L] scores
+(rows L apart, `Program.copy` with rows); the block's causality added to chunk 0's scores only (the mask is [R, 1024]);
+Softmax over all L; then for each chunk its columns of Softmax's output gathered packed (`Program.copy` with
+("src", n, stride): rows strided at the source, the encoding blob_sched's split input loads use) and p x v of the
+chunk's v^T rows, the partial sums added up by fp16 DPU adds (`Program.add`). Chunk 0 is the block's S rows and the first
+1024 - S slots, chunk c the next 1024; v is stored chunk by chunk, each chunk's columns packed ([128, n]), so every
+stream is one contiguous read. Slot = position; the maximum context is L - S.
+
+On chip (S = 4): the weight buffers hold a chunk (256 KB) or the largest weight chunk (the MLP's, 412 KB) instead of a
+2048-key head (524 KB); the scores and Softmax's output are [24, L] each; the table 4 x L records. gate|up goes where
+Softmax's output was (after h1), p x v's partial sum where x's norm was.
+
+| keys a pass (full layer, S = 4) | on chip to | |
+|---|---|---|
+| 4096 | 0x1c4800 | the default (the model's initial_context_length, YaRN's original length) |
+| 5120 | 0x1f0000 | fits |
+| 6144 | 0x1fc800 | over MAX_END (0x1fc000) |
+
+Two rules the builder lacked, both met by these programs only (every earlier program byte for byte the same, built with
+the committed modules and compared):
+
+- A barrier-FIFO push goes before a load in one DMA list; a load in the other list signalling a pushed barrier must wait
+  for the load after the push (check_pushes). With tasks without weights between the weighted ones (the scores' copies,
+  the adds), the task two before could be done earlier: such a load now waits for that barrier.
+- The push goes right before its load (an enqueue placed at the same load came between them before).
+
+**Device, one layer** (random weights and caches, `long_layer_verify.py --compiler`; relative error against numpy over
+the keys each row sees; the compiler's blob of the same graph with the caches in slot order and the whole mask as an
+input; interleaved medians):
+
+| layer | positions | keys a row sees | h2, ours | compiler's | ms, ours | compiler's |
+|---|---|---|---|---|---|---|
+| window, ring (2064 keys) | 3000 .. 3003 | 2048 | 0.00721 | 0.00698 | 2.388 | 2.679 |
+| full, 4 chunks of 1024 | 4000 .. 4003 | 4001 .. 4004 | 0.02663 | 0.02663 | 2.729 | 3.480 |
+
+(The window's h2 against numpy without the window, every written slot open: 0.042 off. The full layer's error is the
+compiler's to the fifth digit, ours and theirs 0.0017 apart: with random keys the attention output shrinks as the keys
+grow, and the post-attention RMSNorm scales its fp16 rounding up: 0.0020 at 1000 positions, 0.0075 at 2040, 0.022 at
+3000. With 2048 keys in 2 chunks or 1, 0.0081 / 0.0082, the unchunked program's.)
+
+**Device, PLaMo 3 end to end** (`plamo_decode.py build --rows 4`, int8; `run --check` against the fp32 reference with
+the window):
+
+| prompt | generated (positions) | ms per generated token | the reference's greedy choices | logit error, median / worst |
+|---|---|---|---|---|
+| the weather sentence, 28 tokens | 10 (28 .. 37) | 70 | 10 of 10 | 0.0103 / 0.0139 |
+| the first 21000 characters of the GPL v3, 3308 tokens | 40 (3308 .. 3347) | 73 | 40 of 40 | 0.0141 / 0.0957 |
+| the same, against the reference without the window | | | 8 of 40 | 2.21 / 5.62 |
+
+Before the window, 68 ms per token at 2047 slots (int8); the full layers' 4096 keys and the window's 2064 cost 2 ms. The
+long prompt takes 57.5 s (4 tokens a pass, 17 ms a token); host work besides the layers (the LM head, the slots' bias
+and mask) is 9 ms per generated token. The fp32 reference over 3348 tokens takes 5 minutes and 4 GB on the NPU host.
+The windowed reference and the device agree on all 40 tokens; the reference with every layer full attention agrees on
+8 (its logits 2 to 6 off): the window changes the output, and our programs apply it.

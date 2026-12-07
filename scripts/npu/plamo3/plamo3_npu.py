@@ -236,17 +236,20 @@ class Npu:
         return logits
 
 
-def reference_logits(checkpoint, ids):
-    """Float32 logits of the reference after every prefix of `ids`, one layer's weights in memory at a time."""
+def reference_logits(checkpoint, ids, first=0, window=True):
+    """Float32 logits of the reference after the prefixes of `ids` from `first` tokens on (row 0: after ids[:first + 1]),
+    one layer's weights in memory at a time. `window` False: no sliding window (every layer full attention)."""
     import plamo3_reference as R
 
     model = R.Plamo3Reference.from_checkpoint(checkpoint)
+    if not window:
+        model.window = None
     h = model.w("model.embed_tokens.weight")[np.asarray(ids)].astype(np.float32)
     model._cache.clear()
     for i in range(model.L):
         h = model.layer(i, h)
         model._cache.clear()
-    h = model.rms(h, model.w("model.norm.weight"), 1.0)
+    h = model.rms(h[first:], model.w("model.norm.weight"), 1.0)
     return h @ model.w("lm_head.weight").T
 
 
@@ -280,8 +283,7 @@ def run(checkpoint, out, text, target, max_new, turbo, check):
     del npu  # the reference needs the memory
     if check:
         seq = ids + out_ids
-        ref = reference_logits(checkpoint, seq[:len(ids) + len(all_logits) - 1])
-        ref = ref[len(ids) - 1:]
+        ref = reference_logits(checkpoint, seq[:len(ids) + len(all_logits) - 1], len(ids) - 1)
         agree = sum(int(np.argmax(r)) == o for r, o in zip(ref, out_ids))
         err = [float(np.abs(a - r).max() / np.abs(r).max()) for a, r in zip(all_logits, ref)]
         print("reference: greedy choice equals the NPU's at %d of %d generated positions; logit error (max abs / max) "
