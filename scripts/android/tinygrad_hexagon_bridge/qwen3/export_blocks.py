@@ -8,7 +8,7 @@ next_past_k_{i} / next_past_v_{i}), output hidden_out [rows, H]. The layer matri
 round to nearest) in plamo3_onnx._qconst4_grouped's form, which the tinygrad fork lowers to its HMX int4 GEMM
 (ONNX_Q4_HMX=1). The host keeps the embedding, the final norm and the (tied) LM head.
 
-  export_blocks.py CHECKPOINT_DIR OUT_DIR [--chunk 4] [--rows 32] [--cache-len 256] [--layers 0-27] [--terms 1|2|0] [--qdir GPTQ_DIR] [--weights-dir AWQ_DIR]
+  export_blocks.py CHECKPOINT_DIR OUT_DIR [--chunk 4] [--rows 32] [--cache-len 256] [--layers 0-27] [--terms 1|2|0] [--qdir GPTQ_DIR] [--weights-dir AWQ_DIR] [--fuse-terms]
 """
 
 import argparse
@@ -26,6 +26,7 @@ import llm_reference as R  # noqa: E402
 import plamo3_onnx as P  # noqa: E402
 
 GROUP = 128
+Q4_MAX_K = 10240  # the fork's HMX int4 GEMM (nn/onnx.py _matmul_q4)
 MAX_POS = 4096
 
 
@@ -59,7 +60,20 @@ def dequant_g128(q, s):
 
 
 def layer_body(
-    b, m, c, i, hidden, cos_p, sin_p, past_k, past_v, mask, rows, terms, qdir=None
+    b,
+    m,
+    c,
+    i,
+    hidden,
+    cos_p,
+    sin_p,
+    past_k,
+    past_v,
+    mask,
+    rows,
+    terms,
+    qdir=None,
+    fuse_terms=False,
 ):
     """One Qwen3 decoder layer over `rows` positions; the block's K/V go after the cache. Returns (hidden, k, v)."""
     nh, nkv, hd = m.nh, m.nkv, m.hd
@@ -68,11 +82,14 @@ def layer_body(
 
     def mm(x, name, w):
         """x @ w.T for an HF weight [out, in]: fp32 (terms 0), or a sum of `terms` group-int4 MatMuls, each term
-        quantizing what the earlier ones left (two terms: about int8 accuracy, on the same HMX int4 kernel)."""
+        quantizing what the earlier ones left (two terms: about int8 accuracy, on the same HMX int4 kernel). fuse_terms: one
+        MatMul of [x, x, ...] with the terms' codes stacked along K, the same sum with one output instead of one per term
+        (where the stacked K fits the HMX int4 kernel's 10240: not down_proj, whose output is small anyway)."""
         B = np.ascontiguousarray(w.T, dtype=np.float32)
+        fuse = fuse_terms and terms > 1 and terms * B.shape[0] <= Q4_MAX_K
         if not terms:
             return b.node("MatMul", [x, b.const(name, B)])
-        y = None
+        y, qs, ss = None, [], []
         z = np.load(os.path.join(qdir, f"{i:02d}.npz")) if qdir else None
         for t in range(terms):
             if (
@@ -83,11 +100,24 @@ def layer_body(
             else:
                 q, s = quant_g128(B)
             B = B - dequant_g128(q, s)
+            if fuse:
+                qs.append(q)
+                ss.append(s)
+                continue
             p = b.node(
                 "MatMul",
                 [x, P._qconst4_grouped(b, f"{name}_t{t}" if t else name, q, s)],
             )
             y = p if y is None else b.node("Add", [y, p])
+        if fuse:
+            xs = b.node("Concat", [x] * terms, axis=-1)
+            return b.node(
+                "MatMul",
+                [
+                    xs,
+                    P._qconst4_grouped(b, name, np.concatenate(qs), np.concatenate(ss)),
+                ],
+            )
         return y
 
     rms = lambda x, gain: b.rms(x, b.const(f"l{i}_{gain}", lw[gain]), c["eps"])  # noqa: E731
@@ -135,7 +165,9 @@ def layer_body(
     return out, k, v
 
 
-def build_block(m, layers, out_path, cache_len, rows, terms=1, qdir=None):
+def build_block(
+    m, layers, out_path, cache_len, rows, terms=1, qdir=None, fuse_terms=False
+):
     layers = list(layers)
     b = P._Builder()
     c = P._common(b, m)  # eps 1e-6 and 1/sqrt(hd), as in Qwen3's config
@@ -159,7 +191,20 @@ def build_block(m, layers, out_path, cache_len, rows, terms=1, qdir=None):
         for n in (pk, pv):
             inputs.append(h.make_tensor_value_info(n, T.FLOAT, [nkv, cache_len, hd]))
         hidden, k, v = layer_body(
-            b, m, c, i, hidden, cos_p, sin_p, pk, pv, "attn_mask", rows, terms, qdir
+            b,
+            m,
+            c,
+            i,
+            hidden,
+            cos_p,
+            sin_p,
+            pk,
+            pv,
+            "attn_mask",
+            rows,
+            terms,
+            qdir,
+            fuse_terms,
         )
         for past, new in ((pk, k), (pv, v)):
             kept = b.node("Mul", [past, keep_m])
@@ -214,6 +259,11 @@ def main() -> int:
         "--weights-dir",
         help="per-layer fp32 tensors that replace the checkpoint's (<dir>/<layer>.npz with llm_reference layer keys, e.g. awq.py's)",
     )
+    ap.add_argument(
+        "--fuse-terms",
+        action="store_true",
+        help="one MatMul per matrix: [x, x] times the terms' codes stacked along K (one output instead of one per term)",
+    )
     a = ap.parse_args()
     m = R.Model.load(a.checkpoint, cache_bytes=0)
     if a.weights_dir:
@@ -226,7 +276,14 @@ def main() -> int:
         end = min(start + a.chunk - 1, hi)
         path = os.path.join(a.out, f"chunk_{start:02d}_{end:02d}.onnx")
         build_block(
-            m, range(start, end + 1), path, a.cache_len, a.rows, a.terms, a.qdir
+            m,
+            range(start, end + 1),
+            path,
+            a.cache_len,
+            a.rows,
+            a.terms,
+            a.qdir,
+            a.fuse_terms,
         )
         print(
             "chunk", start, end, path, f"{os.path.getsize(path) >> 20} MB", flush=True

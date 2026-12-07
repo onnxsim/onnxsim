@@ -6,7 +6,7 @@ with the KV caches kept on the DSP. The tinygrad fork's `examples/dsp_graph_onnx
 `HEXAGON_ARCH=v68`) and `onnx-remote-hexagon-worker` runs them. The host keeps the embedding, the final norm and the tied LM head.
 
 ```sh
-export_blocks.py CHECKPOINT blk --chunk 7 --terms 2                     # 4 programs x 7 layers, two int4 terms per matrix
+export_blocks.py CHECKPOINT blk --chunk 7 --terms 2 --fuse-terms      # 4 programs x 7 layers, two int4 terms per matrix
 compile_blocks.sh blk tghx       # needs TINYGRAD_ROOT (onnxsim/tinygrad), HEXAGON_SDK_ROOT, HEXAGON_TOOLCHAIN (.../Tools)
 run_q8b.py CHECKPOINT tghx --prompt "The capital of France is" --max-new 20 --profile
 run_q8b.py CHECKPOINT tghx --eval-text held_out.txt                     # top-1 agreement and perplexity against fp32
@@ -14,7 +14,9 @@ run_q8b.py CHECKPOINT tghx --eval-text held_out.txt                     # top-1 
 
 - `export_blocks.py`: layer matrices are group-wise int4, with 128 input rows per scale (`plamo3_onnx._qconst4_grouped`'s
   form, which the fork lowers to its HMX int4 GEMM with `ONNX_Q4_HMX=1`). `--terms 2` adds a second int4 matrix that quantizes
-  the first one's residual. `--terms 0` keeps fp32 weights. `--qdir` takes precomputed codes from `gptq.py`.
+  the first one's residual. `--fuse-terms` makes the terms one GEMM: `[x, x]` times their codes stacked along K, the same sum
+  with one output instead of two (not `down_proj`: its stacked K, 12288, is over the int4 kernel's 10240). `--terms 0` keeps
+  fp32 weights. `--qdir` takes precomputed codes from `gptq.py`.
 - `gptq.py`: GPTQ codes in the same format, from `../../../axera/plamo3_gptq.gptq_int4_group` on the fp32 reference's
   activations.
 - `run_q8b.py`: greedy decoding with `../plamo3/run_phone_spec.py`'s loop, one chained `run_compiled` request per pass and
@@ -46,7 +48,8 @@ Qwen3-1.7B, 32-row passes, a cache of 256 slots, a 224-token held-out text (fp32
 | int4, one term | 7 x 4 layers | 0.28 / - | 0.246 s | 74.1% | 7.69 |
 | int4, GPTQ (8k calibration tokens) | 7 x 4 | 0.28 / - | 0.246 s | 76.8% | 7.49 |
 | int4, two terms | 7 x 4 | 0.400 / 0.325 | 0.363 s | 97.8% | 4.668 |
-| int4, two terms, threaded int4 GEMM (onnxsim/tinygrad#19) | 4 x 7 | **0.254 / 0.221** | 0.220 s | 97.8% | 4.666 |
+| int4, two terms, threaded int4 GEMM (onnxsim/tinygrad#19) | 4 x 7 | 0.254 / 0.221 | 0.220 s | 97.8% | 4.666 |
+| the same, vector RoPE, fused terms (`--fuse-terms`) | 4 x 7 | **0.237 / 0.191** | 0.195 s | 97.8% | 4.667 |
 
 Single-term attempts on the host's teacher-forced metric, which reproduces the device numbers above. Only the two-term
 weights come close to fp32:
@@ -74,6 +77,11 @@ Where the time went, and what changed it:
   GEMMs reach 9-11 GB/s of codes (32x6144x2048: 905 -> 564 us).
 - RoPE and the q/k norm run on `[rows, heads, hd]`, before the transpose to heads. After the transpose, the q kernel compiled
   to scalar code (994 -> 373 us per layer).
+- The q RoPE was scalar code even on `[rows, heads, hd]` (350 us per layer). The rotate-half's `Concat` masks its two halves,
+  and the fork upcast them as lanes i and i + 64 of one vector, with the rows as 8 KB-strided gathers for the rest. With
+  `HVX_EW_DROP_MASKED=1` (in `compile_blocks.sh`) the halves stay a loop and each is one whole-vector select: 6 us per layer.
+- Fused terms (`--fuse-terms`) make the int4 GEMMs 5.1 -> 4.5 ms per layer: a K of 4096 streams the weights at 12 GB/s where
+  2048 got 10. The SwiGLU kernel reads half as much but stays at about 240 us: its fp32 exp and reciprocal are the cost.
 - Each program run costs about 3 ms of fixed time: the FastRPC call, the graph thread, and acquiring VTCM and the HMX. Going
   from 7 programs of 4 layers to 4 programs of 7 layers saves about 20 ms per pass. Each 7-layer program is 379 MB, under the
   512 MB wire cap.
