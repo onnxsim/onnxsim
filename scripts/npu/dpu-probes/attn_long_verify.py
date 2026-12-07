@@ -13,6 +13,11 @@ else is attn_layer_verify.attention()'s. With `per_head`, q x k^T, the mask, Sof
 
 With `layer`, the whole decoder layer (layer_verify.mlp() after the attention half).
 
+With `chunk` (PLaMo 3's full-attention layers past 2048 positions: more keys than a weight buffer holds) q x k^T and
+p x v go `chunk` keys at a time: each chunk's scores copied into their columns of the head's [R, L] scores, Softmax over
+all L, then each chunk's columns of its output gathered packed (an on-chip transfer with a source stride) for p x v,
+whose partial sums are added up (kv_slots.Keys: which slots a chunk streams; v is stored chunk by chunk).
+
 Usage: NPU_COMPILER_SRC=... python attn_long_verify.py [S:L[h][l] ...]   (h: head by head, l: the whole layer; the NPU driver
        only; ../zenpu.py)
 """
@@ -23,6 +28,7 @@ import tempfile
 import attn_layer_verify as A
 import attn_verify as AV
 import chain_decode as C
+import kv_slots as KS
 import layer_program as LP
 import layer_verify as LV
 import mlp_verify as MLP
@@ -34,12 +40,13 @@ H, NH, NKV, G, HD = A.H, A.NH, A.NKV, A.G, A.HD
 E = 2
 
 
-def layout(S, Cn):
-    """Offsets of our input's parts, the size of its head part (loaded on chip) and its whole size."""
+def layout(S, Cn, chunk=None):
+    """Offsets of our input's parts, the size of its head part (loaded on chip) and its whole size. With `chunk` the
+    mask covers the first chunk's keys only (the block's own rows are in it)."""
     L = S + Cn
     at, offs = 0, {}
     parts = [("x", S * H * E), ("cos", S * HD * E), ("sin", S * HD * E), ("tk", NKV * L * 16)]
-    parts += [("mask", G * S * L * E)] if S > 1 else []
+    parts += [("mask", G * S * (chunk or L) * E)] if S > 1 else []
     for name, size in parts + [("kc", NKV * Cn * HD * E), ("vtc", NKV * HD * Cn * E)]:
         if name == "kc":
             head = at
@@ -48,33 +55,49 @@ def layout(S, Cn):
     return offs, head, at
 
 
-def shaped(work, kern, S, L):
-    R = G * S
+def shaped(work, kern, S, L, chunk=None):
+    """The kernels and templates of S rows and L keys a pass; with `chunk`, the products of `chunk` keys at a time, the
+    mask's add of one chunk and the add of p x v's partial sums ("acc")."""
+    R, Lc = G * S, chunk or L
     kern["rope"] = A.rope_kernel(work, S)
-    kern["qk"], kern["pv"] = AV.product_template(work, R, HD, L), AV.product_template(work, R, L, HD)
-    for name, (K, N_) in (("qk", (HD, L)), ("pv", (L, HD))):
+    kern["qk"], kern["pv"] = AV.product_template(work, R, HD, Lc), AV.product_template(work, R, Lc, HD)
+    for name, (K, N_) in (("qk", (HD, Lc)), ("pv", (Lc, HD))):
         if (kern[name].R, kern[name].K, kern[name].N) != (R, K, N_):
             raise ValueError("the compiler's %s is not one task of [%d, %d] x [%d, %d] a head" % (name, R, K, K, N_))
     if S > 1:
-        kern["mask"] = A.add_template(work, R, L)
+        kern["mask"] = A.add_template(work, R, Lc)
+    if chunk:
+        kern["acc"] = A.add_template(work, R, HD)
     kern["add"] = MLP.add_task(work, S)
 
 
-def program(skeleton, S, Cn, w, k, per_head=False, layer=False):
+def program(skeleton, S, Cn, w, k, per_head=False, layer=False, chunk=None):
     """Our program (with `layer`, the whole decoder layer: the MLP half after it), the host's maker of q x k^T's table
-    and the end of on-chip memory used."""
+    and the end of on-chip memory used. With `chunk` (head by head only) the L = S + Cn keys go `chunk` at a time
+    (chunked_core()): for caches longer than a weight buffer holds, PLaMo 3's full-attention layers."""
     e, L, R = E, S + Cn, G * S
-    offs, head, size = layout(S, Cn)
+    offs, head, size = layout(S, Cn, chunk)
     p = LP.Program(skeleton, layouts)
     p.buffer("in", head, "input")
     for name in ("g_pre", "g_post", "g_q", "g_k"):
         p.buffer(name, len(w[name]) * e, "constant", w[name])
-    p.weights(max(NR.weight_bytes(H, HD, 1), NR.weight_bytes(NH * HD, 128, 1), HD * L * e))
+    if chunk:  # the weight buffers hold a chunk's k or v^T rows, or the layers' largest chunk of weights
+        if not per_head:
+            raise ValueError("chunks of keys go head by head")
+        named = ("qkv", "o", "gu", "dh") if layer else ("qkv", "o")
+        p.weights(max([LV.LB.Template(k[name], layouts).wbytes for name in named] + [HD * chunk * e]))
+    else:
+        p.weights(max(NR.weight_bytes(H, HD, 1), NR.weight_bytes(NH * HD, 128, 1), HD * L * e))
     rows = R if per_head else NKV * R  # the scores' rows on chip at a time
     for name, nbytes in (("xn", S * H * e), ("q", NH * S * HD * e), ("kn", NKV * S * HD * e), ("vn", NKV * S * HD * e),
                          ("qn", NH * S * HD * e), ("kn2", NKV * S * HD * e), ("kr", NKV * S * HD * e), ("s", rows * L * e),
                          ("pr", rows * L * e)):
         p.buffer(name, nbytes)
+    if chunk:  # a chunk's scores (then a chunk of Softmax's output, packed); p x v's partial sum where x's norm was
+        p.buffer("sc", R * chunk * e)
+        if R * HD > S * H:
+            raise ValueError("p x v's partial sum does not fit where x's norm was")
+        p.alias("ot", "xn")
     # o where q's norm was (RoPE has read it), o's input where q was (every q x k^T has read it), o's output where x's
     # norm was, the last norm's where the scores were, h1 where Softmax's output was
     for name, other in (("o", "qn"), ("oc", "q"), ("op", "xn"), ("on", "s"), ("h1", "pr")):
@@ -84,7 +107,11 @@ def program(skeleton, S, Cn, w, k, per_head=False, layer=False):
             raise ValueError("the MLP's sums do not fit where the scores were")
         for name in ("g_mpre", "g_mpost"):
             p.buffer(name, len(w[name]) * e, "constant", w[name])
-        p.buffer("gu", 2 * S * LV.F * e)
+        gu = 2 * S * LV.F * e
+        if chunk and S * H * e + gu <= rows * L * e:  # long scores: gate|up where Softmax's output was, after h1
+            p.alias("gu", "pr", -(-S * H * e // 0x800) * 0x800)
+        else:
+            p.buffer("gu", gu)
         p.alias("xn2", "xn")
         for i, name in enumerate(("p0", "p1", "sm", "mn")):
             p.alias(name, "s", i * S * H * e)
@@ -105,8 +132,41 @@ def program(skeleton, S, Cn, w, k, per_head=False, layer=False):
         p.shave([(k["softmax"], u, [(name, r0 * L * e, (L, n), None) for name in ("s", "pr")], ST.softmax_scalars(L, n))
                  for u, r0, n in A.tiles(n_rows)])
 
+    keys = KS.Keys(S, L, chunk, HD)
+
+    def chunked_core(p):
+        """Head by head: q x k^T a chunk at a time into "sc", each chunk's scores copied into their columns of "s" (rows
+        L apart; the block's causality added to chunk 0's); Softmax over all L; then p x v a chunk at a time: the
+        chunk's columns of Softmax's output gathered packed into "sc", the chunk's v^T rows streamed, the partial sums
+        added up in "o"."""
+        nc = keys.nc
+        for hh in range(NKV):
+            for c in range(nc):
+                first, n = keys.chunk_slots(c)
+                bufs["k", hh, c] = p.stream(k["qk"], (("q", hh * R * HD * e), ("in", offs["tk"] + (hh * L + c * chunk) * 16), "sc"),
+                                            offs["kc"] + (hh * Cn + first) * HD * e, n * HD * e)
+                if c == 0 and S > 1:
+                    p.add(k["mask"], "sc", ("in", offs["mask"]), "sc")
+                p.copy([("sc", ("s", c * chunk * e), R * chunk * e, (R, L * e))])
+            softmax(R)
+            for c in range(nc):
+                first, n = keys.chunk_slots(c)
+                buf = p.turn()
+                moves = [(("pr", c * chunk * e), "sc", R * chunk * e, ("src", R, L * e))]
+                if c == 0:  # the step's v, transposed, into the first S columns of the rows p x v reads
+                    moves.append((("vn", hh * S * HD * e), (buf, 0), S * HD * e, ((HD, chunk * e), (S, e))))
+                p.copy(moves)
+                out = ("o", hh * R * HD * e) if c == 0 else "ot"
+                bufs["v", hh, c] = p.stream(k["pv"], ("sc", ("tp", (hh * nc + c) * HD * 16), out),
+                                            offs["vtc"] + (hh * HD * Cn + HD * first) * e, HD * n * e, S * e if c == 0 else 0,
+                                            (HD, chunk * e))
+                if c:
+                    p.add(k["acc"], ("o", hh * R * HD * e), "ot", ("o", hh * R * HD * e))
+
     def core(p):
-        if per_head:
+        if chunk:
+            chunked_core(p)
+        elif per_head:
             for hh in range(NKV):
                 qk(hh, 0)
                 if S > 1:
@@ -127,16 +187,27 @@ def program(skeleton, S, Cn, w, k, per_head=False, layer=False):
     if layer:
         LV.mlp(p, S, k, ("h1", 0))
     places = p.sp.places
-    tp = LP.TableTask.table([places[bufs["v", hh]] + d * L * e for hh in range(NKV) for d in range(HD)])
+    if chunk:
+        tp = LP.TableTask.table([places[bufs["v", hh, c]] + d * chunk * e for hh in range(NKV) for c in range(keys.nc)
+                                 for d in range(HD)])
+    else:
+        tp = LP.TableTask.table([places[bufs["v", hh]] + d * L * e for hh in range(NKV) for d in range(HD)])
     p.buffer("tp", len(tp), "constant", tp)
     p.store("h2" if layer else "h1", 0, S * H * e)
     p.store("kr", S * H * e, NKV * S * HD * e)
     p.store("vn", S * H * e + NKV * S * HD * e, NKV * S * HD * e)
     blob = p.build(S, (S, size // (S * e)), (S, H + 2 * NKV * HD))
 
+    def row(hh, j):  # the on-chip address of key j of KV head hh
+        if j < S:
+            return places["kr"] + (hh * S + j) * HD * e
+        if not chunk:
+            return places[bufs["k", hh]] + (j - S) * HD * e
+        c = j // chunk
+        return places[bufs["k", hh, c]] + (j - c * chunk - (S if c == 0 else 0)) * HD * e
+
     def tk_table(bias):
-        return LP.TableTask.table([places["kr"] + (hh * S + j) * HD * e if j < S else places[bufs["k", hh]] + (j - S) * HD * e
-                                   for hh in range(NKV) for j in range(L)], 1 / np.sqrt(HD), np.tile(bias, NKV))
+        return LP.TableTask.table([row(hh, j) for hh in range(NKV) for j in range(L)], 1 / np.sqrt(HD), np.tile(bias, NKV))
     return blob, tk_table, p.sp.at
 
 

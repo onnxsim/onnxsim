@@ -1,20 +1,25 @@
 """PLaMo 3 Translate 2B decoding with every decoder layer a program of ours (attn_long_verify.program(layer=True): a
 block of --rows tokens a pass (4: the prompt 4 tokens a pass, a generated token a block of one real row; a pass costs
-the same as one of 1 row), the 2048-slot caches in each layer graph's own input, streamed from DDR head by head), the LM head and the
-embeddings from an export of ../plamo3/plamo3_npu.py (its head.blob and embed.npy).
+the same as one of 1 row), the caches in each layer graph's own input, streamed from DDR head by head), the LM head and
+the embeddings from an export of ../plamo3/plamo3_npu.py (its head.blob and embed.npy).
 
   build: the 24 layer blobs from the checkpoint (per-output-column int8 weights, as real_layer_verify.py), into OUT.
   run:   ../plamo3/plamo3_npu.py's run() (prompt, greedy decoding, timing, --check against the fp32 reference) on them.
 
-Each pass writes the token's hidden state into the first layer's input and cos and sin of its position into every
-layer's, runs the 24 layers as one submit (one command list, each layer's output hidden state copied into the next one's
-input on the device; --no-chain: a submit a layer, the host passing it on), then writes each layer's k row and v column
-(v^T is the cache's layout) into the caches there and opens the slot in q x k^T's table (the bias of its record goes
-from -inf to 0): nothing else crosses per token.
+The two kinds of layer (kv_slots.py): sliding-window layers attend over kv_slots.window_keys(rows) keys a pass (2064 at
+4 rows: 2060 slots, a ring holding the 2047 positions the window needs before a pass, and more), so they decode without
+end; full-attention layers (every 8th) over --context keys a pass in chunks of --chunk, slot = position: the maximum
+context is --context - rows positions (4092 at the default 4096; 5120 is the most that fits on chip at 4 rows).
 
-Usage: NPU_COMPILER_SRC=... python plamo_decode.py build CHECKPOINT OUT [--rows 4] [--int4 QDIR]
-       NPU_COMPILER_SRC=... TOKENIZER_PYTHON=... python plamo_decode.py run CHECKPOINT OUT HEAD_DIR [--text ...] [--check]
-           [--turbo] [--no-chain]
+Each pass writes the token's hidden state, cos and sin of its position into the layers' inputs and the slots' q x k^T
+table bias (and, for the window at 4 rows, the mask closing each row's oldest slots), runs the 24 layers as one submit (one
+command list, each layer's output hidden state copied into the next one's input on the device; --no-chain: a submit a
+layer, the host passing it on), then writes each layer's k row and v column (v^T is the cache's layout) into its slot:
+nothing else crosses per token.
+
+Usage: NPU_COMPILER_SRC=... python plamo_decode.py build CHECKPOINT OUT [--rows 4] [--int4 QDIR] [--context 4096]
+       NPU_COMPILER_SRC=... TOKENIZER_PYTHON=... python plamo_decode.py run CHECKPOINT OUT HEAD_DIR [--text ... |
+           --text-file F] [--check] [--turbo] [--no-chain]
 """
 import argparse
 import json
@@ -26,6 +31,7 @@ import time
 import attn_layer_verify as A
 import attn_long_verify as AL
 import chain_decode as C
+import kv_slots as KS
 import layer_verify as LV
 import numpy as np
 import real_layer_verify as RL
@@ -36,7 +42,8 @@ import plamo3_npu as P  # noqa: E402
 import plamo3_reference as R  # noqa: E402  (on the path through plamo3_npu)
 
 H, NKV, HD = A.H, A.NKV, A.HD
-L = RL.L
+L = RL.L  # keys a pass of every layer in builds before the window
+CONTEXT, CHUNK = 4096, 1024  # keys a pass of the full-attention layers (the maximum context, less the block) and a chunk
 
 
 def int4_chunks():
@@ -47,19 +54,28 @@ def int4_chunks():
             "dh": (Hd, LB.chunk(Hd, H, int4=True))}
 
 
-def build(checkpoint, out, S, int4=None):
+def kinds(S, context, chunk):
+    """{full: (L, chunk)}: the keys a pass of each kind of layer attends over, and the chunk its products take."""
+    return {False: (KS.window_keys(S), None), True: (context, chunk)}
+
+
+def build(checkpoint, out, S, int4=None, context=CONTEXT, chunk=CHUNK):
     """`int4`: a directory of GPTQ codes (plamo3_gptq.py --group 0: NN.npz of qkv, o, gu, d codes [N, K] in -8 .. 7 and
-    per-column scales), for int4 layers (palette tasks); else per-column int8 from the checkpoint."""
-    Cn = L - S
+    per-column scales), for int4 layers (palette tasks); else per-column int8 from the checkpoint. Sliding-window layers
+    attend over KS.window_keys(S) keys a pass (a ring of slots), full-attention layers over `context` keys in chunks of
+    `chunk` (positions up to context - S)."""
     os.makedirs(out, exist_ok=True)
     work = tempfile.mkdtemp(prefix="plamo_decode_")
     rng = np.random.default_rng(0)
     skeleton, _, kern = A.setup(work, rng)
     LV.mlp_setup(work, rng, {}, kern)
-    AL.shaped(work, kern, S, L)
     if int4:
         for name, (Kin, c) in int4_chunks().items():
             kern[name] = LV.MLP.linear_template4(work, 4, Kin, c, rng)
+    kern_of = {}
+    for full, (Lk, ck) in kinds(S, context, chunk).items():
+        kern_of[full] = dict(kern)
+        AL.shaped(work, kern_of[full], S, Lk, ck)
     model = R.Plamo3Reference.from_checkpoint(checkpoint)
     q = lambda W, s: {"weights": W.T.reshape(W.shape[1], W.shape[0], 1, 1).copy(), "w_scale": s.astype(np.float32), "bias": None}  # noqa: E731
     Fh = LV.F // 2
@@ -68,6 +84,9 @@ def build(checkpoint, out, S, int4=None):
         if os.path.exists(path):
             continue
         t = time.time()
+        full = (i + 1) % model.pattern == 0
+        Lk, ck = kinds(S, context, chunk)[full]
+        kern = kern_of[full]
         if int4:
             w = RL.gains(model, i)
             z = np.load(os.path.join(int4, "%02d.npz" % i))
@@ -80,56 +99,69 @@ def build(checkpoint, out, S, int4=None):
             kern.update(q_qkv=q(w["Wqkv"], w["sqkv"]), q_o=q(w["Wo"], w["so"]), q_gu=q(w["Wgu"], w["sgu"]),
                         q_d0=q(w["Wd"][:Fh], w["sd"]), q_d1=q(w["Wd"][Fh:], w["sd"]))
         model._cache.clear()
-        blob, tk_table, _ = AL.program(skeleton, S, Cn, w, kern, per_head=True, layer=True)
-        bias = np.full(L, -np.inf, np.float32)
+        blob, tk_table, end = AL.program(skeleton, S, Lk - S, w, kern, per_head=True, layer=True, chunk=ck)
+        bias = np.full(Lk, -np.inf, np.float32)
         bias[:S] = 0  # the block's own rows (the mask orders them); cache slots open as they fill
         with open(path + ".part", "wb") as f:
             f.write(blob)
         os.replace(path + ".part", path)
         with open(os.path.join(out, "table%02d.bin" % i), "wb") as f:
             f.write(tk_table(bias))
-        print("layer %d built in %.0f s, %.0f MB" % (i, time.time() - t, len(blob) / 2**20), flush=True)
-    offs, head, size = AL.layout(S, Cn)
-    json.dump({"layers": model.L, "pattern": model.pattern, "offs": offs, "size": size, "rows": S}, open(os.path.join(out, "ours.json"), "w"))
+        print("layer %d (%s, %d keys a pass) built in %.0f s, %.0f MB, on chip to 0x%x" % (
+            i, "full" if full else "window", Lk, time.time() - t, len(blob) / 2**20, end), flush=True)
+    meta = {"layers": model.L, "pattern": model.pattern, "rows": S, "window": KS.WINDOW, "kinds": {}}
+    for full, (Lk, ck) in kinds(S, context, chunk).items():
+        offs, head, size = AL.layout(S, Lk - S, ck)
+        meta["kinds"]["full" if full else "window"] = {"L": Lk, "chunk": ck, "offs": offs, "size": size}
+    json.dump(meta, open(os.path.join(out, "ours.json"), "w"))
 
 
 class Ours:
-    """plamo3_npu.Npu's interface (feed(), meta, layer_s) on our layer programs."""
+    """plamo3_npu.Npu's interface (feed(), meta, layer_s) on our layer programs. Each kind of layer (sliding window,
+    full attention) has its keys (kv_slots.Keys) and its slots (kv_slots.Slots: a ring for the window); every pass
+    writes the slots' table bias (and, S > 1, the window's per-row mask) into each layer's input before it runs. With
+    `chain`, a pass is one submit: the layers in one command list, each layer's h2 copied into the next one's x on the
+    device (zenpu.Sequence); the host writes the caches after the pass."""
 
     def __init__(self, out, head_dir, checkpoint, turbo=False, chain=True):
         import zenpu
 
         meta = json.load(open(os.path.join(out, "ours.json")))
         self.S = S = meta.get("rows", 1)
-        self.Cn = Cn = L - S
-        self.meta = {"rows": S, "cache_len": Cn, "layers": meta["layers"]}
-        self.offs, self.pattern = meta["offs"], meta["pattern"]
+        self.pattern = meta["pattern"]
+        # a build before the window: every layer one program of L keys, slot = position
+        kinds = meta.get("kinds") or {"full": {"L": L, "chunk": None, "offs": meta["offs"]}}
+        self.kind = {}  # full -> (Keys, Slots, offs)
+        for name, kd in kinds.items():
+            keys = KS.Keys(S, kd["L"], kd["chunk"], HD)
+            self.kind[name == "full"] = (keys, KS.Slots(S, keys.Cn, meta["window"] if name == "window" else None), kd["offs"])
+        self.kind.setdefault(False, self.kind[True])
+        self.meta = {"rows": S, "cache_len": self.kind[True][1].Cn, "layers": meta["layers"]}
         dev = zenpu.Device(turbo=turbo)
         self.layers, self.raw, self.y = [], [], []
         for i in range(meta["layers"]):
+            keys, _, offs = self.kind[self.full(i)]
             with open(os.path.join(out, "ours%02d.blob" % i), "rb") as f:
                 g = dev.graph(f.read())
             raw = next(iter(g.inputs.values())).reshape(-1).view(np.uint8)
             raw[...] = 0
             table = open(os.path.join(out, "table%02d.bin" % i), "rb").read()
-            raw[self.offs["tk"]:self.offs["tk"] + len(table)] = np.frombuffer(table, np.uint8)
+            raw[offs["tk"]:offs["tk"] + len(table)] = np.frombuffer(table, np.uint8)
             if S > 1:  # causality inside the block, for every step (a padded row sees only itself and rows before it)
-                mask = np.zeros((S, L), np.float16)
-                mask[:, :S][np.triu(np.ones((S, S), bool), 1)] = -65504
+                mask = np.zeros((S, keys.chunk), np.float16)
+                mask[:, :S][np.triu(np.ones((S, S), bool), 1)] = KS.FP16_MASK
                 b = np.tile(mask, (A.G, 1)).view(np.uint8).reshape(-1)
-                raw[self.offs["mask"]:self.offs["mask"] + len(b)] = b
+                raw[offs["mask"]:offs["mask"] + len(b)] = b
             self.layers.append(g)
             self.raw.append(raw)
             self.y.append(next(iter(g.outputs.values())).reshape(-1))
-        # with `chain`, a pass is one submit: the 24 layers in one command list, each layer's h2 copied into the next
-        # one's x on the device (zenpu.Sequence); the host writes the caches after the pass
         self.seq = None
         if chain:
             self.seq = zenpu.Sequence(dev)
             for i, g in enumerate(self.layers):
                 self.seq.execute(g)
                 if i + 1 < len(self.layers):
-                    self.seq.copy(self.raw[i + 1][self.offs["x"]:self.offs["x"] + S * H * 2], self.y[i][:S * H].view(np.uint8))
+                    self.seq.copy(self.part(i + 1, "x", S * H, np.float16).view(np.uint8), self.y[i][:S * H].view(np.uint8))
             self.seq.close()
         with open(os.path.join(head_dir, "head.blob"), "rb") as f:
             self.head = dev.graph(f.read())
@@ -139,17 +171,23 @@ class Ours:
         self.pos = 0
         self.layer_s = np.zeros(len(self.layers))
 
-    def put(self, i, name, arr, at=0):
-        b = np.ascontiguousarray(arr).view(np.uint8).reshape(-1)
-        self.raw[i][self.offs[name] + at:self.offs[name] + at + len(b)] = b
+    def full(self, i):
+        return (i + 1) % self.pattern == 0
+
+    def part(self, i, name, count, dtype):
+        """Part `name` of layer i's input, `count` elements of `dtype`."""
+        offs = self.kind[self.full(i)][2]
+        return self.raw[i][offs[name]:offs[name] + count * np.dtype(dtype).itemsize].view(dtype)
 
     def feed(self, tokens, logits_rows):
         """Up to `rows` tokens in one pass (the rest of the block padded with zeros); the logits after each of
         `logits_rows`."""
-        S, Cn, n = self.S, self.Cn, len(tokens)
-        if not 0 < n <= S or self.pos + n > Cn:
-            raise ValueError("%d tokens at position %d: a pass holds %d, the cache %d" % (n, self.pos, S, Cn))
-        pos, e = self.pos, 2
+        S, n, pos = self.S, len(tokens), self.pos
+        if not 0 < n <= S:
+            raise ValueError("%d tokens: a pass holds %d" % (n, S))
+        state = {}
+        for full, (_, sl, _) in self.kind.items():  # a full-attention layer refuses positions past its slots
+            state[full] = (sl.slots(pos, n), sl.bias(pos), sl.row_mask(pos))
         x = np.zeros((S, H), np.float16)
         x[:n] = np.asarray(self.embed[np.asarray(tokens)], np.float32)
         tables = {}
@@ -157,18 +195,25 @@ class Ours:
         for full, (inv, conc) in self.rope.items():
             ang = np.concatenate([at * inv, at * inv], -1)
             tables[full] = ((np.cos(ang) * conc).astype(np.float16), (np.sin(ang) * conc).astype(np.float16))
-        for i, g in enumerate(self.layers):
-            cos, sin = tables[(i + 1) % self.pattern == 0]
-            self.put(i, "cos", cos)
-            self.put(i, "sin", sin)
+        for i in range(len(self.layers)):  # every layer's position inputs before the pass (a chained pass runs them all)
+            full = self.full(i)
+            keys = self.kind[full][0]
+            _, bias, row_mask = state[full]
+            for name, arr in zip(("cos", "sin"), tables[full]):
+                self.part(i, name, arr.size, np.float16)[...] = arr.reshape(-1)
+            self.part(i, "tk", NKV * keys.L * 4, np.float32).reshape(NKV, keys.L, 4)[:, S:, 3] = bias  # slots open this pass
+            if row_mask is not None and S > 1:  # rows that see fewer slots than the first (a window's oldest)
+                self.part(i, "mask", A.G * S * keys.L, np.float16).reshape(A.G, S, keys.L)[:, :, S:] = row_mask
         if self.seq:
-            self.put(0, "x", x)
+            self.part(0, "x", x.size, np.float16)[...] = x.reshape(-1)
             t = time.perf_counter()
             self.seq.run()
             self.layer_s[0] += time.perf_counter() - t
         for i, g in enumerate(self.layers):
+            keys = self.kind[self.full(i)][0]
+            slots = state[self.full(i)][0]
             if not self.seq:
-                self.put(i, "x", x)
+                self.part(i, "x", x.size, np.float16)[...] = x.reshape(-1)
                 t = time.perf_counter()
                 g.run()
                 self.layer_s[i] += time.perf_counter() - t
@@ -176,12 +221,11 @@ class Ours:
             x = y[:S * H].reshape(S, H).copy()
             k = y[S * H:S * H + NKV * S * HD].reshape(NKV, S, HD)
             v = y[S * H + NKV * S * HD:S * H + 2 * NKV * S * HD].reshape(NKV, S, HD)
-            kc = self.raw[i][self.offs["kc"]:self.offs["kc"] + NKV * Cn * HD * e].view(np.float16).reshape(NKV, Cn, HD)
-            vtc = self.raw[i][self.offs["vtc"]:self.offs["vtc"] + NKV * HD * Cn * e].view(np.float16).reshape(NKV, HD, Cn)
-            kc[:, pos:pos + n] = k[:, :n]
-            vtc[:, :, pos:pos + n] = v[:, :n].transpose(0, 2, 1)
-            tk = self.raw[i][self.offs["tk"]:self.offs["tk"] + NKV * L * 16].view(np.float32).reshape(NKV, L, 4)
-            tk[:, S + pos:S + pos + n, 3] = 0.0  # the slots' bias: open
+            self.part(i, "kc", NKV * keys.Cn * HD, np.float16).reshape(NKV, keys.Cn, HD)[:, slots] = k[:, :n]
+            vtc = self.part(i, "vtc", NKV * HD * keys.Cn, np.float16).reshape(NKV, HD * keys.Cn)
+            vtc[:, keys.v_offsets(slots)] = v[:, :n].transpose(0, 2, 1)
+        for sl in {id(sl): sl for _, sl, _ in self.kind.values()}.values():
+            sl.write(pos, n)
         self.pos += n
         logits = []
         for r in logits_rows:
@@ -205,10 +249,15 @@ def main():
     ap.add_argument("--int4", help="build: a directory of GPTQ codes (int4 layers)")
     ap.add_argument("--turbo", action="store_true", help="run: the driver's turbo mode (NPU_TURBO)")
     ap.add_argument("--no-chain", action="store_true", help="run: one submit a layer, the host passing h2 on")
+    ap.add_argument("--context", type=int, default=CONTEXT, help="build: keys a pass of the full-attention layers")
+    ap.add_argument("--chunk", type=int, default=CHUNK, help="build: keys a chunk of the full-attention layers")
+    ap.add_argument("--text-file", help="run: the text to translate, from a file")
     a = ap.parse_args()
     if a.what == "build":
-        build(a.checkpoint, a.out, a.rows, a.int4)
+        build(a.checkpoint, a.out, a.rows, a.int4, a.context, a.chunk)
         return
+    if a.text_file:
+        a.text = open(a.text_file, encoding="utf-8").read().strip()
     P.Npu = lambda out, turbo: Ours(out, a.head_dir, a.checkpoint, turbo, not a.no_chain)  # plamo3_npu.run() on our programs
     P.run(a.checkpoint, a.out, a.text, a.target, a.max_new, a.turbo, a.check)
 

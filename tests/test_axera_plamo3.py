@@ -94,6 +94,31 @@ def test_reference_is_causal(model):
         )
 
 
+def test_sliding_window_matches_cropped_context(monkeypatch):
+    """A sliding layer's row t sees keys t - window + 1 .. t only: the same as the layer run over
+    those `window` tokens alone (as the model's cropped cache does; RoPE is relative). Full layers
+    see everything; the row blocks change nothing."""
+    cfg = dict(CFG, window_size=3)
+    small = R.Plamo3Reference(cfg, R.DictWeights(_weights()))
+    h = small.w("model.embed_tokens.weight")[np.asarray(IDS)].astype(np.float32)
+    out = small.layer(0, h)  # layer 0: sliding (pattern 2)
+    for t in range(len(IDS)):
+        crop = small.layer(0, h[max(0, t - 2) : t + 1])[-1]
+        np.testing.assert_allclose(out[t], crop, rtol=1e-4, atol=1e-4)
+    # without the window, rows past it differ
+    small.window = None
+    assert np.abs(small.layer(0, h)[3:] - out[3:]).max() > 1e-3
+    small.window = 3
+    np.testing.assert_allclose(
+        small.layer(1, h),
+        R.Plamo3Reference(CFG, small.src).layer(1, h),
+        rtol=1e-6,
+        atol=1e-6,
+    )
+    monkeypatch.setattr(R, "BLOCK", 3)
+    np.testing.assert_allclose(small.layer(0, h), out, rtol=1e-5, atol=1e-5)
+
+
 def test_decode_graph_matches_reference(model, tmp_path):
     path = O.build_decode(
         model, str(tmp_path / "decode.onnx"), max_pos=64, external=False
