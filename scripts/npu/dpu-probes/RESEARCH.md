@@ -1620,3 +1620,24 @@ factor). Our program is `attn_long_verify.program(layer=True)`, head by head.
 (The step's k: 0.0032 / 0.0072 against the model, the same for both; against int8 numpy ours 0.0004 / 0.0006.) The int8
 weights make the error against the model, the same for us and the compiler; the device adds a tenth of it or less. Real
 activations stay well inside fp16.
+
+### PLaMo 3 Translate 2B end to end on our programs (`plamo_decode.py`)
+
+`build` makes the 24 decoder layers' programs from the checkpoint (per-column int8, 93 MB each, about a second each
+after the templates); `run` is `../plamo3/plamo3_npu.py`'s run() (prompt, greedy decode, timing, `--check` against the
+fp32 reference) on them, with that export's int8 LM head and embeddings. One token a pass: the step writes the token's
+hidden state, cos and sin into a layer's input, runs it, then writes the token's k row and v column into the caches held
+in that graph's own input (2047 slots, streamed from DDR by the program) and opens the slot in q x k^T's table (its
+record's bias from -inf to 0). Nothing else crosses per token.
+
+"The weather is nice today, so let's go for a walk in the park." -> Japanese, 28 prompt tokens:
+
+| | cache slots | translation | ms per generated token | layer launches a pass |
+|---|---|---|---|---|
+| ours | 2047 | 今日はいい天気だから、公園に散歩に行こうよ。 | 64 | 61 ms |
+| compiler's int8 blobs (`plamo3_npu.py`, m255) | 255 | the same | 67 | 65 ms |
+
+`--check`: the reference's greedy choice is ours at 10 of 10 generated positions; logit error (max abs / max) 0.0086
+first, 0.0105 median, 0.0134 worst. PLaMo 3 runs on programs our scheduler wrote, every layer, at the compiler's
+accuracy, a little faster with eight times the context. (Prompt tokens go one a pass; blocks of 4 would cut the prompt's
+2 s about fourfold. The int4 GPTQ path of plamo3_npu.py, 53 ms/token, halves weight bytes; our layers are int8.)
