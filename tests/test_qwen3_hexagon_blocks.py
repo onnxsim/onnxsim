@@ -125,6 +125,26 @@ def test_two_int4_terms_beat_one(model, tmp_path):
     assert err[2] < err[1] / 4, err
 
 
+def test_fused_terms_are_the_same_sum(model, tmp_path, monkeypatch):
+    """--fuse-terms: one MatMul of [x, x] with both terms' codes stacked along K gives the two-term sum; a matrix whose
+    stacked K is over the int4 kernel's limit (down_proj here, K 256 -> 512) keeps its two MatMuls"""
+    import onnx
+
+    monkeypatch.setattr(E, "Q4_MAX_K", 256 * 2 - 1)
+
+    def build(name, fuse):
+        path = E.build_block(
+            model, range(2), str(tmp_path / name), CACHE, ROWS, terms=2, fuse_terms=fuse
+        )
+        n = sum(nd.op_type == "MatMul" for nd in onnx.load(path).graph.node)
+        return run_blocks(path, model, STEPS), n
+
+    (a, na), (b, nb) = build("t2.onnx", False), build("t2f.onnx", True)
+    assert na - nb == 2 * 6  # per layer: q, k, v, o, gate, up fused; down not
+    for x, y in zip(a, b):
+        assert np.abs(x - y).max() / np.abs(x).max() < 1e-5
+
+
 def test_quant_g128_round_trip():
     rng = np.random.default_rng(1)
     B = rng.standard_normal((256, 64)).astype(np.float32)
