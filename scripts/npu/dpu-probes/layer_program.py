@@ -69,9 +69,10 @@ class Program:
         the destination."""
         self.items.append(("copy", moves))
 
-    def alias(self, name, other):
-        """Buffer `name` lies where `other` does (its use begins once `other`'s has ended)."""
-        self.sp.places[name] = self.sp.places[other]
+    def alias(self, name, other, offset=0):
+        """Buffer `name` lies where `other` does, or `offset` bytes into it (its use begins once what was there is
+        over)."""
+        self.sp.places[name] = self.sp.places[other] + offset
 
     def build(self, S, io_in, io_out):
         regs = B.Registers(self.layouts)

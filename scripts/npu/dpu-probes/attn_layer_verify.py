@@ -72,8 +72,9 @@ def reference(w, x, cos, sin, kc, vc, mask):
     return x.astype(np.float32) + rms(o, w["g_post"]), k, v
 
 
-def compiler_graph(work, w, S, Cn):
-    """The same graph for the compiler: inputs x, cos, sin, kc, vc, mask [S, S + C]; outputs h1, k, v."""
+def compiler_graph(work, w, S, Cn, mlp=False):
+    """The same graph for the compiler: inputs x, cos, sin, kc, vc, mask [S, S + C]; outputs h1, k, v. With `mlp` the
+    whole layer: then the MLP half (w's Wgu, sgu, Wd, sd, g_mpre, g_mpost) and h2 in place of h1."""
     nodes, n = [], [0]
 
     def node(op, ins, **kw):
@@ -108,14 +109,23 @@ def compiler_graph(work, w, S, Cn):
     on = norm(linear(att, "Wo", "so"), "g_post")
     nodes.append(h.make_node("Add", ["x", on], ["h1"]))
     L = S + Cn
+    extra = []
+    if mlp:
+        F = w["Wd"].shape[0]
+        gu = linear(norm("h1", "g_mpre"), "Wgu", "sgu")
+        a, b = node("Slice", [gu, "z", "fF", "ax"]), node("Slice", [gu, "fF", "f2F", "ax"])
+        mo = linear(node("Mul", [node("Mul", [a, node("Sigmoid", [a])]), b]), "Wd", "sd")
+        nodes.append(h.make_node("Add", ["h1", norm(mo, "g_mpost")], ["h2"]))
+        extra = [i64("fF", [F]), i64("f2F", [2 * F]), nh.from_array(w["Wgu"], "Wgu"), f16("sgu", w["sgu"].reshape(1, -1)),
+                 nh.from_array(w["Wd"], "Wd"), f16("sd", w["sd"].reshape(1, -1)), f16("g_mpre", w["g_mpre"]), f16("g_mpost", w["g_mpost"])]
     inits = [f16("eps", [EPS]), f16("sc", 1 / np.sqrt(HD)), i64("z", [0]), i64("hf", [HD // 2]), i64("d", [HD]), i64("ax", [-1]),
              i64("eq", [NH * HD]), i64("ek", [(NH + NKV) * HD]), i64("ev", [QKV]), i64("sq", [S, NH, HD]), i64("skv", [S, NKV, HD]),
              i64("sg", [NKV, G * S, HD]), i64("sm", [1, G * S, L]), i64("sq2", [NH, S, HD]), i64("sa", [S, NH * HD]),
              nh.from_array(w["Wqkv"], "Wqkv"), f16("sqkv", w["sqkv"].reshape(1, -1)), nh.from_array(w["Wo"], "Wo"),
              f16("so", w["so"].reshape(1, -1))] + [f16(name, w[name]) for name in ("g_pre", "g_q", "g_k", "g_post")]
     ins = [vi("x", [S, H]), vi("cos", [S, HD]), vi("sin", [S, HD]), vi("kc", [NKV, Cn, HD]), vi("vc", [NKV, Cn, HD]), vi("mask", [S, L])]
-    outs = [vi("h1", [S, H]), vi("k", [NKV, S, HD]), vi("v", [NKV, S, HD])]
-    return MLP.compile_model(work, "attn_layer_%d_%d" % (S, Cn), nodes, ins, outs, inits)
+    outs = [vi("h2" if mlp else "h1", [S, H]), vi("k", [NKV, S, HD]), vi("v", [NKV, S, HD])]
+    return MLP.compile_model(work, "%s_%d_%d" % ("layer" if mlp else "attn_layer", S, Cn), nodes, ins, outs, inits + extra)
 
 
 def softmax_kernel(work):
@@ -155,49 +165,43 @@ def layout(S, Cn):
     return offs, at
 
 
-def program(skeleton, S, Cn, w, k, upto=None):
-    """Our program, the host's maker of the table of q x k^T (tk_table(bias)) and the end of on-chip memory used. With
-    `upto` the program stops after that many steps and writes out the buffer the last one wrote (attn_bisect.py)."""
-    e, L, R = 2, S + Cn, G * S
-    offs, size = layout(S, Cn)
-    p = LP.Program(skeleton, layouts)
-    at = p.buffer("in", size, "input")
-    p.buffer("g_pre", H * e, "constant", w["g_pre"])
-    p.buffer("g_post", H * e, "constant", w["g_post"])
-    p.buffer("g_q", HD * e, "constant", w["g_q"])
-    p.buffer("g_k", HD * e, "constant", w["g_k"])
-    p.buffer("eye", HD * HD * e, "constant", np.eye(HD, dtype=np.float16))
-    for name, nbytes in (("xn", S * H * e), ("q", NH * S * HD * e), ("kn", NKV * S * HD * e), ("vn", NKV * S * HD * e),
-                         ("qn", NH * S * HD * e), ("kn2", NKV * S * HD * e), ("kr", NKV * S * HD * e), ("vt", NKV * HD * L * e),
-                         ("s", NKV * R * L * e)):
-        p.buffer(name, nbytes)
-    places = p.sp.places
+class Cut(Exception):
+    """attention() stops here (attn_bisect.py): write out buffer `name`, `nbytes` of it."""
 
-    def tk_table(bias):
-        return LP.TableTask.table([places["kr"] + (hh * S + j) * HD * e if j < S else at + offs["kc"] + (hh * Cn + j - S) * HD * e
-                                   for hh in range(NKV) for j in range(L)], 1 / np.sqrt(HD), np.tile(bias, NKV))
+    def __init__(self, name, nbytes):
+        super().__init__(name)
+        self.name, self.nbytes = name, nbytes
 
-    def cut(step, name, nbytes):
-        p.store(name, 0, nbytes)
-        return p.build(S, (S, size // (S * e)), (S, nbytes // (S * e))), tk_table, p.sp.at
-    # p x v's table: v^T's rows; v^T's: the step's v rows, then the cache's
+
+def tiles(rows, units=2):
+    """(unit, first row, rows) of `rows` cut among the SHAVE units."""
+    n = max(1, rows // units)
+    return [(u, r0, min(n, rows - r0)) for u, r0 in enumerate(range(0, rows, n))]
+
+
+def tables(p, S, Cn, offs):
+    """Declare p x v's and v^T's weight tables (constants: v^T's rows; the step's v rows, then the cache's) once "vt" and
+    "vn" are placed; return the host's maker of q x k^T's table (tk_table(bias)), which points at the step's k rows
+    ("kr"), then the cache's."""
+    e, L, places = 2, S + Cn, p.sp.places
+    at = places["in"]
     tp = LP.TableTask.table([places["vt"] + (hh * HD + d) * L * e for hh in range(NKV) for d in range(HD)])
     tv = LP.TableTask.table([places["vn"] + (hh * S + j) * HD * e if j < S else at + offs["vc"] + (hh * Cn + j - S) * HD * e
                              for hh in range(NKV) for j in range(L)])
     p.buffer("tp", len(tp), "constant", tp)
     p.buffer("tv", len(tv), "constant", tv)
-    # buffers whose use begins after another's ends: Softmax's output where q's norm was (q x k^T has read it), p x v's
-    # where the scores were, o's input where q was, o's output where x's norm was, the last norm's where v^T was, h1
-    # where Softmax's output was
-    if S * H > NKV * HD * L:
-        raise ValueError("the last norm's output does not fit where v^T was")
-    for name, other in (("pr", "qn"), ("o", "s"), ("oc", "q"), ("op", "xn"), ("on", "vt"), ("h1", "qn")):
-        p.alias(name, other)
 
-    def tiles(rows, units=2):
-        n = max(1, rows // units)
-        return [(u, r0, min(n, rows - r0)) for u, r0 in enumerate(range(0, rows, n))]
+    def tk_table(bias):
+        return LP.TableTask.table([places["kr"] + (hh * S + j) * HD * e if j < S else at + offs["kc"] + (hh * Cn + j - S) * HD * e
+                                   for hh in range(NKV) for j in range(L)], 1 / np.sqrt(HD), np.tile(bias, NKV))
+    return tk_table
 
+
+def attention(p, S, Cn, k, offs, h1, upto=None):
+    """The attention half's items, on buffers already placed: "in" (the input, parts at `offs`), the constants g_pre,
+    g_post, g_q, g_k, eye, tp, tv, and xn, q, kn, vn, qn, kn2, kr, vt, s, pr, o, oc, op, on; x + the half's output goes
+    to `h1` (a name or (name, offset)). With `upto`, raises Cut after that many steps."""
+    e, L, R = 2, S + Cn, G * S
     p.shave([(k["rms"], u, [("in", offs["x"] + r0 * H * e, (H, n), None), ("g_pre", 0, (H, 1), None), ("xn", r0 * H * e, (H, n), None)], None)
              for u, r0, n in tiles(S)])
 
@@ -210,42 +214,71 @@ def program(skeleton, S, Cn, w, k, upto=None):
         return "vn", (head - NH - NKV) * S * HD * e, HD * e
     p.linear(k["qkv"], k["q_qkv"], "xn", qkv_dst)
     if upto == 1:
-        return cut(1, "q", NH * S * HD * e)
+        raise Cut("q", NH * S * HD * e)
     p.shave([(k["rms"], u, [(src, r0 * HD * e, (HD, n), None), (g, 0, (HD, 1), None), (dst, r0 * HD * e, (HD, n), None)], None)
              for src, g, dst, rows in (("q", "g_q", "qn", NH * S), ("kn", "g_k", "kn2", NKV * S)) for u, r0, n in tiles(rows)])
     p.shave([(k["rope"], u, [(src, h0 * S * HD * e, (HD, S, n), None), ("in", offs["cos"], (HD, S, 1), None),
                              ("in", offs["sin"], (HD, S, 1), None), (dst, h0 * S * HD * e, (HD, S, n), None)], None)
              for src, dst, heads in (("qn", "q", NH), ("kn2", "kr", NKV)) for u, h0, n in tiles(heads)])
     if upto == 2:
-        return cut(2, "q", NH * S * HD * e)
+        raise Cut("q", NH * S * HD * e)
     for hh in range(NKV):
         p.task(k["vt"], "eye", ("tv", hh * L * 16), ("vt", hh * HD * L * e))
     if upto == 3:
-        return cut(3, "vt", NKV * HD * L * e)
+        raise Cut("vt", NKV * HD * L * e)
     for hh in range(NKV):
         p.task(k["qk"], ("q", hh * R * HD * e), ("in", offs["tk"] + hh * L * 16), ("s", hh * R * L * e))
     if S > 1:
         for hh in range(NKV):
             p.add(k["mask"], ("s", hh * R * L * e), ("in", offs["mask"]), ("s", hh * R * L * e))
     if upto == 4:
-        return cut(4, "s", NKV * R * L * e)
+        raise Cut("s", NKV * R * L * e)
     p.shave([(k["softmax"], u, [(name, r0 * L * e, (L, n), None) for name in ("s", "pr")], ST.softmax_scalars(L, n))
              for u, r0, n in tiles(NKV * R)])
     if upto == 5:
-        return cut(5, "pr", NKV * R * L * e)
+        raise Cut("pr", NKV * R * L * e)
     for hh in range(NKV):
         p.task(k["pv"], ("pr", hh * R * L * e), ("tp", hh * HD * 16), ("o", hh * R * HD * e))
     if upto == 6:
-        return cut(6, "o", NH * S * HD * e)
+        raise Cut("o", NH * S * HD * e)
     p.copy([(("o", hh * S * HD * e), ("oc", hh * HD * e), S * HD * e, (S, NH * HD * e) if S > 1 else None) for hh in range(NH)])
     if upto == 7:
-        return cut(7, "oc", NH * S * HD * e)
+        raise Cut("oc", NH * S * HD * e)
     p.linear(k["o"], k["q_o"], "oc", lambda col: ("op", col * e, H * e))
     if upto == 8:
-        return cut(8, "op", S * H * e)
+        raise Cut("op", S * H * e)
     p.shave([(k["rms"], u, [("op", r0 * H * e, (H, n), None), ("g_post", 0, (H, 1), None), ("on", r0 * H * e, (H, n), None)], None)
              for u, r0, n in tiles(S)])
-    p.add(k["add"], ("in", offs["x"]), "on", "h1")
+    p.add(k["add"], ("in", offs["x"]), "on", h1)
+
+
+def program(skeleton, S, Cn, w, k, upto=None):
+    """Our program, the host's maker of the table of q x k^T (tk_table(bias)) and the end of on-chip memory used. With
+    `upto` the program stops after that many steps and writes out the buffer the last one wrote (attn_bisect.py)."""
+    e, L, R = 2, S + Cn, G * S
+    offs, size = layout(S, Cn)
+    p = LP.Program(skeleton, layouts)
+    p.buffer("in", size, "input")
+    for name in ("g_pre", "g_post", "g_q", "g_k"):
+        p.buffer(name, len(w[name]) * e, "constant", w[name])
+    p.buffer("eye", HD * HD * e, "constant", np.eye(HD, dtype=np.float16))
+    for name, nbytes in (("xn", S * H * e), ("q", NH * S * HD * e), ("kn", NKV * S * HD * e), ("vn", NKV * S * HD * e),
+                         ("qn", NH * S * HD * e), ("kn2", NKV * S * HD * e), ("kr", NKV * S * HD * e), ("vt", NKV * HD * L * e),
+                         ("s", NKV * R * L * e)):
+        p.buffer(name, nbytes)
+    tk_table = tables(p, S, Cn, offs)
+    # buffers whose use begins after another's ends: Softmax's output where q's norm was (q x k^T has read it), p x v's
+    # where the scores were, o's input where q was, o's output where x's norm was, the last norm's where v^T was, h1
+    # where Softmax's output was
+    if S * H > NKV * HD * L:
+        raise ValueError("the last norm's output does not fit where v^T was")
+    for name, other in (("pr", "qn"), ("o", "s"), ("oc", "q"), ("op", "xn"), ("on", "vt"), ("h1", "qn")):
+        p.alias(name, other)
+    try:
+        attention(p, S, Cn, k, offs, "h1", upto)
+    except Cut as c:
+        p.store(c.name, 0, c.nbytes)
+        return p.build(S, (S, size // (S * e)), (S, c.nbytes // (S * e))), tk_table, p.sp.at
     p.store("h1", 0, S * H * e)
     p.store("kr", S * H * e, NKV * S * HD * e)
     p.store("vn", S * H * e + NKV * S * HD * e, NKV * S * HD * e)
