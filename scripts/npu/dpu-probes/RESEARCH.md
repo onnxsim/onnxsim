@@ -1656,3 +1656,27 @@ rows before it, never a real row a later one).
 The same translation, 10 of 10 tokens the reference's greedy choices. A longer paragraph (107 prompt tokens, 104
 generated, positions to 211): prompt 1.98 s, 66 ms per token, 104 of 104 the reference's choices, logit error median
 0.0089, worst 0.0225.
+
+### int4 weights (`linear_block.Template.int4`, `mlp_verify.linear_template4()`, `plamo_decode.py build --int4`)
+
+The compiler builds an fp16 layer whose weights are DequantizeLinear of an INT4 initializer (per column) as the same one
+1x1 conv task a chunk, with a weight palette: `wt_plt_cfg` 3 and the 16 fp16 values 0, 1 .. 7, -8 .. -1 in the task's
+`pallet*` fields (`wmode` 0 rather than 2); the weights are 4-bit indices into it, two a byte (the first in the low half,
+ONNX's order), after the same 16-byte records (address, scale, bias). A chunk of 128 x 2560 is 166 KB instead of 330 KB.
+Every field our layers move is the same, so `Template` takes such a template unchanged but for the block's size and
+packing; our block of the template's own weights is the template's byte for byte, and RMSNorm + int4 [2560 -> 4096]
+comes out at relative error 0.0005 to 0.0008 (S 1 to 16).
+
+PLaMo 3 with the GPTQ codes of `plamo3_gptq.py --group 0` (per-column int4) in our layers and the int4 LM head of that
+export (`i4h`):
+
+| | cache slots | prompt (28 tokens) | ms per generated token | against the fp32 reference |
+|---|---|---|---|---|
+| ours, int4 | 2047 | 0.40 s (4 a pass) | 39 | 8 of 9; logit error median 0.2327 |
+| compiler's int4 blobs (`plamo3_npu.py`, i4h) | 255 | 0.23 s (16 a pass) | 49 | 8 of 9; median 0.2328 |
+| ours, int8 | 2047 | 0.61 s | 68 | 10 of 10; median 0.0103 |
+
+The same translation (今日はいい天気だから、公園を散歩しよう。), the same logit errors to the fourth digit: the error is
+the int4 codes', the programs add nothing visible. On the long paragraph (107 + 102 tokens): 39 ms per token, 95 of 102
+the reference's choices (int4 GPTQ's own drift), a fluent translation. Our int4 layers decode 20 % faster than the
+compiler's with eight times the context.

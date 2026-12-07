@@ -19,7 +19,6 @@ import blob_sched as B
 import chain_decode as C
 import decode_dpu as D
 import linear_block as LB
-import nchain_retarget as N
 import shave_task as ST
 
 SHAVE_WORDS, DPU_WORD, TABLE_AT = 0x00, 0x80, 0xC0  # the constant buffer of a program of both engines
@@ -113,7 +112,7 @@ class Program:
             LB.check_shape(S, t.K, L["N"])
         e = 2
         streams = [x for kind, x in self.items if kind == "stream"]
-        wbytes = max([N.weight_bytes(L["t"].K, L["t"].c, 1) for L in layers]
+        wbytes = max([L["t"].wbytes for L in layers]
                      + [x["dst"] + (x["nbytes"] if not x["rows"] else (x["rows"][0] - 1) * x["rows"][1] + x["nbytes"] // x["rows"][0])
                         for x in streams] + [0])
         if "w0" in self.sp.places:
@@ -279,7 +278,7 @@ class Program:
                                  dst=B.CMX + place[x["buf"]] + x["dst"],
                                  widths=(x["nbytes"], x["nbytes"] // rows[0] if rows else x["nbytes"]), rows=rows) + (bool(out),))
                 return out
-            size = N.weight_bytes(tasks[j][1]["t"].K, tasks[j][1]["t"].c, 1)
+            size = tasks[j][1]["t"].wbytes
             out.append(entry("const", wait, tasks[j][3], ((40, *csym, weight_at[j]),),
                              dst=B.CMX + place["w%d" % (m_of[j] % 2)], widths=(size, size)) + (bool(out),))
             return out

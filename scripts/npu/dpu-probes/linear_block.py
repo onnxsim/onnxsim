@@ -122,7 +122,11 @@ class Template:
         self.inv = data[start:start + INV_BYTES]  # the first task
         start, _ = sections[VAR + ".0.0"]
         self.var = data[start:start + VAR_BYTES]
-        self.block = weight_pieces(data, dec, sections, self.old["w"], N.weight_bytes(self.K, self.c, 1))
+        # int4 weights (the compiler's DequantizeLinear of an INT4 initializer, per column): a palette (wt_plt_cfg 3) of
+        # the 16 fp16 values 0, 1 .. 7, -8 .. -1 in the task's own fields, the weights 4-bit indices into it, two a byte
+        self.int4 = t["kernel_pad_cfg.wt_plt_cfg"] == 3
+        self.wbytes = 16 * self.c + self.K * self.c // 2 if self.int4 else N.weight_bytes(self.K, self.c, 1)
+        self.block = weight_pieces(data, dec, sections, self.old["w"], self.wbytes)
         # the transfers, by what they move: the input load (from the graph's input), a weight load (to the task's
         # weights) and the output (to the graph's output); in a blob of the DPU task alone the input follows the DPU FIFO
         # write, the weights head list 1.0 and the output ends list 0.1
@@ -153,7 +157,14 @@ class Template:
                 raise ValueError("weight record %d does not point into its block: 0x%x" % (o, word))
             struct.pack_into("<I", block, 16 * o, word - old + at)
             block[16 * o + 8:16 * o + 16] = np.float32(part["w_scale"][o]).tobytes() + bias[o].tobytes()
-        raw = np.ascontiguousarray(np.asarray(part["weights"]).reshape(cout, self.K)).astype(np.int8).tobytes()
+        codes = np.ascontiguousarray(np.asarray(part["weights"]).reshape(cout, self.K)).astype(np.int8)
+        if self.int4:
+            if codes.min() < -8 or codes.max() > 7:
+                raise ValueError("int4 weights must lie in -8 .. 7")
+            flat = codes.reshape(-1)
+            raw = ((flat[0::2] & 15) | ((flat[1::2] & 15) << 4)).astype(np.uint8).tobytes()  # the first in the low half
+        else:
+            raw = codes.tobytes()
         block[256 * (cout // 16):256 * (cout // 16) + len(raw)] = raw
         return bytes(block)
 
