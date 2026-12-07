@@ -86,7 +86,8 @@ class Program:
         """On-chip transfers, all at once: moves [(src, dst, nbytes, rows)], src and dst a name or (name, byte offset);
         rows None (one block) or (n, stride): n rows of nbytes / n bytes, packed at the source, `stride` bytes apart at
         the destination; or ((n1, stride1), (n2, stride2)): n1 x n2 pieces of nbytes / (n1 n2) bytes, packed at the
-        source, the first dim innermost at the destination (2-byte pieces transpose, as the compiler's DMAs do)."""
+        source, the first dim innermost at the destination (2-byte pieces transpose, as the compiler's DMAs do); or ("src",
+        n, stride): n rows of nbytes / n bytes, `stride` bytes apart at the source, packed at the destination (a gather)."""
         self.items.append(("copy", moves))
 
     def alias(self, name, other, offset=0):
@@ -180,7 +181,11 @@ class Program:
                 for key, value in (("dma_width.dma_width_src", widths[0]), ("dma_width.dma_width_dst", widths[1]),
                                    ("dma_remote_width_fetch.dma_remote_width_fetch", widths[0])):
                     regs.set("task.dma.", d, key, value)
-            if rows and isinstance(rows[0], tuple):  # pieces of `widths[1]` bytes in two dims at the destination
+            if rows and rows[0] == "src":  # rows of `widths[0]` bytes, `rows[2]` apart, at the source (as blob_sched)
+                for key, value in (("dma_cfg_fields.dma_cfg_fields_num_dim", 1), ("dma_dim_size.dma_dim_size_src_1", rows[1] - 1),
+                                   ("dma_list_size.dma_list_size_src", rows[1] - 1), ("dma_stride_src_1.dma_stride_src_1", rows[2])):
+                    regs.set("task.dma.", d, key, value)
+            elif rows and isinstance(rows[0], tuple):  # pieces of `widths[1]` bytes in two dims at the destination
                 (n1, s1), (n2, s2) = rows
                 for key, value in (("dma_cfg_fields.dma_cfg_fields_num_dim", 2), ("dma_dim_size.dma_dim_size_dst_1", n1 - 1),
                                    ("dma_list_size.dma_list_size_dst", n1 - 1), ("dma_stride_dst_1.dma_stride_dst_1", s1),
@@ -230,8 +235,22 @@ class Program:
             m = m_of[j]
             free = 0 if m == 0 else None if m == 1 else tasks[weighted[m - 2]][4]
             floor = tasks[j][3] - B.WINDOW
-            return free if floor <= (free or 0) else floor
+            wait = free if floor <= (free or 0) else floor
+            c = push_at.get(B.pushed_round(tasks[j][3]))
+            if c is not None and not (m % 2 == m_of[c] % 2 and m > m_of[c]) and (wait or 0) < tasks[c][3]:
+                # a load signalling a pushed barrier from the other list than the push's waits for the load after the
+                # push (with tasks without weights between, the task two before can be done before it)
+                wait = tasks[c][3]
+            return wait
 
+        # barrier pushes go before the load signalling the highest barrier under the pushed ones
+        push_at = {}
+        for r, h in halves:
+            under = table * r + 8 * h - 1
+            cands = [j for j in weighted if tasks[j][3] <= under]
+            if not cands or tasks[cands[-1]][3] < under - 8:
+                raise ValueError("no load to push barrier round %d half %d before" % (r, h))
+            push_at[(r, h)] = cands[-1]
         # transfers placed before weight loads: descriptor reloads, barrier pushes, later SHAVE stages' doorbells
         before = {}
         # batch bt's descriptors go into the region of batch bt - 2 once the task two before REFILL_AHEAD tasks before the
@@ -243,12 +262,8 @@ class Program:
             if not at or at[0] >= B.REGION * bt:
                 raise ValueError("no weight load to reload descriptor batch %d before" % bt)
             before.setdefault(at[0], []).append(("descriptors", bt))
-        for r, h in halves:  # before the load signalling the highest barrier under the pushed ones
-            under = table * r + 8 * h - 1
-            cands = [j for j in weighted if tasks[j][3] <= under]
-            if not cands or tasks[cands[-1]][3] < under - 8:
-                raise ValueError("no load to push barrier round %d half %d before" % (r, h))
-            before.setdefault(cands[-1], []).append(("push", (r, h)))
+        for r, h in halves:
+            before.setdefault(push_at[(r, h)], []).append(("push", (r, h)))
         # a later SHAVE stage (waiting for barrier b) is started once barrier b - 1 is done, by doorbell writes placed
         # before the first load that waits for b - 1 or later (the lists keep barrier order), or at the end of list 0.0
         tail = []
@@ -264,7 +279,8 @@ class Program:
         def load(j):
             wait = load_wait(j)
             out = []
-            for kind, arg in before.get(j, []):
+            # a push right before the load (the load's signal then implies it: check_pushes)
+            for kind, arg in sorted(before.get(j, []), key=lambda x: x[0] == "push"):
                 if kind == "descriptors":
                     out += [x + (False,) for x in descriptors(arg, wait)]
                 elif kind == "push":
@@ -304,6 +320,10 @@ class Program:
                                      src=B.CMX + place[x["name"]], widths=(nbytes, nbytes)))
             else:
                 for src, dst, nbytes, rows in x:
+                    if rows and rows[0] == "src":
+                        outputs.append(entry("output", wait, post, (), src=B.CMX + addr(src), dst=B.CMX + addr(dst),
+                                             widths=(nbytes // rows[1], nbytes), rows=rows))
+                        continue
                     width = nbytes // (rows[0][0] * rows[1][0] if isinstance(rows[0], tuple) else rows[0]) if rows else nbytes
                     outputs.append(entry("output", wait, post, (), src=B.CMX + addr(src), dst=B.CMX + addr(dst),
                                          widths=(nbytes, width), rows=rows))

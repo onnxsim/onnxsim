@@ -1680,3 +1680,62 @@ The same translation (今日はいい天気だから、公園を散歩しよう�
 the int4 codes', the programs add nothing visible. On the long paragraph (107 + 102 tokens): 39 ms per token, 95 of 102
 the reference's choices (int4 GPTQ's own drift), a fluent translation. Our int4 layers decode 20 % faster than the
 compiler's with eight times the context.
+
+### Past 2048 positions: a ring for the window, keys in chunks for full attention (`kv_slots.py`, `long_layer_verify.py`)
+
+What the model does (pfnet's `modeling_plamo.py`): `swa_mask` lets a query at position p see keys p - 2047 .. p on
+the sliding-window layers (key > p - window_size; the cache keeps window_size - 1 = 2047 earlier keys, and RoPE is applied
+after the cache in a local frame, which is the same relative rotation); the full-attention layers (7, 15, 23) see every
+earlier position. `axera/plamo3_reference.py` applied full causal attention to every layer (its docstring called the
+window a no-op up to 2048 tokens, which it is); it now applies the window, attention and MLP a block of 256 rows at a
+time (a few thousand tokens fit in the host's RAM; `reference_logits(first=...)` computes logits only for the rows asked).
+
+**Sliding-window layers: a ring.** The slot of position p is p mod Cn, overwriting the oldest. A pass at positions
+p .. p + S - 1 needs the 2047 positions before p for its first row, so Cn >= 2047: at 4 rows L = 2051 keys, rounded to
+2064 (`window_keys()`; 2060 slots). One row a pass keeps L = 2048 (2047 slots, the window exactly). q x k^T's table bias
+opens the slots of p - 2047 .. p - 1, the same for every row; the mask the program already adds for the block's
+causality (S > 1, in the input) closes, for row r, the r oldest of them (positions before p + r - 2047). Keys need not
+be in order: each was stored after RoPE at its own position. The program is the 2048-key one with L = 2064; the host
+rewrites the bias and the mask's cache columns each pass (a few hundred microseconds for all 21 layers).
+
+**Full-attention layers: keys in chunks** (`attn_long_verify.program(chunk=...)`). They need every position, more keys
+than a weight buffer holds (k of one head at 4096 positions is 1 MB). Head by head: q x k^T `chunk` keys at a time
+(1024: the same task templates at N = 1024), each [R, 1024] output copied into its columns of the head's [R, L] scores
+(rows L apart, `Program.copy` with rows); the block's causality added to chunk 0's scores only (the mask is [R, 1024]);
+Softmax over all L; then for each chunk its columns of Softmax's output gathered packed (`Program.copy` with
+("src", n, stride): rows strided at the source, the encoding blob_sched's split input loads use) and p x v of the
+chunk's v^T rows, the partial sums added up by fp16 DPU adds (`Program.add`). Chunk 0 is the block's S rows and the first
+1024 - S slots, chunk c the next 1024; v is stored chunk by chunk, each chunk's columns packed ([128, n]), so every
+stream is one contiguous read. Slot = position; the maximum context is L - S.
+
+On chip (S = 4): the weight buffers hold a chunk (256 KB) or the largest weight chunk (the MLP's, 412 KB) instead of a
+2048-key head (524 KB); the scores and Softmax's output are [24, L] each; the table 4 x L records. gate|up goes where
+Softmax's output was (after h1), p x v's partial sum where x's norm was.
+
+| keys a pass (full layer, S = 4) | on chip to | |
+|---|---|---|
+| 4096 | 0x1c4800 | the default (the model's initial_context_length, YaRN's original length) |
+| 5120 | 0x1f0000 | fits |
+| 6144 | 0x1fc800 | over MAX_END (0x1fc000) |
+
+Two rules the builder lacked, both met by these programs only (every earlier program byte for byte the same, built with
+the committed modules and compared):
+
+- A barrier-FIFO push goes before a load in one DMA list; a load in the other list signalling a pushed barrier must wait
+  for the load after the push (check_pushes). With tasks without weights between the weighted ones (the scores' copies,
+  the adds), the task two before could be done earlier: such a load now waits for that barrier.
+- The push goes right before its load (an enqueue placed at the same load came between them before).
+
+**Device, one layer** (random weights and caches, `long_layer_verify.py --compiler`; relative error against numpy over
+the keys each row sees; the compiler's blob of the same graph with the caches in slot order and the whole mask as an
+input; interleaved medians):
+
+| layer | positions | keys a row sees | h2, ours | compiler's | ms, ours | compiler's |
+|---|---|---|---|---|---|---|
+| window, ring (2064 keys) | 3000 .. 3003 | 2048 | 0.00721 | 0.00698 | 2.388 | 2.679 |
+| full, 4 chunks of 1024 | 4000 .. 4003 | 4001 .. 4004 | 0.02663 | 0.02663 | 2.729 | 3.480 |
+
+(The window's h2 against numpy without the window, every written slot open: 0.042 off. The full layer's error is the
+compiler's to the fifth digit, ours and theirs 0.0017 apart: with random keys the attention output shrinks as the keys
+grow, and the post-attention RMSNorm scales its fp16 rounding up: 0.0020 at 1000 positions, 0.0075 at 2040, 0.022 at
+3000. With 2048 keys in 2 chunks or 1, 0.0081 / 0.0082, the unchunked program's.)
