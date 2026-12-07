@@ -32,7 +32,7 @@ fork's `tg_graph.idl` (as `../openpilot_v65/build_worker.sh` does), copy it and 
 gcc -O2 -c -I. -Iincs -Iincs/stddef tg_graph_stub.c
 g++ -std=c++17 -O2 -I. -Iincs -Iincs/stddef -o onnx-remote-hexagon-worker remote_hexagon_worker.cpp remote_transport.cpp \
   tg_graph_stub.o -lcdsprpc
-onnx-remote-hexagon-worker --port 39520 --cache-dir ~/onnx-remote/cache    # listens on all interfaces: reach it over ssh -L
+onnx-remote-hexagon-worker --port 39520 --cache-dir ~/onnx-remote/cache    # all interfaces, no authentication: a private network only
 ```
 
 Killing the worker does not free the DSP heap its programs grew. About 1 GB per build stays used until a reboot, and later
@@ -50,7 +50,8 @@ Qwen3-1.7B, 32-row passes, a cache of 256 slots, a 224-token held-out text (fp32
 | int4, two terms | 7 x 4 | 0.400 / 0.325 | 0.363 s | 97.8% | 4.668 |
 | int4, two terms, threaded int4 GEMM (onnxsim/tinygrad#19) | 4 x 7 | 0.254 / 0.221 | 0.220 s | 97.8% | 4.666 |
 | the same, vector RoPE, fused terms (`--fuse-terms`) | 4 x 7 | 0.237 / 0.191 | 0.195 s | 97.8% | 4.667 |
-| the same, qf32 barriers the scheduler can interleave | 4 x 7 | **0.235 / 0.185** | 0.193 s | 97.8% | 4.667 |
+| the same, qf32 barriers the scheduler can interleave | 4 x 7 | 0.235 / 0.185 | 0.193 s | 97.8% | 4.667 |
+| the same, one kept connection, no ssh tunnel | 4 x 7 | **0.225 / 0.18** | 0.193 s | 97.8% | 4.667 |
 
 Single-term attempts on the host's teacher-forced metric, which reproduces the device numbers above. Only the two-term
 weights come close to fp32:
@@ -112,5 +113,9 @@ Where the time went, and what changed it:
 - A K cache kept transposed (`[nkv, hd, C]`) fused RoPE with a transposed store into a kernel with a 605 KB stack frame.
   That overruns the 192 KB pool-thread stack and kills the DSP process: `tg_graph_run failed: 78`, then 39 for every
   program until a reboot. The fork's compile now rejects kernels with frames over 160 KB.
-- Over Tailscale, check that the path is direct (`tailscale status`). Through a DERP relay, the transfer per pass went from
+- The host reaches the worker straight over Tailscale (`run_q8b.py --host <board's tailnet address>`). `run_q8b.py` keeps one
+  connection for all passes (`onnx_remote_client.Client(keepalive=True)`; the hexagon worker serves several requests per
+  connection). A new connection per pass restarted TCP slow start for each ~0.6 MB exchange: transfer per pass 30 ms
+  direct, 20 ms through an `ssh -L` tunnel (whose own connection stays warm), 10 ms with the kept connection.
+- Check that the Tailscale path is direct (`tailscale status`). Through a DERP relay, the transfer per pass went from
   0.02 s to 0.36 s.

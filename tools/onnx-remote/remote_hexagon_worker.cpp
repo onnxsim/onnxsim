@@ -393,16 +393,28 @@ int main(int argc, char** argv) {
   const int listener = listen_tcp(port);
   if (listener < 0) { std::cerr << "listen failed: " << std::strerror(errno) << '\n'; return 1; }
   std::cerr << "onnx-remote-hexagon-worker listening on " << port << ", cache " << g_cache_dir << '\n';
+  // A connection may carry several requests one after another (onnx_remote_client's keepalive): a fresh TCP connection per
+  // decode pass restarted slow start for each ~0.6 MB exchange, 10-14 ms per pass on the Q8B over the network. Clients that
+  // close after one response are served as before. The worker is single-threaded, so it waits at most kKeepAliveMs for the
+  // next request on a connection before it goes back to accept() for other clients.
+  constexpr int kKeepAliveMs = 2000;
   for (;;) {
     const int fd = accept_tcp(listener);
     if (fd < 0) continue;
-    Request request;
-    Response response;
-    std::string error;
-    if (!receive_request(fd, request, error)) response.error = error;
-    else response = execute(request);
-    if (!response.ok && response.error.empty()) response.error = "hexagon runner failed";
-    send_response(fd, response, error);
+    for (bool first = true;; first = false) {
+      if (!first && !wait_readable(fd, kKeepAliveMs)) break;
+      Request request;
+      Response response;
+      std::string error;
+      if (!receive_request(fd, request, error)) {
+        if (!first) break;  // the client closed the connection (or sent garbage after a served request): done with it
+        response.error = error;
+      } else {
+        response = execute(request);
+      }
+      if (!response.ok && response.error.empty()) response.error = "hexagon runner failed";
+      if (!send_response(fd, response, error) || !response.ok) break;
+    }
     close_socket(fd);
   }
 }

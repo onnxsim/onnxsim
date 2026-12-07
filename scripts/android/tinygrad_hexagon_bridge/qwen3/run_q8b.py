@@ -106,7 +106,8 @@ def main() -> int:
     assert covered == list(range(m.L)), (
         f"programs cover layers {covered}, expected 0..{m.L - 1}"
     )
-    cli = C.Client(a.host, a.port, io_timeout=3600.0)
+    # one connection for all passes: a new one per pass restarted TCP slow start (10-14 ms per pass over the network)
+    cli = C.Client(a.host, a.port, io_timeout=3600.0, keepalive=True)
     t0 = time.time()
     for n, _, _ in progs:
         cli.load_compiled(n, blobs.pop(n))
