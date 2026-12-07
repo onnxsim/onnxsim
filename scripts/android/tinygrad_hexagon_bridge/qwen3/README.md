@@ -49,7 +49,8 @@ Qwen3-1.7B, 32-row passes, a cache of 256 slots, a 224-token held-out text (fp32
 | int4, GPTQ (8k calibration tokens) | 7 x 4 | 0.28 / - | 0.246 s | 76.8% | 7.49 |
 | int4, two terms | 7 x 4 | 0.400 / 0.325 | 0.363 s | 97.8% | 4.668 |
 | int4, two terms, threaded int4 GEMM (onnxsim/tinygrad#19) | 4 x 7 | 0.254 / 0.221 | 0.220 s | 97.8% | 4.666 |
-| the same, vector RoPE, fused terms (`--fuse-terms`) | 4 x 7 | **0.237 / 0.191** | 0.195 s | 97.8% | 4.667 |
+| the same, vector RoPE, fused terms (`--fuse-terms`) | 4 x 7 | 0.237 / 0.191 | 0.195 s | 97.8% | 4.667 |
+| the same, qf32 barriers the scheduler can interleave | 4 x 7 | **0.235 / 0.185** | 0.193 s | 97.8% | 4.667 |
 
 Single-term attempts on the host's teacher-forced metric, which reproduces the device numbers above. Only the two-term
 weights come close to fp32:
@@ -82,7 +83,13 @@ Where the time went, and what changed it:
   `HVX_EW_DROP_MASKED=1` (in `compile_blocks.sh`) the halves stay a loop and each is one whole-vector select: 6 us per layer.
 - Fused terms (`--fuse-terms`) make the int4 GEMMs 5.1 -> 4.5 ms per layer: a K of 4096 streams the weights at 12 GB/s where
   2048 got 10. The SwiGLU kernel reads half as much but stays at about 240 us: its fp32 exp and reciprocal are the cost.
-- Each program run costs about 3 ms of fixed time: the FastRPC call, the graph thread, and acquiring VTCM and the HMX. Going
+- Those were one instruction per packet. The fork forces a computed float to IEEE sf before a multiply with an empty asm
+  statement, and Hexagon's scheduler treats inline asm as a boundary, so the four 32-lane chains of a 128-lane exp ran one
+  after another. With the barrier an integer identity on the bits (`vor`, onnxsim/tinygrad#19) they interleave: SwiGLU
+  230 -> 180 us, the softmax exp 130 -> 60 us per layer, outputs bit-identical. (`-mllvm -hexagon-sched-inline-asm` would
+  be the direct fix, but it trips an assertion in hexagon-clang 19's packetizer.)
+- Each program run costs about 3 ms of fixed time, measured noisy at 1.4-3 ms for one layer. Keeping VTCM and the HMX
+  acquired across runs did not change it, and neither did a DCVS performance vote (TURBO or MAX corner). Going
   from 7 programs of 4 layers to 4 programs of 7 layers saves about 20 ms per pass. Each 7-layer program is 379 MB, under the
   512 MB wire cap.
 - The other kernels are about 2.2 ms per layer. A third of that is copies around attention: the `Concat` of cache and block
@@ -90,6 +97,10 @@ Where the time went, and what changed it:
   attending over them made it slower (other kernels 2.3 -> 4.0 ms per layer). The updated caches are also graph outputs,
   and tinygrad does not compute them once. It fuses the update into each consumer: the transposed K pack became 1.1 ms and
   the V write left the HMX. Scores computed transposed (`K @ q^T`) were slower still (5.2 ms).
+- KV caches in fp16 (in-place fp16 state on the DSP) made the V `Concat` 150 -> 101 us and the cache writes 55 -> 37 us, but
+  the transposed K `Concat` 230 -> 870-1140 us: the fork's transpose works on fp32 lanes, and fp16 rows came through as
+  half-register vectors widened lane by lane. Not used until that transpose handles fp16; fp16 attention MatMuls are worse
+  (the HMX lowering takes FLOAT MatMuls only).
 - A K cache kept transposed (`[nkv, hd, C]`) fused RoPE with a transposed store into a kernel with a 605 KB stack frame.
   That overruns the 192 KB pool-thread stack and kills the DSP process: `tg_graph_run failed: 78`, then 39 for every
   program until a reboot. The fork's compile now rejects kernels with frames over 160 KB.
