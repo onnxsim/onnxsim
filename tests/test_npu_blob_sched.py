@@ -121,6 +121,29 @@ def test_k_split_rule_and_add_fields():
     )
 
 
+def test_int4_chunks_are_twice_the_int8_ones():
+    import linear_block as LB
+
+    # int8 chunks as before: PLaMo 3's gate/up 160, down halves 80, qkv one head (128)
+    assert (LB.chunk(2560, 20480), LB.chunk(5120, 2560), LB.chunk(2560, 4096)) == (
+        160,
+        80,
+        128,
+    )
+    # int4 blocks (16-byte records, then two weights a byte) take chunks up to the same CHUNK_BYTES; the compiler's own
+    # one-chunk int4 templates of 320 x 2560 and 320 x 3072 (497 KB) are one task
+    assert LB.block_bytes(3072, 320, int4=True) == 16 * 320 + 3072 * 320 // 2 == 496640
+    assert LB.block_bytes(2560, 160) == LB.chunk.__globals__["N"].weight_bytes(
+        2560, 160, 1
+    )
+    assert (
+        LB.chunk(2560, 20480, int4=True),
+        LB.chunk(5120, 2560, int4=True),
+        LB.chunk(3072, 2560, int4=True),
+        LB.chunk(2560, 4096, int4=True),
+    ) == (320, 160, 320, 256)
+
+
 def test_softmax_scalars_match_the_compiler():
     # the words at 80..143 of the compiler's softmax argument block for [1, 384, 271] (192 rows a SHAVE unit)
     import shave_task as ST
@@ -223,3 +246,48 @@ def test_layer_program_relays():
         ("store", 50),
     ]
     assert LP.relayed(entries[:2], relay) == entries[:2]
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="scripts/npu/zenpu.py is the Linux driver interface (fcntl)",
+)
+def test_zenpu_sequence_puts_a_barrier_between_steps():
+    # zenpu.Sequence (one submit for a whole decode pass) with a fake driver: graph executes and copies in order, a
+    # barrier between every two steps, copies of the arrays' own addresses and sizes
+    import numpy as np
+
+    sys.path.insert(0, os.path.join(HERE, "..", "scripts", "npu"))
+    import zenpu
+
+    calls = []
+
+    class Fake:
+        def __getattr__(self, name):
+            return lambda *a: calls.append((name, a)) or 0
+
+    dev = type("Dev", (), {})()
+    dev.ze, dev.g, dev.ctx, dev.device, dev.ordinal = Fake(), Fake(), None, None, 0
+    seq = zenpu.Sequence(dev)
+    graph = type("G", (), {"handle": "g0"})()
+    src, dst = np.zeros(8, np.float16), np.zeros(16, np.uint8)
+    seq.execute(graph)
+    seq.copy(dst, src.view(np.uint8))
+    seq.execute(graph)
+    with pytest.raises(ValueError):
+        seq.copy(dst[:8], src.view(np.uint8))
+    assert [n for n, _ in calls] == [
+        "zeCommandListCreate",
+        "AppendGraphExecute",
+        "zeCommandListAppendBarrier",
+        "zeCommandListAppendMemoryCopy",
+        "zeCommandListAppendBarrier",
+        "AppendGraphExecute",
+    ]
+    copy = calls[3][1]
+    assert (copy[1].value, copy[2].value, copy[3]) == (
+        dst.ctypes.data,
+        src.ctypes.data,
+        16,
+    )
+    seq.list = None  # nothing to destroy

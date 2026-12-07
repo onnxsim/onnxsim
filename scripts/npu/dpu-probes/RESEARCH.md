@@ -1681,6 +1681,94 @@ the int4 codes', the programs add nothing visible. On the long paragraph (107 + 
 the reference's choices (int4 GPTQ's own drift), a fluent translation. Our int4 layers decode 20 % faster than the
 compiler's with eight times the context.
 
+### int4 chunks twice the int8 ones (`linear_block.chunk(..., int4=True)`, `plamo_decode.int4_chunks()`)
+
+An int4 block is half an int8 one (16-byte records, then two weights a byte: `block_bytes()`), so under the same
+`CHUNK_BYTES` a task takes twice the output channels. The compiler makes one task of every such one-chunk int4 template
+it was given (320 x 2560 and 320 x 3072, 415 and 497 KB; 160 x 5120; 256 x 2560); 640 x 2560 (829 KB) it splits in two.
+PLaMo 3's int4 layers: gate/up 160 -> 320 columns a task (128 -> 64 tasks), o 128 -> 320 (20 -> 8), down's halves
+80 -> 160 (2 x 32 -> 2 x 16); qkv stays one head a task (its output is written head-major, a chunk a head). 244 layer tasks
+become 136. The weight buffers do not grow: the largest block (o's, 497 KB) is under the 512 KB of a cache head's v^T rows
+they already hold, and the 4-row program still ends at 0x1cd800.
+
+With fewer loads, a later SHAVE stage's doorbells and a barrier push could fall before the same load, the push first;
+`check_pushes()` takes the entry right after a push as its landing and found a doorbell write there. A push now goes
+last, right before its load. Every program built before stays byte for byte the same: 15 int8 programs (attention half
+and whole layer at 1, 4, 16 tokens with the cache on chip, the 2048-slot layer at 1 and 4, the MLPs at F = 2048 and
+10240) and the int4 layers built with the old chunks.
+
+**Device** (PLaMo 3 layers 0 and 7 with their GPTQ codes, 4 rows, 100 cache slots open; the two builds alternated in one
+process, 60 rounds; medians, ms a layer):
+
+| chunks | layer tasks | run 1 | run 2 | outputs |
+|---|---|---|---|---|
+| qkv 128, o 128, gate/up 160, down 80 | 244 | 1.472 | 1.542 | |
+| qkv 128, o 320, gate/up 320, down 160 | 136 | 1.391 | 1.450 | bit-equal |
+
+Whole decode (`plamo_decode.py run --check`, the prompt and the reference as before): 39 -> 37 ms per generated token,
+the same translation, the same 8 of 9 greedy choices and logit errors (first 0.1695, median 0.2327, worst 0.3250).
+
+**Where an int4 layer's time goes.** Not the weight stream: a build whose layer loads move only the 16-byte records
+(4 % of the bytes; the weights left as whatever was in the buffer) takes as long as the real one (1.82 against 1.80-1.84
+ms, two runs each), and the loads all on one DMA list or each split over both lists change nothing either. The DPU is the
+limit. One layer of [4, 2560] x [2560, 10240] alone in a program of ours (after an RMSNorm stage; error 0.00055 in every
+form):
+
+| weights | output channels a task | tasks | ms |
+|---|---|---|---|
+| int8 | 160 | 64 | 0.66-0.69 |
+| int4 (palette) | 80 | 128 | 0.45-0.49 |
+| int4 (palette) | 160 | 64 | 0.41-0.45 |
+| int4 (palette) | 320 | 32 | 0.39-0.43 |
+| int4, `wmode` I4 (3) without the palette | 320 | 32 | 0.38-0.40 |
+| int4, `wt_dense_opt_en` | 320 | 32 | 0.38-0.39 |
+| int4, the tokens seen as x = 4, y = 1 | 320 | 32 | 0.39-0.40 |
+
+(The compiler's own blob of the int4 layer: 0.51-0.54 ms.) Past the launch (~0.08 ms) that is about 87 G int4 weights a
+second, 44 GB/s of int4 bytes, whatever the DMA does; a task costs about 0.6 us more. The I4 weight mode is right too
+(fp16 activations, the weights' two's complement nibbles, the records' scale), but no faster than the palette. A whole
+layer: about 97 M weights, 1.1 ms of it; the attention half's core (2048 keys, head by head) and the SHAVE stages
+the rest. Programs of 256, 512, 1024 and 2048 keys (random int4 weights; a probe build with the scores buffer made
+large enough for the MLP's sums) took 1.28, 1.28, 1.30 and 1.34 ms: a shorter cache would gain 0.06 ms a layer at most.
+
+### A decode pass as one submit (`zenpu.Sequence`, `plamo_decode.py run`, `--turbo`)
+
+A pass ran the 24 layer graphs one submit each (`zeCommandQueueExecuteCommandLists`, then synchronize), the host copying
+each layer's h2 into the next one's input. `zenpu.Sequence` puts graphs and copies between their argument buffers in one
+command list (`zeCommandListAppendMemoryCopy` between `AppendGraphExecute`s, a barrier between every two steps), and the
+NPU driver runs the copies itself: two layers with a device copy gave the same bytes as with the host's. `plamo_decode`
+now writes x into the first layer's input and cos and sin into every layer's, runs the whole pass as one submit, and then
+appends the caches and opens the table slots of every layer (the next pass needs them, this one does not).
+`--no-chain` keeps a submit a layer. The token's logits are bit-equal either way.
+
+Where a generated token's time goes (int4 layers of the chunks above, 28 prompt tokens then 20 greedy steps, medians,
+ms; two runs each, alternated):
+
+| launches | turbo | token | layer runs | the rest (LM head 3.0, host) |
+|---|---|---|---|---|
+| a submit a layer | no | 37.15, 37.03 | 32.63, 32.64 | 4.51, 4.38 |
+| a submit a layer | yes | 36.73 | 32.60 | 4.18 |
+| one submit a pass | no | 36.16, 36.27 | 32.01, 32.06 | 4.15, 4.19 |
+| one submit a pass | yes | 35.90 | 31.85 | 4.03 |
+
+About 25 us saved per layer boundary, and the host's numpy between layers. Turbo (the driver's NPU_TURBO, now `run
+--turbo`) adds a little here but not reliably in whole runs (below), so it stays off by default.
+
+`plamo_decode.py run` on a longer text (two sentences, 26 generated tokens; median ms per token, two runs each,
+alternated; the same translation in every run):
+
+| layers | launches | ms per token |
+|---|---|---|
+| int4, the old chunks (before this) | a submit a layer | 40, 41 |
+| int4, the new chunks | a submit a layer | 39, 39 |
+| int4, the new chunks | one submit a pass | 36, 36 |
+| int4, the new chunks | one submit a pass, `--turbo` | 37, 39 |
+
+On the short prompt with `--check`: 37-38 ms per token, 8 of 9 the reference's greedy choices, logit error first 0.1695,
+median 0.2327, worst 0.3250, as before (the logits are bit-equal to the old build's). The LM head (the compiler's int4 blob, 275 M weights, 3.0 ms) already runs at the DPU's int4
+rate measured above, so a head of ours would not be faster.
+
+
 ### Past 2048 positions: a ring for the window, keys in chunks for full attention (`kv_slots.py`, `long_layer_verify.py`)
 
 What the model does (pfnet's `modeling_plamo.py`): `swa_mask` lets a query at position p see keys p - 2047 .. p on

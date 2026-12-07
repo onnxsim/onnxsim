@@ -40,9 +40,15 @@ def view(S):
     return x, S // x
 
 
-def chunk(K, N_):
-    """Output channels per task."""
-    fits = [c for c in range(16, N_ + 1, 16) if N_ % c == 0 and N.weight_bytes(K, c, 1) <= CHUNK_BYTES]
+def block_bytes(K, c, int4=False):
+    """A chunk's weight block: 16-byte records, then the weights (int4: two a byte)."""
+    return 16 * c + K * c // 2 if int4 else N.weight_bytes(K, c, 1)
+
+
+def chunk(K, N_, int4=False):
+    """Output channels per task. int4 blocks are half the size, so their chunks are about twice the int8 ones (the
+    compiler's own one-chunk int4 templates: 320 x 2560 and 320 x 3072, 497 KB, one task; 640 x 2560, 829 KB, two)."""
+    fits = [c for c in range(16, N_ + 1, 16) if N_ % c == 0 and block_bytes(K, c, int4) <= CHUNK_BYTES]
     if not fits:
         raise ValueError("no chunk of %d output channels fits" % N_)
     return max(fits)
@@ -125,7 +131,7 @@ class Template:
         # int4 weights (the compiler's DequantizeLinear of an INT4 initializer, per column): a palette (wt_plt_cfg 3) of
         # the 16 fp16 values 0, 1 .. 7, -8 .. -1 in the task's own fields, the weights 4-bit indices into it, two a byte
         self.int4 = t["kernel_pad_cfg.wt_plt_cfg"] == 3
-        self.wbytes = 16 * self.c + self.K * self.c // 2 if self.int4 else N.weight_bytes(self.K, self.c, 1)
+        self.wbytes = block_bytes(self.K, self.c, self.int4)
         self.block = weight_pieces(data, dec, sections, self.old["w"], self.wbytes)
         # the transfers, by what they move: the input load (from the graph's input), a weight load (to the task's
         # weights) and the output (to the graph's output); in a blob of the DPU task alone the input follows the DPU FIFO
