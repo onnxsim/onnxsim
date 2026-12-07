@@ -248,7 +248,10 @@ def test_layer_program_relays():
     assert LP.relayed(entries[:2], relay) == entries[:2]
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="scripts/npu/zenpu.py is the Linux driver interface (fcntl)")
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="scripts/npu/zenpu.py is the Linux driver interface (fcntl)",
+)
 def test_zenpu_sequence_puts_a_barrier_between_steps():
     # zenpu.Sequence (one submit for a whole decode pass) with a fake driver: graph executes and copies in order, a
     # barrier between every two steps, copies of the arrays' own addresses and sizes
