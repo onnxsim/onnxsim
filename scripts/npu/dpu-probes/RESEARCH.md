@@ -1542,3 +1542,27 @@ medians; L = S + C = 128 keys, 40 cache slots in use, the rest masked):
 scheduler at the compiler's accuracy and speed; with the MLP half, a whole layer is these two programs. Still to do:
 both halves in one program, and caches longer than on-chip memory (rows streamed like weights; PLaMo's window is 2048
 positions, its full-attention layers longer).
+
+### A whole decoder layer in one program (`layer_verify.py`)
+
+The attention half (`attn_layer_verify.attention()`, now items added to any Program) and PLaMo 3's MLP (F = 10240,
+down's K cut in two by hand as in `mlp_verify.program_split()`), with the MLP's post-norm and residual add, as one
+program of 32 + (12 or 16) + 20 + 1 + 128 + 2 x 32 + 2 DPU tasks and 11 SHAVE calls a unit. At 16 tokens both halves'
+buffers do not fit side by side (the MLP's gate|up alone is 640 KB), so they share an arena (`Program.alias(name,
+other, offset)`): the attention half's buffers, then, once the step's k and v are written out, gate|up. h1 is written
+over x in the input, the MLP's norm over the k cache (both read for the last time by then), and the partial sums, their
+sum, its norm and h2 where the ups were. 1.93 MB of on-chip memory at 16 tokens, o's and the MLP's weights
+double-buffered. Nothing new was needed in the builder: it ran right the first time.
+
+**Device** (relative error against numpy of h2, the step's k and v; the compiler's blob of the same graph; interleaved
+medians):
+
+| tokens | h2, ours | compiler's | k | v | ms, ours | compiler's |
+|---|---|---|---|---|---|---|
+| 1 | 0.00078 | 0.00088 | 0.00110 / 0.00110 | 0.00060 / 0.00060 | 2.480 | 2.430 |
+| 4 | 0.00077 | 0.00061 | 0.00146 / 0.00146 | 0.00044 / 0.00044 | 2.329 | 2.331 |
+| 16 | 0.00092 | 0.00095 | 0.00076 / 0.00076 | 0.00084 / 0.00084 | 2.392 | 2.424 |
+
+A PLaMo 3 decoder layer comes out of our scheduler as one program, at the compiler's accuracy and speed. Still to do for
+a real decode: caches longer than on-chip memory (PLaMo's sliding window is 2048 positions; its rows would be streamed
+in like weights), and the model's actual int4/int8 weights and RoPE tables.
