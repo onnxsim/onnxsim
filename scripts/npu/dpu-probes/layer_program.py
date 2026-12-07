@@ -58,6 +58,26 @@ class Program:
         or (name, byte offset)."""
         self.items.append(("eltwise", dict(task=task, at=at)))
 
+    def weights(self, nbytes):
+        """Place the two weight buffers (w0, w1, `nbytes` each) now, so that tables can point into them before build()."""
+        self.wsize = nbytes
+        self.buffer("w0", nbytes)
+        self.buffer("w1", nbytes)
+
+    def turn(self):
+        """The weight buffer ("w0" or "w1") the next task with weights loads into."""
+        m = sum(x["q"]["weights"].shape[0] // x["t"].c if kind == "linear" else 1 for kind, x in self.items if kind in ("linear", "stream"))
+        return "w%d" % (m % 2)
+
+    def stream(self, task, at, src, nbytes, dst=0, rows=None):
+        """One DPU task whose weights are `nbytes` of the graph's input from byte `src` (an attention cache's rows, left in
+        DDR), loaded as a layer's chunks are: double-buffered, into the weight buffer its turn gives (returned, "w0" or
+        "w1"), at byte `dst` of it; `rows` None, or (n, stride): n rows, `stride` bytes apart there. `at` the task's
+        buffers as for task(), "w" naming that weight buffer."""
+        buf = self.turn()
+        self.items.append(("stream", dict(task=task, at=at, src=src, nbytes=nbytes, dst=dst, rows=rows, buf=buf)))
+        return buf
+
     def store(self, name, at=0, nbytes=None):
         """Write buffer `name` (or `nbytes` of it) to the graph's output at byte `at`; the program ends with stores (or a
         layer writing the graph's output)."""
@@ -66,7 +86,8 @@ class Program:
     def copy(self, moves):
         """On-chip transfers, all at once: moves [(src, dst, nbytes, rows)], src and dst a name or (name, byte offset);
         rows None (one block) or (n, stride): n rows of nbytes / n bytes, packed at the source, `stride` bytes apart at
-        the destination."""
+        the destination; or ((n1, stride1), (n2, stride2)): n1 x n2 pieces of nbytes / (n1 n2) bytes, packed at the
+        source, the first dim innermost at the destination (2-byte pieces transpose, as the compiler's DMAs do)."""
         self.items.append(("copy", moves))
 
     def alias(self, name, other, offset=0):
@@ -91,23 +112,33 @@ class Program:
             L["n"] = L["N"] // t.c
             LB.check_shape(S, t.K, L["N"])
         e = 2
-        place = {}
+        streams = [x for kind, x in self.items if kind == "stream"]
+        wbytes = max([N.weight_bytes(L["t"].K, L["t"].c, 1) for L in layers]
+                     + [x["dst"] + (x["nbytes"] if not x["rows"] else (x["rows"][0] - 1) * x["rows"][1] + x["nbytes"] // x["rows"][0])
+                        for x in streams] + [0])
+        if "w0" in self.sp.places:
+            if wbytes > self.wsize:
+                raise ValueError("the weight buffers hold %d bytes, %d are needed" % (self.wsize, wbytes))
+        elif wbytes:
+            self.buffer("w0", wbytes)
+            self.buffer("w1", wbytes)
         if layers:
-            wbytes = max(N.weight_bytes(L["t"].K, L["t"].c, 1) for L in layers)
             obytes = max(S * L["t"].c * e for L in layers)
-            place = {name: self.buffer(name, size) for name, size in (("w0", wbytes), ("w1", wbytes), ("o0", obytes), ("o1", obytes))}
-        place.update(self.sp.places)
+            self.buffer("o0", obytes)
+            self.buffer("o1", obytes)
+        place = dict(self.sp.places)
         addr = lambda x: place[x[0]] + x[1] if isinstance(x, tuple) else place[x]  # noqa: E731
         last = self.items[-1]
         if not (last[0] == "store" or (last[0] == "linear" and last[1]["dst"] == "output")):
             raise ValueError("the program must end with a store or a layer writing the graph's output")
-        counts = {"shave": lambda x: x, "linear": lambda x: x["n"], "eltwise": lambda x: 1, "store": lambda x: 0, "copy": lambda x: 0}
+        counts = {"shave": lambda x: x, "linear": lambda x: x["n"], "eltwise": lambda x: 1, "stream": lambda x: 1, "store": lambda x: 0,
+                  "copy": lambda x: 0}
         b0, stage_bar, steps, nbar, late, move_bar = plan([(kind, counts[kind](x)) for kind, x in self.items])
         # every DPU task: (item, chunk, wait, signal); weighted ones (the layers') load weights and write outputs, counted
         # by their own index m for the double buffers
-        owner = [(kind, x, i) for kind, x in self.items if kind in ("linear", "eltwise") for i in range(counts[kind](x))]
+        owner = [(kind, x, i) for kind, x in self.items if kind in ("linear", "eltwise", "stream") for i in range(counts[kind](x))]
         tasks = [(kind, x, i, w, p_) for (kind, x, i), (w, p_) in zip(owner, steps)]
-        weighted = [j for j, t_ in enumerate(tasks) if t_[0] == "linear"]
+        weighted = [j for j, t_ in enumerate(tasks) if t_[0] in ("linear", "stream")]
         m_of = {j: m for m, j in enumerate(weighted)}
         final = nbar - 1
         n = len(tasks)
@@ -130,7 +161,9 @@ class Program:
             else:
                 task = x["task"]
                 inv, var = bytearray(task.inv), bytearray(task.var)
-                values = task.values(*[addr(a) for a in x["at"]])
+                if kind == "stream" and x["buf"] != "w%d" % (m_of[j] % 2):
+                    raise AssertionError("a streamed task's weight buffer is not its turn's")
+                values = task.values(*[place[x["buf"]] if a == "w" else addr(a) for a in x["at"]])
             for (section, _), fields in values.items():
                 for key, value in fields.items():
                     regs.set(section, inv if section == B.INV else var, key, value)
@@ -148,7 +181,15 @@ class Program:
                 for key, value in (("dma_width.dma_width_src", widths[0]), ("dma_width.dma_width_dst", widths[1]),
                                    ("dma_remote_width_fetch.dma_remote_width_fetch", widths[0])):
                     regs.set("task.dma.", d, key, value)
-            if rows:  # rows of `widths[1]` bytes, `rows[1]` apart, at the destination
+            if rows and isinstance(rows[0], tuple):  # pieces of `widths[1]` bytes in two dims at the destination
+                (n1, s1), (n2, s2) = rows
+                for key, value in (("dma_cfg_fields.dma_cfg_fields_num_dim", 2), ("dma_dim_size.dma_dim_size_dst_1", n1 - 1),
+                                   ("dma_list_size.dma_list_size_dst", n1 - 1), ("dma_stride_dst_1.dma_stride_dst_1", s1),
+                                   ("dma_dim_size_2.dma_dim_size_dst_2", n2 - 1), ("dma_list_addr.dma_list_addr_dst", n2 - 1),
+                                   ("dma_stride_dst_2.dma_stride_dst_2", s2),
+                                   ("dma_remote_width_store.dma_remote_width_store", widths[1])):
+                    regs.set("task.dma.", d, key, value)
+            elif rows:  # rows of `widths[1]` bytes, `rows[1]` apart, at the destination
                 for key, value in (("dma_cfg_fields.dma_cfg_fields_num_dim", 1), ("dma_dim_size.dma_dim_size_dst_1", rows[0] - 1),
                                    ("dma_list_size.dma_list_size_dst", rows[0] - 1), ("dma_stride_dst_1.dma_stride_dst_1", rows[1])):
                     regs.set("task.dma.", d, key, value)
@@ -231,6 +272,13 @@ class Program:
                     out.append(push(*arg, wait))
                 else:
                     out += [x + (False,) for x in arg]
+            if tasks[j][0] == "stream":
+                x = tasks[j][1]
+                rows = x["rows"]
+                out.append(entry("inp", wait, tasks[j][3], ((40, "symtab.io.NetworkInput", "io.NetworkInput.0", x["src"]),),
+                                 dst=B.CMX + place[x["buf"]] + x["dst"],
+                                 widths=(x["nbytes"], x["nbytes"] // rows[0] if rows else x["nbytes"]), rows=rows) + (bool(out),))
+                return out
             size = N.weight_bytes(tasks[j][1]["t"].K, tasks[j][1]["t"].c, 1)
             out.append(entry("const", wait, tasks[j][3], ((40, *csym, weight_at[j]),),
                              dst=B.CMX + place["w%d" % (m_of[j] % 2)], widths=(size, size)) + (bool(out),))
@@ -238,6 +286,8 @@ class Program:
 
         outputs = []
         for j in weighted:
+            if tasks[j][0] != "linear":
+                continue
             _, L, i, wait, post = tasks[j]
             c = L["t"].c
             src = B.CMX + place["o%d" % (m_of[j] % 2)]
@@ -255,7 +305,7 @@ class Program:
                                      src=B.CMX + place[x["name"]], widths=(nbytes, nbytes)))
             else:
                 for src, dst, nbytes, rows in x:
-                    width = nbytes // rows[0] if rows else nbytes
+                    width = nbytes // (rows[0][0] * rows[1][0] if isinstance(rows[0], tuple) else rows[0]) if rows else nbytes
                     outputs.append(entry("output", wait, post, (), src=B.CMX + addr(src), dst=B.CMX + addr(dst),
                                          widths=(nbytes, width), rows=rows))
         outputs.sort(key=lambda x: x[1])  # the list runs in order: by the barrier each waits for

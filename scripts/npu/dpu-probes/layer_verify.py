@@ -47,9 +47,32 @@ def arena_parts(S, Cn):
     return offs, max(at, 2 * S * F * E)
 
 
+def mlp(p, S, k, h1):
+    """The MLP half's items, on buffers already placed: the constants g_mpre, g_mpost, and xn2 [S, H], gu [2 S F], p0, p1,
+    sm, mn, h2 [S, H]; `h1` (name, offset) the attention half's output; h2 = h1 + RMSNorm(MLP(RMSNorm(h1)))."""
+    Fh = F // 2
+    p.shave([(k["rms"], u, [(h1[0], h1[1] + r0 * H * E, (H, n), None), ("g_mpre", 0, (H, 1), None), ("xn2", r0 * H * E, (H, n), None)], None)
+             for u, r0, n in A.tiles(S)])
+
+    def gu_dst(col):  # the gates, then the ups, each as two packed halves of F / 2 columns
+        region, cc = (0 if col < F else S * F * E), col % F
+        return "gu", region + (cc // Fh) * S * Fh * E + (cc % Fh) * E, Fh * E
+    p.linear(k["gu"], k["q_gu"], "xn2", gu_dst)
+    n = S * F // 2
+    cuts = [(u * n * E, (n,)) for u in range(2)]
+    p.shave([(k["swish"], u, [("gu", off, dims, None), ("gu", off, dims, None)], None) for u, (off, dims) in enumerate(cuts)])
+    p.shave([(k["mul"], u, [("gu", off, dims, None), ("gu", S * F * E + off, dims, None), ("gu", off, dims, None)], None)
+             for u, (off, dims) in enumerate(cuts)])
+    p.linear(k["dh"], k["q_d0"], ("gu", 0), lambda col: ("p0", col * E, H * E))
+    p.linear(k["dh"], k["q_d1"], ("gu", S * Fh * E), lambda col: ("p1", col * E, H * E))
+    p.add(k["add"], "p0", "p1", "sm")
+    p.shave([(k["rms"], u, [("sm", r0 * H * E, (H, n_), None), ("g_mpost", 0, (H, 1), None), ("mn", r0 * H * E, (H, n_), None)], None)
+             for u, r0, n_ in A.tiles(S)])
+    p.add(k["add"], h1, "mn", "h2")
+
+
 def program(skeleton, S, Cn, w, k):
     offs, size = A.layout(S, Cn)
-    Fh = F // 2
     p = LP.Program(skeleton, A.layouts)
     p.buffer("in", size, "input")
     for name in ("g_pre", "g_post", "g_q", "g_k", "g_mpre", "g_mpost"):
@@ -79,33 +102,14 @@ def program(skeleton, S, Cn, w, k):
     p.store("kr", S * H * E, NKV * S * HD * E)  # before gate|up writes over them
     p.store("vn", S * H * E + NKV * S * HD * E, NKV * S * HD * E)
 
-    p.shave([(k["rms"], u, [(h1[0], h1[1] + r0 * H * E, (H, n), None), ("g_mpre", 0, (H, 1), None), ("xn2", r0 * H * E, (H, n), None)], None)
-             for u, r0, n in A.tiles(S)])
-
-    def gu_dst(col):  # the gates, then the ups, each as two packed halves of F / 2 columns
-        region, cc = (0 if col < F else S * F * E), col % F
-        return "gu", region + (cc // Fh) * S * Fh * E + (cc % Fh) * E, Fh * E
-    p.linear(k["gu"], k["q_gu"], "xn2", gu_dst)
-    n = S * F // 2
-    cuts = [(u * n * E, (n,)) for u in range(2)]
-    p.shave([(k["swish"], u, [("gu", off, dims, None), ("gu", off, dims, None)], None) for u, (off, dims) in enumerate(cuts)])
-    p.shave([(k["mul"], u, [("gu", off, dims, None), ("gu", S * F * E + off, dims, None), ("gu", off, dims, None)], None)
-             for u, (off, dims) in enumerate(cuts)])
-    p.linear(k["dh"], k["q_d0"], ("gu", 0), lambda col: ("p0", col * E, H * E))
-    p.linear(k["dh"], k["q_d1"], ("gu", S * Fh * E), lambda col: ("p1", col * E, H * E))
-    p.add(k["add"], "p0", "p1", "sm")
-    p.shave([(k["rms"], u, [("sm", r0 * H * E, (H, n_), None), ("g_mpost", 0, (H, 1), None), ("mn", r0 * H * E, (H, n_), None)], None)
-             for u, r0, n_ in A.tiles(S)])
-    p.add(k["add"], h1, "mn", "h2")
+    mlp(p, S, k, h1)
     p.store("h2", 0, S * H * E)
     blob = p.build(S, (S, size // (S * E)), (S, H + 2 * NKV * HD))
     return blob, tk_table, p.sp.at
 
 
-def main():
-    work = tempfile.mkdtemp(prefix="layer_")
-    rng = np.random.default_rng(13)
-    skeleton, w, kern = A.setup(work, rng)
+def mlp_setup(work, rng, w, kern):
+    """Random MLP weights into `w`, its templates and kernels into `kern`."""
     w.update(Wgu=rng.integers(-127, 128, (H, 2 * F)).astype(np.int8), sgu=(rng.uniform(0.5, 1.5, 2 * F) / np.sqrt(H) / 64).astype(np.float16),
              Wd=rng.integers(-127, 128, (F, H)).astype(np.int8), sd=(rng.uniform(0.5, 1.5, H) / np.sqrt(F) / 64).astype(np.float16),
              g_mpre=rng.uniform(0.5, 1.5, H).astype(np.float16), g_mpost=rng.uniform(0.5, 1.5, H).astype(np.float16))
@@ -114,6 +118,13 @@ def main():
     kern.update(q_gu=q(w["Wgu"], w["sgu"]), q_d0=q(w["Wd"][:Fh], w["sd"]), q_d1=q(w["Wd"][Fh:], w["sd"]),
                 gu=MLP.linear_template(work, 4, H, LB.chunk(H, 2 * F), rng), dh=MLP.linear_template(work, 4, Fh, LB.chunk(Fh, H), rng))
     kern["swish"], kern["mul"] = MLP.swiglu_kernels(work)
+
+
+def main():
+    work = tempfile.mkdtemp(prefix="layer_")
+    rng = np.random.default_rng(13)
+    skeleton, w, kern = A.setup(work, rng)
+    mlp_setup(work, rng, w, kern)
     for S in (1, 4, 16):
         Cn = L - S
         A.shaped(work, kern, S)
