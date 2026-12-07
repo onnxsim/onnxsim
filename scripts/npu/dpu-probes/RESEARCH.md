@@ -1739,3 +1739,18 @@ input; interleaved medians):
 compiler's to the fifth digit, ours and theirs 0.0017 apart: with random keys the attention output shrinks as the keys
 grow, and the post-attention RMSNorm scales its fp16 rounding up: 0.0020 at 1000 positions, 0.0075 at 2040, 0.022 at
 3000. With 2048 keys in 2 chunks or 1, 0.0081 / 0.0082, the unchunked program's.)
+
+**Device, PLaMo 3 end to end** (`plamo_decode.py build --rows 4`, int8; `run --check` against the fp32 reference with
+the window):
+
+| prompt | generated (positions) | ms per generated token | the reference's greedy choices | logit error, median / worst |
+|---|---|---|---|---|
+| the weather sentence, 28 tokens | 10 (28 .. 37) | 70 | 10 of 10 | 0.0103 / 0.0139 |
+| the first 21000 characters of the GPL v3, 3308 tokens | 40 (3308 .. 3347) | 73 | 40 of 40 | 0.0141 / 0.0957 |
+| the same, against the reference without the window | | | 8 of 40 | 2.21 / 5.62 |
+
+Before the window, 68 ms per token at 2047 slots (int8); the full layers' 4096 keys and the window's 2064 cost 2 ms. The
+long prompt takes 57.5 s (4 tokens a pass, 17 ms a token); host work besides the layers (the LM head, the slots' bias
+and mask) is 9 ms per generated token. The fp32 reference over 3348 tokens takes 5 minutes and 4 GB on the NPU host.
+The windowed reference and the device agree on all 40 tokens; the reference with every layer full attention agrees on
+8 (its logits 2 to 6 off): the window changes the output, and our programs apply it.
