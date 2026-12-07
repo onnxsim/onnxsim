@@ -1602,3 +1602,21 @@ interleaved medians):
 (The error grows with C, ours and the compiler's alike: fp16 sums over 2048 positions.) With the cache at PLaMo's window
 a decoder layer of ours is 12 % faster than the compiler's. Sixteen tokens do not fit: one head's scores and their
 Softmax output are 384 KB each, the mask 384 KB more, beside 1 MB of weight buffers (blocks of 4 tokens do).
+
+### PLaMo 3's own weights (`real_layer_verify.py`)
+
+One decode step of a real layer: the reference model (`axera/plamo3_reference.py`, fp32) runs T + 1 = 101 tokens through
+layers 0 .. i; layer i's input row T is the step's x, its post-RoPE keys and values of positions 0 .. 99 the caches (2047
+slots, the rest masked), and its output row T and position T's k and v are what the step must give. The weights are
+per-output-column symmetric int8 with fp16 scales (as `plamo3_onnx._qconst`), the norms' gains with the model's offsets,
+RoPE tables of the layer's kind (layer 7 is a full-attention layer: YaRN frequencies, tables scaled by its attention
+factor). Our program is `attn_long_verify.program(layer=True)`, head by head.
+
+| layer | h2 against the fp32 model, ours | compiler's | against int8 numpy, ours | compiler's | ms, ours | compiler's |
+|---|---|---|---|---|---|---|
+| 0 (window; \|x\| up to 7.5) | 0.00230 | 0.00230 | 0.00014 | 0.00016 | 2.409 | 2.753 |
+| 7 (full; \|x\| up to 93) | 0.00055 | 0.00133 | 0.00051 | 0.00027 | 2.562 | 2.864 |
+
+(The step's k: 0.0032 / 0.0072 against the model, the same for both; against int8 numpy ours 0.0004 / 0.0006.) The int8
+weights make the error against the model, the same for us and the compiler; the device adds a tenth of it or less. Real
+activations stay well inside fp16.
