@@ -168,10 +168,7 @@ jobs:
       - uses: actions/checkout@v7
       - name: Download public ORT SDK
         run: |
-          curl --fail --location --retry 3 \
-            https://github.com/microsoft/onnxruntime/releases/download/v1.32.0/onnxruntime-linux-x64-1.32.0.tgz \
-            --output "$RUNNER_TEMP/onnxruntime.tgz"
-          tar -xzf "$RUNNER_TEMP/onnxruntime.tgz" -C "$RUNNER_TEMP"
+          scripts/ci/fetch_ort.sh 1.32.0 "$RUNNER_TEMP"
       - name: Configure public plugin
         run: |
           cmake -S tools/onnx-remote -B build/onnx-remote-public-ep \
@@ -232,10 +229,7 @@ jobs:
       - uses: actions/checkout@v7
       - name: Download public ORT SDK
         run: |
-          curl --fail --location --retry 3 \
-            https://github.com/microsoft/onnxruntime/releases/download/v1.32.0/onnxruntime-linux-x64-1.32.0.tgz \
-            --output "$RUNNER_TEMP/onnxruntime.tgz"
-          tar -xzf "$RUNNER_TEMP/onnxruntime.tgz" -C "$RUNNER_TEMP"
+          scripts/ci/fetch_ort.sh 1.32.0 "$RUNNER_TEMP"
       - name: Configure ORT graph worker
         run: |
           cmake -S tools/onnx-remote -B build/onnx-remote-ort-worker \

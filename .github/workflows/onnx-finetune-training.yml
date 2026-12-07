@@ -105,8 +105,7 @@ jobs:
             tools/onnx-finetune/tests/test_distillation_graph_grad.py -v
       - name: Download a plain prebuilt onnxruntime release (no build at all)
         run: |
-          curl -sSL -o /tmp/ort.tgz "https://github.com/microsoft/onnxruntime/releases/download/v${PLAIN_ORT_VERSION}/onnxruntime-linux-x64-${PLAIN_ORT_VERSION}.tgz"
-          tar xzf /tmp/ort.tgz -C /tmp
+          scripts/ci/fetch_ort.sh "${PLAIN_ORT_VERSION}" /tmp
       - name: Configure and build onnx-finetune-distill-step-graph
         run: |
           cmake -B tools/onnx-finetune/build tools/onnx-finetune \

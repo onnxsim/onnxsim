@@ -152,10 +152,7 @@ jobs:
         # here is the rust/prebuilt-ort the cache tracks.
         run: |
           mkdir -p prebuilt-ort
-          curl -L --fail --silent --show-error \
-            -o /tmp/onnxruntime.tgz \
-            https://github.com/microsoft/onnxruntime/releases/download/v1.32.0/onnxruntime-linux-x64-1.32.0.tgz
-          tar -xzf /tmp/onnxruntime.tgz -C prebuilt-ort
+          ../scripts/ci/fetch_ort.sh 1.32.0 prebuilt-ort
       # Build + run the tests under instrumentation, accumulating profiles across
       # both the default run and the native-only integration test, then render
       # one combined report. --no-report defers rendering until every test run's

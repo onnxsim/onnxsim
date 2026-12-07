@@ -96,9 +96,9 @@ onnxruntime distribution that ships `onnxruntime_cxx_api.h` + `libonnxruntime`, 
 `--enable_training_apis` build needed at all:
 
 ```sh
-# An official prebuilt release works -- no build, no ORT_SOURCE_DIR/ORT_BUILD_DIR.
-curl -sSL -o ort.tgz https://github.com/microsoft/onnxruntime/releases/download/v1.30.0/onnxruntime-linux-x64-1.30.0.tgz
-tar xzf ort.tgz
+# An official prebuilt release works -- no build, no ORT_SOURCE_DIR/ORT_BUILD_DIR. scripts/ci/fetch_ort.sh lays the
+# NuGet package out like the old GitHub release tarballs (those downloads answer 404 since December 2026).
+../../scripts/ci/fetch_ort.sh 1.30.0 .
 cmake -B build -DORT_HOME=$PWD/onnxruntime-linux-x64-1.30.0
 cmake --build build --target onnx-finetune-distill-step-graph
 ```
