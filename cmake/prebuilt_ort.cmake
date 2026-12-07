@@ -1,9 +1,12 @@
 # Use a prebuilt ONNX Runtime release instead of compiling ONNX Runtime from
 # source. The full source build (cmake/build_ort.cmake) recompiles ONNX Runtime,
 # protobuf and friends, which is the slowest part of a native onnxsim build; the
-# official releases at https://github.com/microsoft/onnxruntime/releases ship a
-# ready-to-link libonnxruntime shared library and the public C/C++ API headers,
-# so pointing at one lets a build skip that step entirely.
+# official releases ship a ready-to-link libonnxruntime shared library and the
+# public C/C++ API headers, so pointing at one lets a build skip that step
+# entirely. The default download is the NuGet package Microsoft.ML.OnnxRuntime
+# (the GitHub release tarballs at github.com/microsoft/onnxruntime answer 404
+# since December 2026); its headers and native library are copied into the
+# tarballs' include/ + lib/ layout.
 #
 # Inputs (cache variables):
 #   ONNXSIM_ORT_HOME    - path to an already-extracted release directory (the one
@@ -11,8 +14,9 @@
 #                         as-is and nothing is downloaded.
 #   ONNXSIM_ORT_VERSION - release version to download when ONNXSIM_ORT_HOME is
 #                         unset (default 1.32.0).
-#   ONNXSIM_ORT_URL     - full download URL, overriding the auto-detected release
-#                         asset (useful for GPU builds or mirrors).
+#   ONNXSIM_ORT_URL     - full download URL of a release tarball/zip in the old
+#                         GitHub layout (include/, lib/), overriding the NuGet
+#                         download (useful for GPU builds or mirrors).
 #
 # Outputs:
 #   ONNXRUNTIME_INCLUDE_DIR - the release's public-header directory
@@ -61,13 +65,33 @@ endfunction()
 
 set(_ort_home "${ONNXSIM_ORT_HOME}")
 
+# The NuGet runtime identifier of the host (runtimes/<rid>/native in the package)
+function(_onnxsim_ort_rid out_rid)
+  string(TOLOWER "${CMAKE_SYSTEM_PROCESSOR}" _arch)
+  if (_arch MATCHES "aarch64|arm64")
+    set(_cpu "arm64")
+  else()
+    set(_cpu "x64")
+  endif()
+  if (CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    set(${out_rid} "linux-${_cpu}" PARENT_SCOPE)
+  elseif (CMAKE_SYSTEM_NAME STREQUAL "Darwin")
+    set(${out_rid} "osx-arm64" PARENT_SCOPE)
+  else()
+    set(${out_rid} "win-${_cpu}" PARENT_SCOPE)
+  endif()
+endfunction()
+
 if (NOT _ort_home)
   _onnxsim_ort_asset(_ort_stem _ort_ext)
+  set(_ort_nuget OFF)
   if (ONNXSIM_ORT_URL)
     set(_ort_url "${ONNXSIM_ORT_URL}")
   else()
+    set(_ort_nuget ON)
+    set(_ort_ext "nupkg")
     set(_ort_url
-      "https://github.com/microsoft/onnxruntime/releases/download/v${ONNXSIM_ORT_VERSION}/${_ort_stem}.${_ort_ext}")
+      "https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime/${ONNXSIM_ORT_VERSION}/microsoft.ml.onnxruntime.${ONNXSIM_ORT_VERSION}.nupkg")
   endif()
 
   set(_ort_root "${CMAKE_BINARY_DIR}/prebuilt-ort")
@@ -86,7 +110,28 @@ if (NOT _ort_home)
       list(GET _ort_dl_status 1 _ort_dl_msg)
       message(FATAL_ERROR "Failed to download ONNX Runtime from ${_ort_url}: ${_ort_dl_msg}")
     endif()
-    file(ARCHIVE_EXTRACT INPUT "${_ort_archive}" DESTINATION "${_ort_root}")
+    if (_ort_nuget)
+      # the package is a zip: its headers and this host's native libraries become the tarball layout
+      _onnxsim_ort_rid(_ort_rid)
+      set(_ort_pkg "${_ort_root}/nupkg")
+      file(ARCHIVE_EXTRACT INPUT "${_ort_archive}" DESTINATION "${_ort_pkg}"
+           PATTERNS "build/native/include/*" "runtimes/${_ort_rid}/native/*")
+      file(GLOB _ort_headers "${_ort_pkg}/build/native/include/*")
+      file(GLOB _ort_natives "${_ort_pkg}/runtimes/${_ort_rid}/native/*")
+      if (NOT _ort_natives)
+        message(FATAL_ERROR "The ONNX Runtime NuGet package has no runtimes/${_ort_rid}/native libraries. "
+                            "Set ONNXSIM_ORT_HOME or ONNXSIM_ORT_URL.")
+      endif()
+      file(COPY ${_ort_headers} DESTINATION "${_ort_home}/include")
+      file(COPY ${_ort_natives} DESTINATION "${_ort_home}/lib")
+      if (EXISTS "${_ort_home}/lib/libonnxruntime.so")
+        # the library's SONAME is libonnxruntime.so.1, the name the tarballs also carried
+        file(CREATE_LINK "libonnxruntime.so" "${_ort_home}/lib/libonnxruntime.so.1" SYMBOLIC)
+      endif()
+      file(REMOVE_RECURSE "${_ort_pkg}")
+    else()
+      file(ARCHIVE_EXTRACT INPUT "${_ort_archive}" DESTINATION "${_ort_root}")
+    endif()
     if (NOT EXISTS "${_ort_home}/include")
       message(FATAL_ERROR
         "Extracted ${_ort_archive} but ${_ort_home}/include is missing; the "

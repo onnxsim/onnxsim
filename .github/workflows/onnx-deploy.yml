@@ -77,14 +77,12 @@ jobs:
 
       - name: Download ONNX Runtime ${{ env.ORT_VERSION_OLDER }} (build headers + first runtime target)
         run: |
-          curl -sL -o ort_older.tgz "https://github.com/microsoft/onnxruntime/releases/download/v${{ env.ORT_VERSION_OLDER }}/onnxruntime-linux-x64-${{ env.ORT_VERSION_OLDER }}.tgz"
-          tar xzf ort_older.tgz
+          scripts/ci/fetch_ort.sh "${{ env.ORT_VERSION_OLDER }}" .
           echo "ORT_OLDER_HOME=$PWD/onnxruntime-linux-x64-${{ env.ORT_VERSION_OLDER }}" >> "$GITHUB_ENV"
 
       - name: Download ONNX Runtime ${{ env.ORT_VERSION_NEWER }} (second runtime target -- proves the ABI isn't tied to one build)
         run: |
-          curl -sL -o ort_newer.tgz "https://github.com/microsoft/onnxruntime/releases/download/v${{ env.ORT_VERSION_NEWER }}/onnxruntime-linux-x64-${{ env.ORT_VERSION_NEWER }}.tgz"
-          tar xzf ort_newer.tgz
+          scripts/ci/fetch_ort.sh "${{ env.ORT_VERSION_NEWER }}" .
           echo "ORT_NEWER_HOME=$PWD/onnxruntime-linux-x64-${{ env.ORT_VERSION_NEWER }}" >> "$GITHUB_ENV"
 
       - name: Configure (headers from the older release only)
