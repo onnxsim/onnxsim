@@ -1641,3 +1641,18 @@ record's bias from -inf to 0). Nothing else crosses per token.
 first, 0.0105 median, 0.0134 worst. PLaMo 3 runs on programs our scheduler wrote, every layer, at the compiler's
 accuracy, a little faster with eight times the context. (Prompt tokens go one a pass; blocks of 4 would cut the prompt's
 2 s about fourfold. The int4 GPTQ path of plamo3_npu.py, 53 ms/token, halves weight bytes; our layers are int8.)
+
+**Blocks of 4 tokens** (`--rows 4`): a layer program of 4 rows costs about what one of 1 row does (2.41 against 2.39 ms),
+so one set of 4-row blobs serves both: the prompt goes 4 tokens a pass, a generated token is a block with one real row
+(the rest zeros, their outputs dropped). The mask splits in two: cache slots open through q x k^T's table bias as
+before, and causality inside the block is a fixed pattern written once into each graph's input (a padded row sees only
+rows before it, never a real row a later one).
+
+| rows a pass | prompt (28 tokens) | ms per generated token |
+|---|---|---|
+| 1 | 2.01 s | 64 |
+| 4 | 0.61 s | 68 |
+
+The same translation, 10 of 10 tokens the reference's greedy choices. A longer paragraph (107 prompt tokens, 104
+generated, positions to 211): prompt 1.98 s, 66 ms per token, 104 of 104 the reference's choices, logit error median
+0.0089, worst 0.0225.

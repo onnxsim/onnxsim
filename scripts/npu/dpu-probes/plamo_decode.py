@@ -1,5 +1,6 @@
-"""PLaMo 3 Translate 2B decoding with every decoder layer a program of ours (attn_long_verify.program(layer=True): one
-token a pass, the 2048-slot caches in each layer graph's own input, streamed from DDR head by head), the LM head and the
+"""PLaMo 3 Translate 2B decoding with every decoder layer a program of ours (attn_long_verify.program(layer=True): a
+block of --rows tokens a pass (4: the prompt 4 tokens a pass, a generated token a block of one real row; a pass costs
+the same as one of 1 row), the 2048-slot caches in each layer graph's own input, streamed from DDR head by head), the LM head and the
 embeddings from an export of ../plamo3/plamo3_npu.py (its head.blob and embed.npy).
 
   build: the 24 layer blobs from the checkpoint (per-output-column int8 weights, as real_layer_verify.py), into OUT.
@@ -9,7 +10,7 @@ Each pass writes the token's hidden state, cos and sin of its position into a la
 token's k row and v column (v^T is the cache's layout) into the caches there and opens the slot in q x k^T's table (the
 bias of its record goes from -inf to 0): nothing else crosses per token.
 
-Usage: NPU_COMPILER_SRC=... python plamo_decode.py build CHECKPOINT OUT
+Usage: NPU_COMPILER_SRC=... python plamo_decode.py build CHECKPOINT OUT [--rows 4]
        NPU_COMPILER_SRC=... TOKENIZER_PYTHON=... python plamo_decode.py run CHECKPOINT OUT HEAD_DIR [--text ...] [--check]
 """
 import argparse
@@ -32,11 +33,11 @@ import plamo3_npu as P  # noqa: E402
 import plamo3_reference as R  # noqa: E402  (on the path through plamo3_npu)
 
 H, NKV, HD = A.H, A.NKV, A.HD
-L, S = RL.L, RL.S
-Cn = L - S
+L = RL.L
 
 
-def build(checkpoint, out):
+def build(checkpoint, out, S):
+    Cn = L - S
     os.makedirs(out, exist_ok=True)
     work = tempfile.mkdtemp(prefix="plamo_decode_")
     rng = np.random.default_rng(0)
@@ -57,7 +58,7 @@ def build(checkpoint, out):
                     q_d0=q(w["Wd"][:Fh], w["sd"]), q_d1=q(w["Wd"][Fh:], w["sd"]))
         blob, tk_table, _ = AL.program(skeleton, S, Cn, w, kern, per_head=True, layer=True)
         bias = np.full(L, -np.inf, np.float32)
-        bias[:S] = 0  # the token itself; cache slots open as they fill
+        bias[:S] = 0  # the block's own rows (the mask orders them); cache slots open as they fill
         with open(path + ".part", "wb") as f:
             f.write(blob)
         os.replace(path + ".part", path)
@@ -65,7 +66,7 @@ def build(checkpoint, out):
             f.write(tk_table(bias))
         print("layer %d built in %.0f s, %.0f MB" % (i, time.time() - t, len(blob) / 2**20), flush=True)
     offs, head, size = AL.layout(S, Cn)
-    json.dump({"layers": model.L, "pattern": model.pattern, "offs": offs, "size": size}, open(os.path.join(out, "ours.json"), "w"))
+    json.dump({"layers": model.L, "pattern": model.pattern, "offs": offs, "size": size, "rows": S}, open(os.path.join(out, "ours.json"), "w"))
 
 
 class Ours:
@@ -75,7 +76,9 @@ class Ours:
         import zenpu
 
         meta = json.load(open(os.path.join(out, "ours.json")))
-        self.meta = {"rows": 1, "cache_len": Cn, "layers": meta["layers"]}
+        self.S = S = meta.get("rows", 1)
+        self.Cn = Cn = L - S
+        self.meta = {"rows": S, "cache_len": Cn, "layers": meta["layers"]}
         self.offs, self.pattern = meta["offs"], meta["pattern"]
         dev = zenpu.Device(turbo=turbo)
         self.layers, self.raw, self.y = [], [], []
@@ -86,6 +89,11 @@ class Ours:
             raw[...] = 0
             table = open(os.path.join(out, "table%02d.bin" % i), "rb").read()
             raw[self.offs["tk"]:self.offs["tk"] + len(table)] = np.frombuffer(table, np.uint8)
+            if S > 1:  # causality inside the block, for every step (a padded row sees only itself and rows before it)
+                mask = np.zeros((S, L), np.float16)
+                mask[:, :S][np.triu(np.ones((S, S), bool), 1)] = -65504
+                b = np.tile(mask, (A.G, 1)).view(np.uint8).reshape(-1)
+                raw[self.offs["mask"]:self.offs["mask"] + len(b)] = b
             self.layers.append(g)
             self.raw.append(raw)
             self.y.append(next(iter(g.outputs.values())).reshape(-1))
@@ -102,13 +110,18 @@ class Ours:
         self.raw[i][self.offs[name] + at:self.offs[name] + at + len(b)] = b
 
     def feed(self, tokens, logits_rows):
-        if len(tokens) != 1 or self.pos >= Cn:
-            raise ValueError("one token a pass, at most %d positions" % Cn)
+        """Up to `rows` tokens in one pass (the rest of the block padded with zeros); the logits after each of
+        `logits_rows`."""
+        S, Cn, n = self.S, self.Cn, len(tokens)
+        if not 0 < n <= S or self.pos + n > Cn:
+            raise ValueError("%d tokens at position %d: a pass holds %d, the cache %d" % (n, self.pos, S, Cn))
         pos, e = self.pos, 2
-        x = np.asarray(self.embed[tokens[0]], np.float32).reshape(1, H).astype(np.float16)
+        x = np.zeros((S, H), np.float16)
+        x[:n] = np.asarray(self.embed[np.asarray(tokens)], np.float32)
         tables = {}
+        at = np.arange(pos, pos + S, dtype=np.float64)[:, None]
         for full, (inv, conc) in self.rope.items():
-            ang = np.concatenate([pos * inv, pos * inv])[None]
+            ang = np.concatenate([at * inv, at * inv], -1)
             tables[full] = ((np.cos(ang) * conc).astype(np.float16), (np.sin(ang) * conc).astype(np.float16))
         for i, g in enumerate(self.layers):
             cos, sin = tables[(i + 1) % self.pattern == 0]
@@ -119,19 +132,22 @@ class Ours:
             g.run()
             self.layer_s[i] += time.perf_counter() - t
             y = self.y[i]
-            x = y[:H].reshape(1, H).copy()
-            k = y[H:H + NKV * HD].reshape(NKV, HD)
-            v = y[H + NKV * HD:H + 2 * NKV * HD].reshape(NKV, HD)
+            x = y[:S * H].reshape(S, H).copy()
+            k = y[S * H:S * H + NKV * S * HD].reshape(NKV, S, HD)
+            v = y[S * H + NKV * S * HD:S * H + 2 * NKV * S * HD].reshape(NKV, S, HD)
             kc = self.raw[i][self.offs["kc"]:self.offs["kc"] + NKV * Cn * HD * e].view(np.float16).reshape(NKV, Cn, HD)
             vtc = self.raw[i][self.offs["vtc"]:self.offs["vtc"] + NKV * HD * Cn * e].view(np.float16).reshape(NKV, HD, Cn)
-            kc[:, pos] = k
-            vtc[:, :, pos] = v
+            kc[:, pos:pos + n] = k[:, :n]
+            vtc[:, :, pos:pos + n] = v[:, :n].transpose(0, 2, 1)
             tk = self.raw[i][self.offs["tk"]:self.offs["tk"] + NKV * L * 16].view(np.float32).reshape(NKV, L, 4)
-            tk[:, S + pos, 3] = 0.0  # the slot's bias: open
-        self.pos += 1
-        self.head.view("hidden", (1, H))[...] = x.astype(np.float32)
-        self.head.run()
-        return [self.head.view("logits", (-1,)).copy()]
+            tk[:, S + pos:S + pos + n, 3] = 0.0  # the slots' bias: open
+        self.pos += n
+        logits = []
+        for r in logits_rows:
+            self.head.view("hidden", (1, H))[...] = x[r:r + 1].astype(np.float32)
+            self.head.run()
+            logits.append(self.head.view("logits", (-1,)).copy())
+        return logits
 
 
 def main():
@@ -144,9 +160,10 @@ def main():
     ap.add_argument("--target", default="Japanese")
     ap.add_argument("--max-new", type=int, default=40)
     ap.add_argument("--check", action="store_true")
+    ap.add_argument("--rows", type=int, default=4, help="build: tokens a pass (1 or 4)")
     a = ap.parse_args()
     if a.what == "build":
-        build(a.checkpoint, a.out)
+        build(a.checkpoint, a.out, a.rows)
         return
     P.Npu = lambda out, turbo: Ours(out, a.head_dir, a.checkpoint, turbo)  # plamo3_npu.run() on our programs
     P.run(a.checkpoint, a.out, a.text, a.target, a.max_new, False, a.check)
