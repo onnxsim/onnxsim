@@ -121,6 +121,29 @@ def test_k_split_rule_and_add_fields():
     )
 
 
+def test_int4_chunks_are_twice_the_int8_ones():
+    import linear_block as LB
+
+    # int8 chunks as before: PLaMo 3's gate/up 160, down halves 80, qkv one head (128)
+    assert (LB.chunk(2560, 20480), LB.chunk(5120, 2560), LB.chunk(2560, 4096)) == (
+        160,
+        80,
+        128,
+    )
+    # int4 blocks (16-byte records, then two weights a byte) take chunks up to the same CHUNK_BYTES; the compiler's own
+    # one-chunk int4 templates of 320 x 2560 and 320 x 3072 (497 KB) are one task
+    assert LB.block_bytes(3072, 320, int4=True) == 16 * 320 + 3072 * 320 // 2 == 496640
+    assert LB.block_bytes(2560, 160) == LB.chunk.__globals__["N"].weight_bytes(
+        2560, 160, 1
+    )
+    assert (
+        LB.chunk(2560, 20480, int4=True),
+        LB.chunk(5120, 2560, int4=True),
+        LB.chunk(3072, 2560, int4=True),
+        LB.chunk(2560, 4096, int4=True),
+    ) == (320, 160, 320, 256)
+
+
 def test_softmax_scalars_match_the_compiler():
     # the words at 80..143 of the compiler's softmax argument block for [1, 384, 271] (192 rows a SHAVE unit)
     import shave_task as ST

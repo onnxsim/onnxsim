@@ -36,6 +36,14 @@ H, NKV, HD = A.H, A.NKV, A.HD
 L = RL.L
 
 
+def int4_chunks():
+    """{layer: (K, output channels a task)} of the int4 layers: LB.chunk()'s int4 sizes, twice the int8 ones but for qkv,
+    whose chunk stays one head (written head-major)."""
+    Hd, LB = LV.F // 2, LV.LB
+    return {"qkv": (H, HD), "o": (A.NH * HD, LB.chunk(A.NH * HD, H, int4=True)), "gu": (H, LB.chunk(H, 2 * LV.F, int4=True)),
+            "dh": (Hd, LB.chunk(Hd, H, int4=True))}
+
+
 def build(checkpoint, out, S, int4=None):
     """`int4`: a directory of GPTQ codes (plamo3_gptq.py --group 0: NN.npz of qkv, o, gu, d codes [N, K] in -8 .. 7 and
     per-column scales), for int4 layers (palette tasks); else per-column int8 from the checkpoint."""
@@ -46,9 +54,8 @@ def build(checkpoint, out, S, int4=None):
     skeleton, _, kern = A.setup(work, rng)
     LV.mlp_setup(work, rng, {}, kern)
     AL.shaped(work, kern, S, L)
-    if int4:  # the same chunks, int4 templates
-        Hd = LV.F // 2
-        for name, (Kin, c) in (("qkv", (H, HD)), ("o", (A.NH * HD, 128)), ("gu", (H, LV.LB.chunk(H, 2 * LV.F))), ("dh", (Hd, LV.LB.chunk(Hd, H)))):
+    if int4:
+        for name, (Kin, c) in int4_chunks().items():
             kern[name] = LV.MLP.linear_template4(work, 4, Kin, c, rng)
     model = R.Plamo3Reference.from_checkpoint(checkpoint)
     q = lambda W, s: {"weights": W.T.reshape(W.shape[1], W.shape[0], 1, 1).copy(), "w_scale": s.astype(np.float32), "bias": None}  # noqa: E731

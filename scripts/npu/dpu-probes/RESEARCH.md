@@ -1680,3 +1680,53 @@ The same translation (今日はいい天気だから、公園を散歩しよう�
 the int4 codes', the programs add nothing visible. On the long paragraph (107 + 102 tokens): 39 ms per token, 95 of 102
 the reference's choices (int4 GPTQ's own drift), a fluent translation. Our int4 layers decode 20 % faster than the
 compiler's with eight times the context.
+
+### int4 chunks twice the int8 ones (`linear_block.chunk(..., int4=True)`, `plamo_decode.int4_chunks()`)
+
+An int4 block is half an int8 one (16-byte records, then two weights a byte: `block_bytes()`), so under the same
+`CHUNK_BYTES` a task takes twice the output channels. The compiler makes one task of every such one-chunk int4 template
+it was given (320 x 2560 and 320 x 3072, 415 and 497 KB; 160 x 5120; 256 x 2560); 640 x 2560 (829 KB) it splits in two.
+PLaMo 3's int4 layers: gate/up 160 -> 320 columns a task (128 -> 64 tasks), o 128 -> 320 (20 -> 8), down's halves
+80 -> 160 (2 x 32 -> 2 x 16); qkv stays one head a task (its output is written head-major, a chunk a head). 244 layer tasks
+become 136. The weight buffers do not grow: the largest block (o's, 497 KB) is under the 512 KB of a cache head's v^T rows
+they already hold, and the 4-row program still ends at 0x1cd800.
+
+With fewer loads, a later SHAVE stage's doorbells and a barrier push could fall before the same load, the push first;
+`check_pushes()` takes the entry right after a push as its landing and found a doorbell write there. A push now goes
+last, right before its load. Every program built before stays byte for byte the same: 15 int8 programs (attention half
+and whole layer at 1, 4, 16 tokens with the cache on chip, the 2048-slot layer at 1 and 4, the MLPs at F = 2048 and
+10240) and the int4 layers built with the old chunks.
+
+**Device** (PLaMo 3 layers 0 and 7 with their GPTQ codes, 4 rows, 100 cache slots open; the two builds alternated in one
+process, 60 rounds; medians, ms a layer):
+
+| chunks | layer tasks | run 1 | run 2 | outputs |
+|---|---|---|---|---|
+| qkv 128, o 128, gate/up 160, down 80 | 244 | 1.472 | 1.542 | |
+| qkv 128, o 320, gate/up 320, down 160 | 136 | 1.391 | 1.450 | bit-equal |
+
+Whole decode (`plamo_decode.py run --check`, the prompt and the reference as before): 39 -> 37 ms per generated token,
+the same translation, the same 8 of 9 greedy choices and logit errors (first 0.1695, median 0.2327, worst 0.3250).
+
+**Where an int4 layer's time goes.** Not the weight stream: a build whose layer loads move only the 16-byte records
+(4 % of the bytes; the weights left as whatever was in the buffer) takes as long as the real one (1.82 against 1.80-1.84
+ms, two runs each), and the loads all on one DMA list or each split over both lists change nothing either. The DPU is the
+limit. One layer of [4, 2560] x [2560, 10240] alone in a program of ours (after an RMSNorm stage; error 0.00055 in every
+form):
+
+| weights | output channels a task | tasks | ms |
+|---|---|---|---|
+| int8 | 160 | 64 | 0.66-0.69 |
+| int4 (palette) | 80 | 128 | 0.45-0.49 |
+| int4 (palette) | 160 | 64 | 0.41-0.45 |
+| int4 (palette) | 320 | 32 | 0.39-0.43 |
+| int4, `wmode` I4 (3) without the palette | 320 | 32 | 0.38-0.40 |
+| int4, `wt_dense_opt_en` | 320 | 32 | 0.38-0.39 |
+| int4, the tokens seen as x = 4, y = 1 | 320 | 32 | 0.39-0.40 |
+
+(The compiler's own blob of the int4 layer: 0.51-0.54 ms.) Past the launch (~0.08 ms) that is about 87 G int4 weights a
+second, 44 GB/s of int4 bytes, whatever the DMA does; a task costs about 0.6 us more. The I4 weight mode is right too
+(fp16 activations, the weights' two's complement nibbles, the records' scale), but no faster than the palette. A whole
+layer: about 97 M weights, 1.1 ms of it; the attention half's core (2048 keys, head by head) and the SHAVE stages
+the rest. Programs of 256, 512, 1024 and 2048 keys (random int4 weights; a probe build with the scores buffer made
+large enough for the MLP's sums) took 1.28, 1.28, 1.30 and 1.34 ms: a shorter cache would gain 0.06 ms a layer at most.

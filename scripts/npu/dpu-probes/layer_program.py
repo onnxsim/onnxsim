@@ -264,7 +264,9 @@ class Program:
         def load(j):
             wait = load_wait(j)
             out = []
-            for kind, arg in before.get(j, []):
+            # a barrier push goes right before the load: check_pushes() takes the next entry's signal as the push's
+            # landing (with int4's fewer, larger chunks a later stage's doorbells can share a load with a push)
+            for kind, arg in sorted(before.get(j, []), key=lambda x: x[0] == "push"):
                 if kind == "descriptors":
                     out += [x + (False,) for x in descriptors(arg, wait)]
                 elif kind == "push":
