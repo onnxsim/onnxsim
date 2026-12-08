@@ -1,6 +1,6 @@
 """Device check with PLaMo 3's own weights: one decode step of a real decoder layer (attn_long_verify.program(layer=True):
 the 2048-slot caches streamed from DDR, head by head) on a real hidden state and real caches, against the fp32 model
-(axera/plamo3_reference.py), numpy on the same int8 weights, and the compiler's blob of the same int8 graph.
+(../plamo3/plamo3_reference.py), numpy on the same int8 weights, and the compiler's blob of the same int8 graph.
 
 The reference runs a sequence of T + 1 tokens through layers 0 .. i; layer i's input row T is the step's x, its
 post-RoPE keys and values of positions 0 .. T - 1 the caches (slots T .. C - 1 masked), its output row T and position
@@ -22,7 +22,7 @@ import layer_verify as LV
 import mlp_verify as MLP
 import numpy as np
 
-sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "axera"))
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "plamo3"))
 import plamo3_reference as R  # noqa: E402
 
 H, NH, NKV, HD = A.H, A.NH, A.NKV, A.HD
