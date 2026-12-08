@@ -27,11 +27,8 @@ on:
   workflow_dispatch:
   pull_request:
     paths:
-      - "onnxsim/tflite_export.py"
       - "onnxsim/onnx2tf_export.py"
-      - "tests/test_tflite_export.py"
       - "tests/test_onnx2tf_export.py"
-      - "tests/test_tflite_export_torchvision.py"
       - ".github/workflows/tflite-integration.yml"
       - "onnxsim/__init__.py"
       - "onnxsim/onnx_simplifier.py"
@@ -76,7 +73,7 @@ jobs:
           path: ./wheelhouse/*.whl
 
   test:
-    name: Convert to TFLite (builtin + onnx2tf backends)
+    name: Convert to TFLite (onnx2tf backend)
     needs: build
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -110,6 +107,4 @@ jobs:
         working-directory: ${{ runner.temp }}
         run: |
           pytest -v \
-            "$GITHUB_WORKSPACE/tests/test_tflite_export.py" \
-            "$GITHUB_WORKSPACE/tests/test_onnx2tf_export.py" \
-            "$GITHUB_WORKSPACE/tests/test_tflite_export_torchvision.py"
+            "$GITHUB_WORKSPACE/tests/test_onnx2tf_export.py"

@@ -30,8 +30,6 @@ on:
     paths:
       - "onnxsim/einsum_decompose.py"
       - "onnxsim/gridsample_plan.py"
-      - "onnxsim/coreml_export.py"
-      - "onnxsim/tflite_export.py"
       - "onnxsim/onnx_simplifier.py"
       - "onnxsim/__init__.py"
       - "tests/test_nerfstudio_onnx_export.py"

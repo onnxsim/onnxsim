@@ -388,25 +388,8 @@ def _make_runner(
         return _TinygradProxy(
             model_bytes, header.get("device"), header.get("options"), work_dir
         )
-    if runtime == "tpu_mlir":
-        from .tpu_mlir import TpuMlirRunner
-
-        if server is None:
-            raise proto.RPCError("TPU-MLIR runner requires an RPC server configuration")
-        options = dict(server.tpu_mlir_options)
-        model_options = header.get("options") or {}
-        for name in (
-            "quantize",
-            "calibration_table",
-            "opt",
-            "do_winograd",
-            "matmul_perchannel",
-        ):
-            if name in model_options:
-                options[name] = model_options[name]
-        return TpuMlirRunner(model_bytes, options, work_dir)
     raise proto.RPCError(
-        f"unknown runtime {runtime!r} (expected 'onnxruntime', 'tinygrad' or 'tpu_mlir')"
+        f"unknown runtime {runtime!r} (expected 'onnxruntime' or 'tinygrad')"
     )
 
 
@@ -578,7 +561,6 @@ class RPCServer(socketserver.ThreadingTCPServer):
         work_dir: Optional[str] = None,
         max_blob_bytes: int = proto.DEFAULT_MAX_BLOB_BYTES,
         verbose: bool = False,
-        tpu_mlir_options: Optional[Dict[str, Any]] = None,
     ):
         super().__init__((host, port), _Handler)
         self.key = key
@@ -586,7 +568,6 @@ class RPCServer(socketserver.ThreadingTCPServer):
         os.makedirs(self.work_dir, exist_ok=True)
         self.max_blob_bytes = max_blob_bytes
         self.verbose = verbose
-        self.tpu_mlir_options = dict(tpu_mlir_options or {})
         self.stats: Dict[str, int] = {}
         self._thread: Optional[threading.Thread] = None
 
@@ -602,11 +583,6 @@ class RPCServer(socketserver.ThreadingTCPServer):
             "platform": platform.platform(),
             "machine": platform.machine(),
             "python": sys.version.split()[0],
-            "tpu_mlir": {
-                "enabled": bool(self.tpu_mlir_options.get("ssh_host")),
-                "chip": self.tpu_mlir_options.get("chip", "cv181x"),
-                "quantize": self.tpu_mlir_options.get("quantize", "BF16"),
-            },
             "onnx": onnx.__version__,
         }
         try:

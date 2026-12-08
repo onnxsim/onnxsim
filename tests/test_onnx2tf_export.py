@@ -25,8 +25,7 @@ pytest.importorskip("tensorflow", reason="tensorflow is not installed")
 import onnxruntime as ort  # noqa: E402  (imported after the availability checks)
 import tensorflow as tf  # noqa: E402
 
-import onnxsim  # noqa: E402
-from onnxsim import onnx2tf_export, tflite_export  # noqa: E402
+from onnxsim import onnx2tf_export  # noqa: E402
 
 
 def _model(
@@ -126,13 +125,6 @@ def test_no_network_dependency_and_no_stray_files(tmp_path, monkeypatch):
     assert list(tmp_path.iterdir()) == []
 
 
-def test_tflite_export_backend_dispatch_matches_direct_call():
-    model = _relu_model()
-    a = tflite_export.convert_to_tflite(model, backend="onnx2tf")
-    b = onnx2tf_export.convert_to_tflite_via_onnx2tf(model)
-    assert a == b
-
-
 def test_cnn_pipeline_matches_onnxruntime():
     model = _cnn_model()
     x = np.random.RandomState(1).randn(1, 3, 8, 8).astype(np.float32)
@@ -140,7 +132,7 @@ def test_cnn_pipeline_matches_onnxruntime():
         model.SerializeToString(), providers=["CPUExecutionProvider"]
     )
     expected = sess.run(None, {"x": x})[0]
-    tflite_model = onnxsim.export_tflite(model, backend="onnx2tf")
+    tflite_model = onnx2tf_export.export_tflite_via_onnx2tf(model)
     actual = _run_tflite(tflite_model, x)
     np.testing.assert_allclose(expected, actual, rtol=1e-3, atol=1e-3)
 

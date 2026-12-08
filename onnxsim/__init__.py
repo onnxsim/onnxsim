@@ -61,7 +61,6 @@ from onnxsim.calibration_pick import (
     worst_output_sqnr,
 )
 from onnxsim.compile_training import TrainingLoop, compile_training_loop
-from onnxsim.coreml_export import export_coreml
 from onnxsim.d2quant import apply_dac, apply_dsq
 from onnxsim.daq import apply_daq
 from onnxsim.deepseek_fp8 import apply_deepseek_fp8, quantize_dequantize_block_fp8
@@ -75,27 +74,6 @@ from onnxsim.drop_by_drop import (
 )
 from onnxsim.duquant import apply_duquant
 from onnxsim.easyquant import apply_easyquant
-from onnxsim.edgetpu_export import (
-    EDGETPU_SUPPORTED_TFLITE_OPS,
-    EdgeTPUCompatibilityReport,
-    EdgeTPUCompileResult,
-    EdgeTPUExportResult,
-    EdgeTPUNodeFinding,
-    EdgeTPUTfliteOpFinding,
-    TfliteCompatibilityReport,
-    check_onnx_for_edgetpu,
-    check_tflite_for_edgetpu,
-    compile_for_edgetpu,
-    edgetpu_compiler_version,
-    edgetpu_setup_hint,
-    export_edgetpu,
-    find_edgetpu_compiler,
-    find_edgetpu_library,
-    has_litert,
-    make_litert_interpreter,
-    quantize_for_edgetpu,
-    run_litert,
-)
 from onnxsim.embedding_quantization import (
     quantize_embedding_binary,
     quantize_embedding_int8,
@@ -444,11 +422,6 @@ from onnxsim.qwen_drive_planning_expert_reconstruct import (
 )
 from onnxsim.rotatekv import apply_rotatekv
 from onnxsim.rptq import apply_rptq_reorder
-from onnxsim.rustnn_runtime import (
-    RustnnSession,
-    find_unsupported_webnn_ops,
-    probe_rustnn,
-)
 from onnxsim.sam2_export import export_sam2_model
 from onnxsim.slim_llm import apply_slim_llm
 from onnxsim.smoothquant import apply_smoothquant
@@ -456,9 +429,7 @@ from onnxsim.spinquant import apply_spinquant
 from onnxsim.spqr import quantize_weight_only_spqr
 from onnxsim.squeezellm import quantize_weight_only_squeezellm
 from onnxsim.svdquant import apply_svdquant
-from onnxsim.tensorrt_sparsity import convert_matmul_to_gemm
 from onnxsim.tesseraq import apply_tesseraq
-from onnxsim.tflite_export import export_tflite
 from onnxsim.torch_training import (
     compile_torch_training_loop,
     export_torch_module_to_onnx,
@@ -467,21 +438,6 @@ from onnxsim.transformers_export import (
     export_causal_lm_static_cache,
     export_transformers_model,
 )
-from onnxsim.webgpu_custom_kernel_runtime import (
-    SplitAroundNode,
-    split_around_node,
-    split_model,
-)
-from onnxsim.webgpu_kernel_metadata import (
-    WebgpuKernelBinding,
-    WebgpuKernelSpec,
-    WebgpuKernelStep,
-    attach_webgpu_kernel,
-    list_webgpu_kernels,
-    read_webgpu_kernel,
-)
-from onnxsim.webgpu_tinygrad_codegen import generate_conv_kernel, generate_resize_kernel
-from onnxsim.xnnpack_codegen import export_xnnpack_c, generate_xnnpack_c
 from onnxsim.zeroquant import apply_zeroquant
 
 from .version import version as __version__
@@ -712,23 +668,8 @@ __all__ = [
     "analyze_pruning_sensitivity",
     "PruningSensitivityReport",
     "PruningLayerSensitivity",
-    "convert_matmul_to_gemm",
-    "WebgpuKernelBinding",
-    "WebgpuKernelSpec",
-    "WebgpuKernelStep",
-    "attach_webgpu_kernel",
-    "list_webgpu_kernels",
-    "read_webgpu_kernel",
-    "generate_conv_kernel",
-    "generate_resize_kernel",
-    "SplitAroundNode",
-    "split_around_node",
-    "RustnnSession",
-    "find_unsupported_webnn_ops",
-    "probe_rustnn",
     "chain_slim",
     "chain_slim_base",
-    "split_model",
     "workaround_ort_matmul_nbits_axis0_bug",
     "quantize_attention_dynamic",
     "quantize_dynamic",
@@ -900,29 +841,6 @@ __all__ = [
     "export_sam2_model",
     "export_drivetransformer_model",
     "export_mlir",
-    "export_coreml",
-    "export_tflite",
-    "EDGETPU_SUPPORTED_TFLITE_OPS",
-    "EdgeTPUCompatibilityReport",
-    "EdgeTPUCompileResult",
-    "EdgeTPUExportResult",
-    "EdgeTPUNodeFinding",
-    "EdgeTPUTfliteOpFinding",
-    "TfliteCompatibilityReport",
-    "check_onnx_for_edgetpu",
-    "check_tflite_for_edgetpu",
-    "compile_for_edgetpu",
-    "edgetpu_compiler_version",
-    "edgetpu_setup_hint",
-    "export_edgetpu",
-    "find_edgetpu_compiler",
-    "find_edgetpu_library",
-    "has_litert",
-    "make_litert_interpreter",
-    "quantize_for_edgetpu",
-    "run_litert",
-    "generate_xnnpack_c",
-    "export_xnnpack_c",
     "apply_attention_quantization_cpp",
     "apply_zeroquant_cpp",
     "apply_intactkv_cpp",
