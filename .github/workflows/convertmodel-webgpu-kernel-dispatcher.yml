@@ -206,7 +206,6 @@ on:
       - "scripts/convertmodel/test/webgpu_kernel_tuning_multi_conv_fixture.json"
       - "scripts/convertmodel/test/webgpu_kernel_tuning_multi_conv_fixture.onnx"
       - "scripts/convertmodel/webnn.mjs"
-      - "onnxsim/webgpu_kernel_tuning.py"
       - "scripts/convertmodel/test/make_webgpu_kernel_fixture.py"
       - "scripts/convertmodel/test/make_webgpu_tinygrad_codegen_fixture.py"
       - "scripts/convertmodel/test/make_webgpu_custom_kernel_runtime_fixture.py"
@@ -238,9 +237,6 @@ on:
       - "scripts/convertmodel/style.css"
       - "scripts/convertmodel/index.html"
       - "scripts/convertmodel/package.json"
-      - "onnxsim/webgpu_kernel_metadata.py"
-      - "onnxsim/webgpu_tinygrad_codegen.py"
-      - "onnxsim/webgpu_custom_kernel_runtime.py"
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}

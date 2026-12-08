@@ -222,7 +222,7 @@ set(ONNXSIM_BLAKE3_COMPILE_DEFS
     BLAKE3_NO_SSE2 BLAKE3_NO_SSE41 BLAKE3_NO_AVX2 BLAKE3_NO_AVX512
     BLAKE3_USE_NEON=0)
 
-add_library(onnxsim onnxsim/onnxsim.cpp onnxsim/quantize_core.cpp onnxsim/constant_folding.cpp onnxsim/partial_shape_eval.cpp onnxsim/model_prep.cpp onnxsim/contrib_schemas.cpp onnxsim/bev_custom_op_schemas.cpp onnxsim/qonnx_schemas.cpp onnxsim/custom_optimizer_passes.cpp onnxsim/function_rewriter.cpp onnxsim/profiler.cpp onnxsim/model_info.cpp onnxsim/sym_expr.cpp onnxsim/sym_value_eval.cpp onnxsim/sym_shape_infer.cpp onnxsim/shaping_rules.cpp onnxsim/model_metrics.cpp onnxsim/memory_planning.cpp onnxsim/xnnpack_codegen.cpp onnxsim/precision_estimator.cpp onnxsim/qat_graph_builder.cpp onnxsim/graph_grad.cpp onnxsim/graph_grad_model.cpp onnxsim/qat_entry.cpp onnxsim/lora_entry.cpp onnxsim/tensor_pool.cpp onnxsim/tensor_pool_gguf.cpp onnxsim/tensor_pool_hash.cpp onnxsim/gemm_fusion_backend.cpp onnxsim/attention_fusion_backend.cpp onnxsim/finetune_entry.cpp ${ONNXSIM_BLAKE3_SOURCES})
+add_library(onnxsim onnxsim/onnxsim.cpp onnxsim/quantize_core.cpp onnxsim/constant_folding.cpp onnxsim/partial_shape_eval.cpp onnxsim/model_prep.cpp onnxsim/contrib_schemas.cpp onnxsim/bev_custom_op_schemas.cpp onnxsim/qonnx_schemas.cpp onnxsim/custom_optimizer_passes.cpp onnxsim/function_rewriter.cpp onnxsim/profiler.cpp onnxsim/model_info.cpp onnxsim/sym_expr.cpp onnxsim/sym_value_eval.cpp onnxsim/sym_shape_infer.cpp onnxsim/shaping_rules.cpp onnxsim/model_metrics.cpp onnxsim/memory_planning.cpp onnxsim/precision_estimator.cpp onnxsim/qat_graph_builder.cpp onnxsim/graph_grad.cpp onnxsim/graph_grad_model.cpp onnxsim/qat_entry.cpp onnxsim/lora_entry.cpp onnxsim/tensor_pool.cpp onnxsim/tensor_pool_gguf.cpp onnxsim/tensor_pool_hash.cpp onnxsim/gemm_fusion_backend.cpp onnxsim/attention_fusion_backend.cpp onnxsim/finetune_entry.cpp ${ONNXSIM_BLAKE3_SOURCES})
 
 if (ONNXSIM_BUILTIN_REMOTE_EXECUTOR)
   target_sources(onnxsim PRIVATE onnxsim/remote_executor.cpp)
@@ -768,15 +768,6 @@ if (ONNXSIM_TESTS)
       COMMENT "Regenerating graph_grad_templates_gen.{py,h} from onnxscript"
       VERBATIM)
   endif()
-
-  # xnnpack_codegen.{h,cpp} needs onnx (ModelProto/shape inference), like
-  # precision_estimator_test above -- links the fully-configured `onnxsim`
-  # target rather than building standalone. Needs no XNNPACK build itself
-  # (ONNXSIM_BUILTIN_XNNPACK): it only emits text naming XNNPACK's C API.
-  add_executable(xnnpack_codegen_test onnxsim/xnnpack_codegen_test.cpp)
-  target_link_libraries(xnnpack_codegen_test onnxsim)
-  onnxsim_add_ort_rpath(xnnpack_codegen_test)
-  add_test(NAME xnnpack_codegen_test COMMAND xnnpack_codegen_test)
 
   # qat_graph_builder.{h,cpp} builds onnx::ModelProto/NodeProto directly, so
   # its test links the fully-configured `onnxsim` target like

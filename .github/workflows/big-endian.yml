@@ -60,11 +60,9 @@ on:
       - "onnxsim/ggml_kquant.h"
       - "onnxsim/ggml_legacy_quant.h"
       - "onnxsim/ggml_mxfp4.h"
-      # ReadFloatTensorFlat and GetTensorFloatData, which decode weight tensors.
+      # ReadFloatTensorFlat, which decodes weight tensors.
       - "onnxsim/precision_estimator.cpp"
       - "onnxsim/precision_estimator.h"
-      - "onnxsim/xnnpack_codegen.cpp"
-      - "onnxsim/xnnpack_codegen.h"
       # The step-graph emitters. GraphBuilder::Const *writes* raw_data and
       # qat_entry reads weights and scales back out of it, so a big-endian run
       # exercises both directions.
