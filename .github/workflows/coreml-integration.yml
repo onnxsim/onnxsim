@@ -145,7 +145,7 @@ jobs:
           CIBW_BUILD: "cp311-macosx_arm64"
           CIBW_ARCHS: native
           CIBW_BUILD_FRONTEND: "pip; args: --no-build-isolation"
-          CIBW_BEFORE_BUILD: "python3 -m pip install --break-system-packages cmake ninja setuptools sccache nanobind"
+          CIBW_BEFORE_BUILD: "python3 -m pip install --break-system-packages cmake ninja setuptools nanobind"
           # Matches build-and-test.yml's macOS build: onnx 1.23+ uses std::to_chars
           # in its text printer, which libc++ only exposes from macOS 13.3, so pin
           # the same deployment target onnx itself ships its wheels with.
