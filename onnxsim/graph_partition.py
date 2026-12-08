@@ -129,6 +129,7 @@ def _flagged_resize_align_corners_downsample_nodes(graph: onnx.GraphProto) -> Se
                 flagged.add(i)
     return flagged
 
+
 __all__ = [
     "CPU",
     "WEBGPU_OPS",
