@@ -1,17 +1,25 @@
 """PLaMo 3 Translate 2B on the Intel NPU through the NPU driver's own compiler, without OpenVINO.
 
-The decoder layers are exported one per graph by scripts/axera/plamo3_onnx.py (build_block: a block of --rows token
+The decoder layers are exported one per graph by scripts/npu/plamo3/plamo3_onnx.py (build_block: a block of --rows token
 positions, a static KV cache of --cache-len slots), plus an int8 LM head. `compile` writes each as OpenVINO IR
 (../ov_ir.py) and has the Level Zero driver's compiler build it (../zenpu.py); `run` loads the blobs through Level Zero.
 Only the NPU driver packages are needed (intel-level-zero-npu, intel-driver-compiler-npu). Weights are int8 per column,
-or int4 per column from GPTQ codes (--int4 QDIR, from scripts/axera/plamo3_gptq.py --group 0, written as DequantizeLinear
+or int4 per column from GPTQ codes (--int4 QDIR, from scripts/npu/plamo3/plamo3_gptq.py --group 0, written as DequantizeLinear
 of an INT4 initializer so that the NPU compile keeps them packed). The host keeps the
 embedding table (fp16) and the KV caches. The prompt goes in --rows tokens per pass; each generated token is one pass with
 one real row (a pass costs about the same either way: the weights' bandwidth dominates).
 
+--spec (prompt-lookup speculative decoding) fills the rest of a generated token's pass with draft tokens: the tokens that
+followed the latest earlier occurrence of the sequence's last few tokens. Row i's logits give the greedy choice after
+draft i; the longest prefix of drafts that matches is kept, plus the choice after it, so the output is greedy decoding's,
+token for token, in fewer passes. Only the kept rows' cache slots open; a rejected row's k and v sit in a closed slot
+until its position comes again. `head OUT --rows R` compiles the LM head for R rows a run (head_rR.blob, used by run
+when present), so a pass's R rows of logits cost one head run.
+
   python plamo3_npu.py export CHECKPOINT OUT [--cache-len 255] [--rows 16] [--int4 QDIR]
   python plamo3_npu.py compile OUT [--turbo]
-  python plamo3_npu.py run CHECKPOINT OUT --text "..." [--target en] [--max-new 64] [--turbo] [--check]
+  python plamo3_npu.py head OUT [--rows 4] [--turbo]
+  python plamo3_npu.py run CHECKPOINT OUT --text "..." [--target en] [--max-new 64] [--turbo] [--check] [--spec]
 
 --check runs the float32 numpy reference (plamo3_reference.py) once over the prompt and the generated tokens, and reports
 whether the reference's greedy choice after every prefix is the token the NPU picked, and the last-logit error. Weights
@@ -29,7 +37,6 @@ import time
 import numpy as np
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-sys.path.insert(0, os.path.join(HERE, "..", "..", "axera"))
 sys.path.insert(0, HERE)
 sys.path.insert(0, os.path.join(HERE, ".."))  # zenpu
 
@@ -178,6 +185,89 @@ def compile_all(out, turbo):
         del graph
 
 
+def compile_head(out, rows, turbo=False):
+    """head_r<rows>.blob: OUT's LM head (head.onnx: RMSNorm, MatMul) on `rows` hidden states a run. Its time is the
+    weights', so the rows of a speculative pass cost about one."""
+    import onnx
+    import ov_ir
+    import zenpu
+
+    name = os.path.join(out, "head_r%d" % rows)
+    if os.path.exists(name + ".blob"):
+        return
+    proto = onnx.load(os.path.join(out, "head.onnx"), load_external_data=False)  # the weights stay in head.onnx.data
+    for vi in list(proto.graph.input) + list(proto.graph.output):  # [1, rows, n]: a leading 1 as the batch
+        dims = vi.type.tensor_type.shape.dim
+        n = dims[-1].dim_value
+        del dims[:]
+        for v in (1, rows, n):
+            dims.add().dim_value = v
+    del proto.graph.value_info[:]
+    onnx.save(proto, name + ".onnx")
+    t = time.time()
+    xml, weights, io = ov_ir.to_ir(onnx.load(name + ".onnx"))
+    graph = zenpu.Device().compile(xml, weights, ov_ir.build_flags(io, turbo=turbo))
+    with open(name + ".blob.part", "wb") as f:
+        f.write(graph.native())
+    os.replace(name + ".blob.part", name + ".blob")
+    print("head for %d rows compiled in %.0f s" % (rows, time.time() - t), flush=True)
+
+
+def load_head(dev, out):
+    """(graph, rows a run): head_rR.blob with the most rows in `out`, else head.blob (one row)."""
+    import glob
+    best = max(((int(os.path.basename(p)[6:-5]), p) for p in glob.glob(os.path.join(out, "head_r*.blob"))), default=None)
+    rows, path = best or (1, os.path.join(out, "head.blob"))
+    with open(path, "rb") as f:
+        return dev.graph(f.read()), rows
+
+
+def head_start(head, head_rows, hidden, rows):
+    """Start the head on `rows` of `hidden` (at most head_rows of them) in a thread and return it; head_finish() waits.
+    The driver's submit blocks until the graph is done, and ctypes lets go of the GIL meanwhile, so the caller's numpy
+    work runs alongside."""
+    import threading
+
+    x = head.view("hidden", (head_rows, hidden.shape[1]))
+    x[...] = 0
+    x[:len(rows)] = hidden[list(rows)]
+    t = threading.Thread(target=head.run)
+    t.start()
+    return t
+
+
+def head_finish(head, head_rows, rows, thread):
+    thread.join()
+    y = head.view("logits", (head_rows, -1))
+    return [y[j].copy() for j in range(len(rows))]
+
+
+def head_logits(head, head_rows, hidden, rows):
+    """The logits after each of `rows` of `hidden` [R, H], head_rows of them a head run."""
+    H = hidden.shape[1]
+    logits = []
+    for at in range(0, len(rows), head_rows):
+        group = list(rows[at:at + head_rows])
+        x = head.view("hidden", (head_rows, H))
+        x[...] = 0
+        x[:len(group)] = hidden[group]
+        head.run()
+        y = head.view("logits", (head_rows, -1))
+        logits += [y[j].copy() for j in range(len(group))]
+    return logits
+
+
+def draft_tokens(seq, k, nmax=4):
+    """Prompt lookup: up to k tokens that followed the latest earlier occurrence of seq's longest suffix (nmax tokens
+    down to 1); [] when none recurs."""
+    for n in range(min(nmax, len(seq) - 1), 0, -1):
+        suffix = seq[-n:]
+        for s in range(len(seq) - n - 1, -1, -1):
+            if seq[s:s + n] == suffix:
+                return seq[s + n:s + n + k]
+    return []
+
+
 class Npu:
     """The blobs on the NPU through the Level Zero driver (`../zenpu.py`). Each layer's KV cache lives in that layer
     graph's own input buffers, so a pass copies only the new rows into them."""
@@ -194,7 +284,7 @@ class Npu:
 
         L, C, nkv, hd, H, R = (self.meta[k] for k in ["layers", "cache_len", "nkv", "hd", "H", "rows"])
         self.layers = [load("layer%02d" % i) for i in range(L)]
-        self.head = load("head")
+        self.head, self.head_rows = load_head(dev, out)
         self.embed = np.load(os.path.join(out, "embed.npy"), mmap_mode="r")
         self.k = [g.view("past_k_%d" % i, (nkv, C, hd)) for i, g in enumerate(self.layers)]
         self.v = [g.view("past_v_%d" % i, (nkv, C, hd)) for i, g in enumerate(self.layers)]
@@ -203,8 +293,9 @@ class Npu:
         self.pos = 0
         self.layer_s = np.zeros(L)
 
-    def feed(self, tokens, logits_rows):
-        """Feed up to `rows` tokens in one pass; returns the logits after each row in `logits_rows`."""
+    def feed(self, tokens, logits_rows, keep=None):
+        """Feed up to `rows` tokens in one pass; returns the logits after each row in `logits_rows`. `keep(logits)`: how
+        many of the tokens stay (the rest's cache rows are left out of every later pass); all by default."""
         C, R = self.meta["cache_len"], self.meta["rows"]
         n = len(tokens)
         if not 0 < n <= R or self.pos + n > C:
@@ -227,12 +318,8 @@ class Npu:
             hidden = g.view("hidden_out", (R, H))
             self.k[i][:, self.pos:self.pos + n] = g.view("k_new_%d" % i, (nkv, R, hd))[:, :n]
             self.v[i][:, self.pos:self.pos + n] = g.view("v_new_%d" % i, (nkv, R, hd))[:, :n]
-        self.pos += n
-        logits = []
-        for r in logits_rows:
-            self.head.view("hidden", (1, H))[...] = hidden[r:r + 1]
-            self.head.run()
-            logits.append(self.head.view("logits", (-1,)).copy())
+        logits = head_logits(self.head, self.head_rows, np.asarray(hidden, np.float32), logits_rows)
+        self.pos += keep(logits) if keep else n  # rows past pos are masked out of every later pass
         return logits
 
 
@@ -253,7 +340,45 @@ def reference_logits(checkpoint, ids, first=0, window=True):
     return h @ model.w("lm_head.weight").T
 
 
-def run(checkpoint, out, text, target, max_new, turbo, check):
+def accept(drafts, logits):
+    """(kept, new): of a pass that fed the next token and `drafts`, how many tokens stay (the next token and the drafts
+    the greedy choices confirm) and the tokens that come out (those drafts and the choice after them)."""
+    g = [int(np.argmax(lg)) for lg in logits]
+    k = 0
+    while k < len(drafts) and g[k] == drafts[k]:
+        k += 1
+    return k + 1, drafts[:k] + [g[k]]
+
+
+def generate(npu, ids, logits, max_new, spec):
+    """Greedy decoding after the prompt `ids` (already fed; `logits` its last row's): (tokens, pass times, the logits
+    each token was chosen from, drafts fed, drafts kept). With `spec`, prompt-lookup drafts fill a pass's other rows, as
+    many as one head run gives logits for (npu.head_rows: with a one-row head, every draft would cost a head run)."""
+    R = min(npu.meta["rows"], getattr(npu, "head_rows", npu.meta["rows"]))
+    out_ids, times, all_logits, drafted, kept = [int(np.argmax(logits))], [], [logits], 0, 0
+    while out_ids[-1] not in STOP and len(out_ids) < max_new:
+        drafts = draft_tokens(ids + out_ids, min(R - 1, max_new - len(out_ids) - 1)) if spec else []
+        got = {}
+
+        def keep(lg):
+            got["n"], got["new"] = accept(drafts, lg)
+            return got["n"]
+
+        t = time.perf_counter()
+        logits = npu.feed([out_ids[-1]] + drafts, range(len(drafts) + 1), keep)
+        times.append(time.perf_counter() - t)
+        new = got["new"]
+        for j, tok in enumerate(new):  # stop at the first end token (drafts past it are dropped)
+            out_ids.append(tok)
+            all_logits.append(logits[j])
+            if tok in STOP:
+                break
+        drafted += len(drafts)
+        kept += got["n"] - 1
+    return out_ids, times, all_logits, drafted, kept
+
+
+def run(checkpoint, out, text, target, max_new, turbo, check, spec=False):
     ids = tokenizer_call(checkpoint, "encode", prompt(text, target))
     t = time.time()
     npu = Npu(out, turbo)
@@ -264,22 +389,16 @@ def run(checkpoint, out, text, target, max_new, turbo, check):
         block = ids[at:at + R]
         logits = npu.feed(block, [len(block) - 1])[0]
     prefill = time.perf_counter() - t
-    out_ids, times, all_logits = [], [], [logits]
-    while len(out_ids) < max_new:
-        nxt = int(np.argmax(logits))
-        out_ids.append(nxt)
-        if nxt in STOP:
-            break
-        t = time.perf_counter()
-        logits = npu.feed([nxt], [0])[0]
-        times.append(time.perf_counter() - t)
-        all_logits.append(logits)
+    out_ids, times, all_logits, drafted, kept = generate(npu, ids, logits, max_new, spec)
     print("translation:", tokenizer_call(checkpoint, "decode", [t for t in out_ids if t not in STOP]), flush=True)
     passes = -(-len(ids) // R) + len(times)
-    print("prompt %d tokens in %.2f s; generation %d tokens, median %.0f ms/token; NPU layer launches %.0f ms per pass "
-          "(mean over all %d passes), the rest host and LM head" % (
-              len(ids), prefill, len(out_ids), 1e3 * np.median(times) if times else 0, 1e3 * npu.layer_s.sum() / passes,
-              passes), flush=True)
+    gen = len(out_ids) - 1  # the first token comes from the prompt's last pass
+    print("prompt %d tokens in %.2f s; generation %d tokens in %d passes, %.1f ms/token (median pass %.0f ms); NPU layer "
+          "launches %.0f ms per pass (mean over all %d passes), the rest host and LM head" % (
+              len(ids), prefill, len(out_ids), len(times), 1e3 * sum(times) / max(gen, 1),
+              1e3 * np.median(times) if times else 0, 1e3 * npu.layer_s.sum() / passes, passes), flush=True)
+    if spec:
+        print("speculative: %.2f tokens a pass, drafts kept %d of %d" % (gen / max(len(times), 1), kept, drafted), flush=True)
     del npu  # the reference needs the memory
     if check:
         seq = ids + out_ids
@@ -312,13 +431,20 @@ def main():
     r.add_argument("--max-new", type=int, default=64)
     r.add_argument("--turbo", action="store_true")
     r.add_argument("--check", action="store_true")
+    r.add_argument("--spec", action="store_true", help="prompt-lookup speculative decoding (greedy's output)")
+    hd = sub.add_parser("head")
+    hd.add_argument("out")
+    hd.add_argument("--rows", type=int, default=4)
+    hd.add_argument("--turbo", action="store_true")
     a = ap.parse_args()
     if a.cmd == "export":
         export(a.checkpoint, a.out, a.cache_len, a.rows, a.int4)
     elif a.cmd == "compile":
         compile_all(a.out, a.turbo)
+    elif a.cmd == "head":
+        compile_head(a.out, a.rows, a.turbo)
     else:
-        run(a.checkpoint, a.out, a.text, a.target, a.max_new, a.turbo, a.check)
+        run(a.checkpoint, a.out, a.text, a.target, a.max_new, a.turbo, a.check, a.spec)
 
 
 if __name__ == "__main__":

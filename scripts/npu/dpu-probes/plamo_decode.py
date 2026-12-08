@@ -4,7 +4,8 @@ the same as one of 1 row), the caches in each layer graph's own input, streamed 
 the embeddings from an export of ../plamo3/plamo3_npu.py (its head.blob and embed.npy).
 
   build: the 24 layer blobs from the checkpoint (per-output-column int8 weights, as real_layer_verify.py), into OUT.
-  run:   ../plamo3/plamo3_npu.py's run() (prompt, greedy decoding, timing, --check against the fp32 reference) on them.
+  run:   ../plamo3/plamo3_npu.py's run() (prompt, greedy decoding, timing, --check against the fp32 reference) on them;
+         --spec fills a generated token's block with prompt-lookup drafts (the same output in fewer passes).
 
 The two kinds of layer (kv_slots.py): sliding-window layers attend over kv_slots.window_keys(rows) keys a pass (2064 at
 4 rows: 2060 slots, a ring holding the 2047 positions the window needs before a pass, and more), so they decode without
@@ -19,7 +20,7 @@ nothing else crosses per token.
 
 Usage: NPU_COMPILER_SRC=... python plamo_decode.py build CHECKPOINT OUT [--rows 4] [--int4 QDIR] [--context 4096]
        NPU_COMPILER_SRC=... TOKENIZER_PYTHON=... python plamo_decode.py run CHECKPOINT OUT HEAD_DIR [--text ... |
-           --text-file F] [--check] [--turbo] [--no-chain]
+           --text-file F] [--check] [--turbo] [--no-chain] [--spec]
 """
 import argparse
 import json
@@ -163,8 +164,7 @@ class Ours:
                 if i + 1 < len(self.layers):
                     self.seq.copy(self.part(i + 1, "x", S * H, np.float16).view(np.uint8), self.y[i][:S * H].view(np.uint8))
             self.seq.close()
-        with open(os.path.join(head_dir, "head.blob"), "rb") as f:
-            self.head = dev.graph(f.read())
+        self.head, self.head_rows = P.load_head(dev, head_dir)
         self.embed = np.load(os.path.join(head_dir, "embed.npy"), mmap_mode="r")
         ref = R.Plamo3Reference(R.load_config(checkpoint), None)
         self.rope = {False: (ref.inv_local, 1.0), True: (ref.inv_full, ref.conc)}
@@ -179,9 +179,11 @@ class Ours:
         offs = self.kind[self.full(i)][2]
         return self.raw[i][offs[name]:offs[name] + count * np.dtype(dtype).itemsize].view(dtype)
 
-    def feed(self, tokens, logits_rows):
+    def feed(self, tokens, logits_rows, keep=None):
         """Up to `rows` tokens in one pass (the rest of the block padded with zeros); the logits after each of
-        `logits_rows`."""
+        `logits_rows`. `keep(logits)`: how many of the tokens stay (all by default). Every row's k and v go into its
+        slot, but only the kept rows' slots open: a dropped row's slot holds a position no later pass sees, and is
+        written again when its position comes (the window's ring has room for the block, KS.window_keys())."""
         S, n, pos = self.S, len(tokens), self.pos
         if not 0 < n <= S:
             raise ValueError("%d tokens: a pass holds %d" % (n, S))
@@ -204,11 +206,16 @@ class Ours:
             self.part(i, "tk", NKV * keys.L * 4, np.float32).reshape(NKV, keys.L, 4)[:, S:, 3] = bias  # slots open this pass
             if row_mask is not None and S > 1:  # rows that see fewer slots than the first (a window's oldest)
                 self.part(i, "mask", A.G * S * keys.L, np.float16).reshape(A.G, S, keys.L)[:, :, S:] = row_mask
+        # chained: the head runs on the last layer's h2 while the host writes the caches (the layers are done with them)
+        overlap = self.seq is not None and len(logits_rows) <= self.head_rows
         if self.seq:
             self.part(0, "x", x.size, np.float16)[...] = x.reshape(-1)
             t = time.perf_counter()
             self.seq.run()
             self.layer_s[0] += time.perf_counter() - t
+            if overlap:
+                h2 = self.y[-1][:S * H].reshape(S, H).astype(np.float32)
+                head = P.head_start(self.head, self.head_rows, h2, logits_rows)
         for i, g in enumerate(self.layers):
             keys = self.kind[self.full(i)][0]
             slots = state[self.full(i)][0]
@@ -224,14 +231,14 @@ class Ours:
             self.part(i, "kc", NKV * keys.Cn * HD, np.float16).reshape(NKV, keys.Cn, HD)[:, slots] = k[:, :n]
             vtc = self.part(i, "vtc", NKV * HD * keys.Cn, np.float16).reshape(NKV, HD * keys.Cn)
             vtc[:, keys.v_offsets(slots)] = v[:, :n].transpose(0, 2, 1)
+        if overlap:
+            logits = P.head_finish(self.head, self.head_rows, logits_rows, head)
+        else:
+            logits = P.head_logits(self.head, self.head_rows, x.astype(np.float32), logits_rows)
+        m = keep(logits) if keep else n
         for sl in {id(sl): sl for _, sl, _ in self.kind.values()}.values():
-            sl.write(pos, n)
-        self.pos += n
-        logits = []
-        for r in logits_rows:
-            self.head.view("hidden", (1, H))[...] = x[r:r + 1].astype(np.float32)
-            self.head.run()
-            logits.append(self.head.view("logits", (-1,)).copy())
+            sl.write(pos, m)
+        self.pos += m
         return logits
 
 
@@ -252,6 +259,7 @@ def main():
     ap.add_argument("--context", type=int, default=CONTEXT, help="build: keys a pass of the full-attention layers")
     ap.add_argument("--chunk", type=int, default=CHUNK, help="build: keys a chunk of the full-attention layers")
     ap.add_argument("--text-file", help="run: the text to translate, from a file")
+    ap.add_argument("--spec", action="store_true", help="run: prompt-lookup speculative decoding (greedy's output)")
     a = ap.parse_args()
     if a.what == "build":
         build(a.checkpoint, a.out, a.rows, a.int4, a.context, a.chunk)
@@ -259,7 +267,7 @@ def main():
     if a.text_file:
         a.text = open(a.text_file, encoding="utf-8").read().strip()
     P.Npu = lambda out, turbo: Ours(out, a.head_dir, a.checkpoint, turbo, not a.no_chain)  # plamo3_npu.run() on our programs
-    P.run(a.checkpoint, a.out, a.text, a.target, a.max_new, a.turbo, a.check)
+    P.run(a.checkpoint, a.out, a.text, a.target, a.max_new, a.turbo, a.check, a.spec)
 
 
 layouts = C.load_layouts(os.environ["NPU_COMPILER_SRC"])

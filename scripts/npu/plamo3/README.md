@@ -1,7 +1,7 @@
 # PLaMo 3 Translate 2B on the Intel NPU (the NPU driver's compiler, no OpenVINO)
 
 `pfnet/plamo-3-translate-2b` translates on the Intel NPU 5020. `plamo3_npu.py` exports each of the 24 decoder layers as
-its own graph (`scripts/axera/plamo3_onnx.py`'s `build_block`: a block of `--rows` token positions, a static KV cache of
+its own graph (`plamo3_onnx.py`'s `build_block`: a block of `--rows` token positions, a static KV cache of
 255 slots), plus an int8 LM head. `compile` writes each as OpenVINO IR (`../ov_ir.py`) and has the NPU driver's own
 compiler build it through Level Zero (`../zenpu.py`); `run` loads the blobs the same way. Only the driver packages are
 needed (`intel-level-zero-npu`, `intel-driver-compiler-npu`), not OpenVINO. Weights are int8 per column, or int4 per
@@ -24,6 +24,14 @@ plamo3_gptq.py CHECKPOINT QDIR --group 0 --ids IDS.npy --device cuda --layers 24
 ```
 
 With `QDIR/head.npz` present, `export` writes the LM head as int4 too (133 MB instead of 265 MB).
+
+`plamo3_npu.py head OUT --rows 4` compiles that head for 4 rows a run (`head_r4.blob`, as `[1, 4, 2560]`: a leading 4
+fails to run). `run` (and `../dpu-probes/plamo_decode.py run`) picks it up, and `--spec` then fills a generated token's
+pass with prompt-lookup drafts; the output is greedy decoding's, token for token (`../dpu-probes/RESEARCH.md`,
+"Speculative passes").
+
+`plamo3_onnx.py`, `plamo3_reference.py`, `llm_reference.py` and `plamo3_gptq.py` live here; they were in `scripts/axera`
+until that directory moved to nfcxx without them.
 
 `TOKENIZER_PYTHON` is a Python with `numba` and `transformers` (for the checkpoint's `tokenization_plamo.py`). `--check`
 runs the float32 numpy reference (`plamo3_reference.py`) once over the prompt and the output, one layer's weights at a time.

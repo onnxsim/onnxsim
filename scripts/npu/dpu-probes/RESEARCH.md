@@ -1842,3 +1842,46 @@ long prompt takes 57.5 s (4 tokens a pass, 17 ms a token); host work besides the
 and mask) is 9 ms per generated token. The fp32 reference over 3348 tokens takes 5 minutes and 4 GB on the NPU host.
 The windowed reference and the device agree on all 40 tokens; the reference with every layer full attention agrees on
 8 (its logits 2 to 6 off): the window changes the output, and our programs apply it.
+
+### Speculative passes, a 4-row LM head, and the head beside the cache writes (`plamo3_npu.py --spec`, `head`)
+
+A pass of 4 rows costs what one of 1 row does, so a generated token's pass has three rows to spare. Three changes, all
+with outputs bit-equal to greedy decoding before them (int4 GPTQ layers, `i4h` head):
+
+**A 4-row LM head** (`plamo3_npu.py head OUT --rows 4`: `head.onnx` re-dimensioned and compiled). With the rows as the
+leading dimension, [2, 2560], [4, 2560] and [8, 2560] compile but fail to run (`zeCommandQueueExecuteCommandLists`
+0x7ffffffe; [1, 2560] and [16, 2560] run, 16 rows in 33 ms). As [1, R, 2560] they run, and in the head's time: 1, 4 and
+8 rows 4.84, 4.97 and 4.93 ms in a fresh process; against the old head.blob in one process 3.28 / 3.30 ms, the logits
+bit-equal.
+
+**The head beside the cache writes** (`plamo_decode.Ours.feed`, chained passes). The driver's submit returns only when
+the graph is done (`ExecuteCommandLists` 3.5 ms for the head, the synchronize 0.02 ms), but ctypes lets go of the GIL,
+so the head runs in a thread while the host writes the pass's k and v into the 24 layers' caches (about 1 ms of numpy,
+`kv_slots.v_offsets` the largest part). 60 generated tokens after a 60-token prompt, alternated processes, median ms a
+pass: 39.67 / 38.99 without, 37.61 / 37.83 with; the logits bit-equal. What is left: 32.3 ms of layers (one submit),
+3.5 ms of head, about 0.5 ms of host work before the pass.
+
+**Prompt-lookup drafts** (`plamo3_npu.generate(spec=True)`, `run --spec`). A pass feeds the next token and up to 3
+drafts: what followed the latest earlier occurrence of the sequence's last 4 .. 1 tokens. Row j's greedy choice checks
+draft j + 1; the matching drafts and the choice after them come out. Every row's k and v go into its slot, but only the
+kept rows' slots open (`Slots.write(pos, kept)`): a dropped row's slot holds a position no later pass sees (the window's
+ring has the block's room, `window_keys()`), and is written again when that position comes. Drafts are capped by the
+head's rows (a one-row head would run once a draft).
+
+| text (windowed int4 build `c-i4w`, `run`, 2 runs each) | passes | ms per generated token | drafts kept |
+|---|---|---|---|
+| the first 3000 characters of the GPL v3 -> Japanese, 300 tokens | 299 | 40.1, 39.0 | |
+| the same, `--spec` | 260 | 34.3, 34.4 | 39 of 308 |
+| the Japanese paragraph -> English, 50 tokens (`a-i4new`, before the head overlap) | 49 | 39.4, 39.0 | |
+| the same, `--spec` | 49 | 39.7, 39.3 | 0 of 6 |
+
+The same 300 token ids with and without `--spec`; `--check --spec` on the weather sentence: 8 of 9 the reference's
+choices, logit error 0.1695 / 0.2327 / 0.3250, as before. Drafts come from the source's English (names, URLs, dates)
+and the translation's own repeats; prose translated into another language repeats nothing. Replaying the greedy ids
+offline (a pass keeps exactly the drafts greedy decoding would have chosen): other lookups (8 .. 1, 4 .. 2, 2 .. 1,
+1 token) and more rows give 1.12 to 1.18 tokens a pass on the GPL text, 4 rows with 4 .. 1 already 1.15; on the
+paragraph 1.00 for all. Jacobi drafts (each row past the first rejected draft guesses the position after it) kept 1 of
+72 on the paragraph.
+
+Not levers here: the NPU reports one tile (`NPU_MAX_TILES` 1 from OpenVINO's NPU plugin, Core 3 304), and it runs at
+its 1850-1900 MHz maximum through a decode (`npu_current_frequency_mhz`).
