@@ -33,16 +33,6 @@ def main() -> None:
     )
     server.add_argument("--verbose", action="store_true")
     server.add_argument(
-        "--xdna-python",
-        default=sys.executable,
-        help="server-side Python with IRON/XRT installed (default: this server's Python)",
-    )
-    server.add_argument(
-        "--vitis-python",
-        default=None,
-        help="server-side Python with Vitis AI Execution Provider (default: --xdna-python)",
-    )
-    server.add_argument(
         "--tpu-ssh-host",
         default=None,
         help="enable TPU-MLIR execution and run compiled models on this SG2002 over SSH",
@@ -85,8 +75,6 @@ def main() -> None:
             args.key,
             args.workspace,
             verbose=args.verbose,
-            xdna_python=args.xdna_python,
-            vitis_python=args.vitis_python,
             tpu_mlir_options={
                 "ssh_host": args.tpu_ssh_host,
                 "ssh_user": args.tpu_ssh_user,

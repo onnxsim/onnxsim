@@ -241,7 +241,6 @@ on:
       - "onnxsim/webgpu_kernel_metadata.py"
       - "onnxsim/webgpu_tinygrad_codegen.py"
       - "onnxsim/webgpu_custom_kernel_runtime.py"
-      - "onnxsim/vitisai_target.py"
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}

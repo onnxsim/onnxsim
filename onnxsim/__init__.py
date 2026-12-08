@@ -467,12 +467,11 @@ from onnxsim.transformers_export import (
     export_causal_lm_static_cache,
     export_transformers_model,
 )
-from onnxsim.vitisai_target import (
-    check_vitisai_support,
-    legalize_for_vitisai,
+from onnxsim.webgpu_custom_kernel_runtime import (
+    SplitAroundNode,
+    split_around_node,
     split_model,
 )
-from onnxsim.webgpu_custom_kernel_runtime import SplitAroundNode, split_around_node
 from onnxsim.webgpu_kernel_metadata import (
     WebgpuKernelBinding,
     WebgpuKernelSpec,
@@ -481,15 +480,7 @@ from onnxsim.webgpu_kernel_metadata import (
     list_webgpu_kernels,
     read_webgpu_kernel,
 )
-from onnxsim.webgpu_target import (
-    check_webgpu_attention_support,
-    check_webgpu_conv3d_support,
-    check_webgpu_resize_support,
-    check_webgpu_support,
-    estimate_webgpu_islands,
-)
 from onnxsim.webgpu_tinygrad_codegen import generate_conv_kernel, generate_resize_kernel
-from onnxsim.webnn_target import check_webnn_support, estimate_webnn_islands
 from onnxsim.xnnpack_codegen import export_xnnpack_c, generate_xnnpack_c
 from onnxsim.zeroquant import apply_zeroquant
 
@@ -722,11 +713,6 @@ __all__ = [
     "PruningSensitivityReport",
     "PruningLayerSensitivity",
     "convert_matmul_to_gemm",
-    "check_webgpu_attention_support",
-    "check_webgpu_conv3d_support",
-    "check_webgpu_resize_support",
-    "check_webgpu_support",
-    "estimate_webgpu_islands",
     "WebgpuKernelBinding",
     "WebgpuKernelSpec",
     "WebgpuKernelStep",
@@ -737,15 +723,11 @@ __all__ = [
     "generate_resize_kernel",
     "SplitAroundNode",
     "split_around_node",
-    "check_webnn_support",
-    "estimate_webnn_islands",
     "RustnnSession",
     "find_unsupported_webnn_ops",
     "probe_rustnn",
     "chain_slim",
     "chain_slim_base",
-    "check_vitisai_support",
-    "legalize_for_vitisai",
     "split_model",
     "workaround_ort_matmul_nbits_axis0_bug",
     "quantize_attention_dynamic",

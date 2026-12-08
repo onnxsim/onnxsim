@@ -23,7 +23,7 @@ _APPLE_DIR = os.path.join(
 if _APPLE_DIR not in sys.path:
     sys.path.insert(0, _APPLE_DIR)
 _AXERA_DIR = os.path.join(
-    os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "scripts", "axera"
+    os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "scripts", "common"
 )
 if _AXERA_DIR not in sys.path:
     sys.path.insert(0, _AXERA_DIR)
