@@ -116,10 +116,15 @@ def main() -> int:
     pkg_dir.mkdir(parents=True)
     dist_info.mkdir(parents=True)
 
-    # pure-python sources
+    # pure-python sources (including subpackages such as onnxsim/rpc)
     src_pkg = repo_root / "onnxsim"
-    for py in sorted(src_pkg.glob("*.py")):
-        shutil.copy2(py, pkg_dir / py.name)
+    for py in sorted(src_pkg.rglob("*.py")):
+        rel = py.relative_to(src_pkg)
+        if "__pycache__" in rel.parts:
+            continue
+        dst = pkg_dir / rel
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(py, dst)
     write_version_py(pkg_dir, version, repo_root)
 
     # the cross-compiled extension (Windows loads it as <name>.pyd)

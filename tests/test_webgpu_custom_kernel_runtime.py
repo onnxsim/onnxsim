@@ -19,8 +19,7 @@ import pytest
 from onnx import numpy_helper, parser
 from onnx.reference import ReferenceEvaluator
 
-from onnxsim.vitisai_target import split_model
-from onnxsim.webgpu_custom_kernel_runtime import split_around_node
+from onnxsim.webgpu_custom_kernel_runtime import split_around_node, split_model
 
 
 def _model(body, initializer=(), opset=17, ir_version=10):

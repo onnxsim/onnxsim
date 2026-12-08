@@ -57,7 +57,6 @@ def _load_onnxsim_module_without_package_init(name, relative_path):
 
 _load_onnxsim_module_without_package_init("_rich_compat", "onnxsim/_rich_compat.py")
 _load_onnxsim_module_without_package_init("model_info", "onnxsim/model_info.py")
-_load_onnxsim_module_without_package_init("vitisai_target", "onnxsim/vitisai_target.py")
 webgpu_kernel_metadata = _load_onnxsim_module_without_package_init(
     "webgpu_kernel_metadata", "onnxsim/webgpu_kernel_metadata.py"
 )

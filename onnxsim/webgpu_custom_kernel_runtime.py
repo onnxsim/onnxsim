@@ -54,11 +54,139 @@ needs.
 
 from __future__ import annotations
 
-from typing import List, NamedTuple, Optional, Union
+from typing import Dict, List, NamedTuple, Optional, Sequence, Tuple, Union
 
 import onnx
+import onnx.shape_inference
 
-from onnxsim.vitisai_target import split_model
+
+def _load_model(model: Union[str, onnx.ModelProto]) -> onnx.ModelProto:
+    if isinstance(model, str):
+        return onnx.load(model, load_external_data=False)
+    return model
+
+
+def split_model(
+    model: Union[str, onnx.ModelProto],
+    boundary: Sequence[str],
+    boundary_types: Optional[Dict[str, onnx.TypeProto]] = None,
+) -> Tuple[onnx.ModelProto, onnx.ModelProto]:
+    """Split ``model`` into a (prefix, suffix) pair at ``boundary`` tensors."""
+    source = _load_model(model)
+    produced = {o for n in source.graph.node for o in n.output if o}
+    unknown = [t for t in boundary if t not in produced]
+    if unknown:
+        raise ValueError(f"boundary tensors not produced by the graph: {unknown}")
+    boundary = list(boundary)
+
+    producer_of = {}
+    for node in source.graph.node:
+        for output in node.output:
+            if output:
+                producer_of[output] = node
+    upstream: set = set(boundary)
+    queue = list(boundary)
+    while queue:
+        node = producer_of.get(queue.pop())
+        if node is None:
+            continue
+        for inp in node.input:
+            if inp and inp in produced and inp not in upstream:
+                upstream.add(inp)
+                queue.append(inp)
+    upstream_names = set()
+    for node in source.graph.node:
+        if any(o in upstream for o in node.output if o):
+            upstream_names.add(id(node))
+    prefix_nodes = [n for n in source.graph.node if id(n) in upstream_names]
+    suffix_nodes = [n for n in source.graph.node if id(n) not in upstream_names]
+    produced_prefix = {o for n in prefix_nodes for o in n.output if o}
+
+    cut = list(boundary) + sorted(
+        {
+            i
+            for n in suffix_nodes
+            for i in n.input
+            if i and i in produced_prefix and i not in boundary
+        }
+    )
+
+    init_by_name = {t.name: t for t in source.graph.initializer}
+
+    def needed_inits(nodes) -> List[onnx.TensorProto]:
+        want: List[str] = []
+        for node in nodes:
+            for inp in node.input:
+                if inp in init_by_name and inp not in want:
+                    want.append(inp)
+        return [init_by_name[name] for name in want]
+
+    known_types = {v.name: v.type for v in source.graph.value_info}
+    known_types.update(
+        {i.name: i.type for i in source.graph.input if i.type.ByteSize()}
+    )
+
+    prefix = onnx.ModelProto()
+    prefix.CopyFrom(source)
+    del prefix.graph.node[:]
+    del prefix.graph.output[:]
+    del prefix.graph.initializer[:]
+    prefix.graph.node.extend(prefix_nodes)
+    prefix.graph.initializer.extend(needed_inits(prefix_nodes))
+    for name in cut:
+        vi = onnx.ValueInfoProto(name=name)
+        if boundary_types and name in boundary_types:
+            vi.type.CopyFrom(boundary_types[name])
+        elif name in known_types:
+            vi.type.CopyFrom(known_types[name])
+        prefix.graph.output.append(vi)
+    try:
+        inferred = onnx.shape_inference.infer_shapes(prefix)
+    except Exception:
+        inferred = None
+    if inferred is not None:
+        inferred_types = {v.name: v.type for v in inferred.graph.value_info}
+        for out in prefix.graph.output:
+            if not out.type.ByteSize() and out.name in inferred_types:
+                out.type.CopyFrom(inferred_types[out.name])
+        known_types.update(inferred_types)
+
+    suffix = onnx.ModelProto()
+    suffix.CopyFrom(source)
+    del suffix.graph.node[:]
+    del suffix.graph.input[:]
+    del suffix.graph.output[:]
+    del suffix.graph.initializer[:]
+    suffix.graph.node.extend(suffix_nodes)
+    suffix.graph.initializer.extend(needed_inits(suffix_nodes))
+    produced_suffix = {o for n in suffix_nodes for o in n.output if o}
+    external = sorted(
+        {
+            i
+            for n in suffix_nodes
+            for i in n.input
+            if i
+            and i not in produced_prefix
+            and i not in produced_suffix
+            and i not in init_by_name
+        }
+    )
+    for name in list(cut) + external:
+        tp = None
+        for out in prefix.graph.output:
+            if out.name == name and out.type.ByteSize():
+                tp = out.type
+                break
+        if tp is None and name in known_types:
+            tp = known_types[name]
+        if tp is not None:
+            vi = onnx.ValueInfoProto(name=name)
+            vi.type.CopyFrom(tp)
+            suffix.graph.input.append(vi)
+        else:
+            suffix.graph.input.append(onnx.ValueInfoProto(name=name))
+    suffix.graph.output.extend(source.graph.output)
+    return prefix, suffix
 
 
 class SplitAroundNode(NamedTuple):

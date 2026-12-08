@@ -1,5 +1,0 @@
-work/
-__pycache__/
-*.onnx
-*.onnx.data
-*.pth

@@ -42,6 +42,8 @@ from collections import defaultdict
 from typing import Dict, FrozenSet, List, Optional, Sequence, Set, Tuple, Union
 
 import onnx
+import onnx.helper
+import onnx.numpy_helper
 
 from onnxsim.model_info import (
     _collect_dtypes,
@@ -52,12 +54,81 @@ from onnxsim.model_info import (
     _tensor_bytes,
 )
 from onnxsim.rustnn_runtime import WEBNN_SUPPORTED_OPS
-from onnxsim.webgpu_target import (
-    _flagged_attention_nodes,
-    _flagged_conv3d_nodes,
-    _flagged_resize_align_corners_downsample_nodes,
-)
-from onnxsim.webnn_target import _flagged_reshape_expand_nodes
+
+_MASK_INDEX_INPUT_POSITION = 3
+_PAST_INPUT_POSITION = 4
+_CONV_LIKE_OPS = ("Conv", "ConvTranspose")
+_DEFAULT_DOMAINS = ("", "ai.onnx")
+
+
+def _flagged_reshape_expand_nodes(graph: onnx.GraphProto) -> Set[int]:
+    const_names = {init.name for init in graph.initializer}
+    for node in graph.node:
+        if node.op_type == "Constant" and node.output:
+            const_names.add(node.output[0])
+    flagged: Set[int] = set()
+    for i, node in enumerate(graph.node):
+        if node.op_type in ("Reshape", "Expand") and len(node.input) >= 2:
+            if node.input[1] and node.input[1] not in const_names:
+                flagged.add(i)
+    return flagged
+
+
+def _flagged_attention_nodes(graph: onnx.GraphProto) -> Set[int]:
+    flagged: Set[int] = set()
+    for i, node in enumerate(graph.node):
+        if node.domain != "com.microsoft" or node.op_type != "Attention":
+            continue
+        has_mask = len(node.input) > _MASK_INDEX_INPUT_POSITION and bool(
+            node.input[_MASK_INDEX_INPUT_POSITION]
+        )
+        has_past = len(node.input) > _PAST_INPUT_POSITION and bool(
+            node.input[_PAST_INPUT_POSITION]
+        )
+        if has_mask or has_past:
+            flagged.add(i)
+    return flagged
+
+
+def _flagged_conv3d_nodes(graph: onnx.GraphProto) -> Set[int]:
+    init_map = {init.name: init for init in graph.initializer}
+    flagged: Set[int] = set()
+    for i, node in enumerate(graph.node):
+        if node.domain not in _DEFAULT_DOMAINS or node.op_type not in _CONV_LIKE_OPS:
+            continue
+        rank = None
+        for attr in node.attribute:
+            if attr.name == "kernel_shape":
+                rank = len(attr.ints)
+                break
+        if rank is None and len(node.input) > 1 and node.input[1] in init_map:
+            rank = max(len(init_map[node.input[1]].dims) - 2, 0)
+        if rank == 3:
+            flagged.add(i)
+    return flagged
+
+
+def _flagged_resize_align_corners_downsample_nodes(graph: onnx.GraphProto) -> Set[int]:
+    init_map = {init.name: init for init in graph.initializer}
+    flagged: Set[int] = set()
+    for i, node in enumerate(graph.node):
+        if node.domain not in _DEFAULT_DOMAINS or node.op_type != "Resize":
+            continue
+        ctm = "half_pixel"
+        for attr in node.attribute:
+            if attr.name == "coordinate_transformation_mode":
+                val = onnx.helper.get_attribute_value(attr)
+                ctm = val.decode() if isinstance(val, bytes) else val
+                break
+        if ctm != "align_corners":
+            continue
+        scales_name = node.input[2] if len(node.input) > 2 else ""
+        if scales_name and scales_name in init_map:
+            scales = onnx.numpy_helper.to_array(init_map[scales_name])
+            if (scales < 1.0).any():
+                flagged.add(i)
+    return flagged
+
 
 __all__ = [
     "CPU",
@@ -153,14 +224,14 @@ def _device_supports(device: str, node: onnx.NodeProto) -> bool:
 
 
 def _device_hazards(graph: onnx.GraphProto, device: str) -> Set[int]:
-    """Node indices a device's documented gaps flag, from the existing checkers."""
+    """Node indices a device's documented gaps flag."""
     if device == "webnn":
-        return {i for i, _ in _flagged_reshape_expand_nodes(graph)}
+        return _flagged_reshape_expand_nodes(graph)
     if device == "webgpu":
         return (
-            {i for i, _ in _flagged_attention_nodes(graph)}
-            | {i for i, _ in _flagged_conv3d_nodes(graph)}
-            | {i for i, _ in _flagged_resize_align_corners_downsample_nodes(graph)}
+            _flagged_attention_nodes(graph)
+            | _flagged_conv3d_nodes(graph)
+            | _flagged_resize_align_corners_downsample_nodes(graph)
         )
     return set()
 

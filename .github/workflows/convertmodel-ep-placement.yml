@@ -51,9 +51,7 @@ on:
       - "scripts/convertmodel/webnn.mjs"
       - "scripts/convertmodel/ort_log_capture.mjs"
       - "scripts/convertmodel/package.json"
-      - "onnxsim/webgpu_target.py"
-      - "onnxsim/webnn_target.py"
-      - "onnxsim/_ep_fragmentation.py"
+      - "onnxsim/graph_partition.py"
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
