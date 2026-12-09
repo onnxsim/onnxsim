@@ -156,6 +156,52 @@ The same 32 sentences as an 8-paragraph document: one paragraph at a time on our
 faster, and the English is as good. In the one paragraph-mode slip, a photo "he took" (the source has no "he"), the
 sentence mode has "you've taken".
 
+## Against plamo-translate-desktop (llama.cpp), and the GGUF's weights on the NPU
+
+[plamo-translate-desktop](https://github.com/tanakh/plamo-translate-desktop) v0.6.0 runs PFN's GGUF files through
+llama.cpp. Its own headless CLI (`crates/engine/examples/translate.rs`, built from the v0.6.0 tag) ran next to the
+release's libraries and `plamo-3-translate-2b-Q4_K_M.gguf`. For its NPU device, h8 got llama.cpp's OpenVINO backend,
+built from the source the app pins against h8's OpenVINO 2026.5 (the app ships that backend for Windows only).
+
+**Speed on h8** (the 8-paragraph document above, Japanese to English, generated tokens a second, second run):
+
+| engine | device | load | total | generated tokens/s |
+|---|---|---|---|---|
+| the app (llama.cpp, Q4_K_M) | CPU, 5 threads | 2.5 s | 30 s | 19.5 |
+| the app | iGPU, Vulkan | 2.1 s | 148 s | 3.1 |
+| the app | NPU, OpenVINO | 26 s | 119 s | 6.1 |
+| ours, one paragraph at a time | NPU | 2.4 s | 23.6 s | about 25 |
+| ours, 32 sentences at a time | NPU | 3 s | 3.9 s | 126 |
+
+**Quality**: the first 200 sentences of FLORES-200 devtest, each translated on its own (the app with `--history-tokens 0`;
+the app's prompt is ours when no source language is given), chrF++ and BLEU (sacrebleu; `ja-mecab` for Japanese)
+against the references, and chrF++ against the outputs of the unquantized model run by llama.cpp (BF16) and by PFN's own
+model code (transformers, float32, greedy):
+
+| system | ja→en chrF++ | BLEU | ≈ llama.cpp BF16 | ≈ PFN fp32 | en→ja chrF++ | BLEU | ≈ llama.cpp BF16 | ≈ PFN fp32 |
+|---|---|---|---|---|---|---|---|---|
+| PFN's model code, float32 | 58.43 | 30.82 | 83.4 | 100 | 34.39 | 36.81 | 56.4 | 100 |
+| llama.cpp, BF16 | 58.71 | 31.27 | 100 | 83.3 | 35.53 | 38.69 | 100 | 57.7 |
+| llama.cpp, Q4_K_M (the app) | 58.56 | 31.22 | 97.5 | 83.1 | 35.27 | 38.28 | 91.5 | 57.6 |
+| NPU, int8 of the original weights | 58.23 | 30.54 | 83.6 | 99.3 | 34.29 | 36.77 | 56.2 | 97.6 |
+| NPU, int8 of the Q4_K_M GGUF's weights | 58.17 | 30.66 | 83.9 | 96.5 | 34.08 | 36.50 | 56.0 | 89.9 |
+| NPU, int4 GPTQ (the builds above) | 57.34 | 28.64 | 82.9 | 87.1 | 34.04 | 36.31 | 57.1 | 66.4 |
+
+(NPU rows: the 32-row builds, `plamo_batch.py --active 32`; speeds on these 200 sentences, generated tokens a second:
+int4 147-153, int8 103-108.)
+
+- **Our NPU programs follow PFN's model:** int8 of the original weights scores chrF++ 99.3 (ja→en) and 97.6 (en→ja)
+  against the float32 reference's output, and the reference's scores against FLORES within 0.2.
+- **llama.cpp computes PLaMo 3 differently:** its BF16 scores only 83 / 58 chrF++ against PFN's float32, more than any
+  quantization here moves it (its CPU and Vulkan backends agree to 99.8 %). Tokenization is the same
+  (`llama-tokenize` gives PFN's tokenizer's ids). Its output happens to score higher here (en→ja +1.1 chrF++).
+- **The GGUF's weights on the NPU** (`gguf_to_checkpoint.py`, then `export` as int8): Q4_K_M costs 0.06 (ja→en) and 0.2 (en→ja) chrF++ against
+  int8 of the original weights at the same speed. The NPU has no fast form of Q4_K/Q6_K's groups, so they run as int8.
+- **Our int4 GPTQ** costs 1.1 chrF++ / 2.2 BLEU ja→en and 0.35 / 0.5 en→ja against float32, for 40 % more speed than
+  int8.
+- **The prompts lacked `<|plamo:bos|>`:** the checkpoint's tokenizer does not add it, although its config asks to.
+  The model card's format and llama.cpp start with it, and now ours do (`BOS`): +0.1-0.6 chrF++, up to +1.2 BLEU.
+
 ## What our own generator would need
 
 Linear layers here are decode-time matrix-vector products. The MLP blocks of `../dpu-probes/mlp_block.py` cover the matmul
