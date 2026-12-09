@@ -24,6 +24,7 @@
 #include "json_lite.h"
 #include "onnx/defs/parser.h"
 #include "pass_registry.h"
+#include "raw_data_le.h"
 
 namespace {
 
@@ -78,8 +79,7 @@ onnx::TensorProto FloatTensor(const std::string& name,
   t.set_name(name);
   t.set_data_type(onnx::TensorProto::FLOAT);
   for (int64_t d : dims) t.add_dims(d);
-  t.set_raw_data(std::string(reinterpret_cast<const char*>(v.data()),
-                             v.size() * sizeof(float)));
+  t.set_raw_data(onnxsim::EncodeLE(v));
   return t;
 }
 
@@ -120,8 +120,7 @@ void TestDynamicUint8() {
   Check(wq != nullptr && ws != nullptr && wz != nullptr, "uint8: weight inits");
   if (wq == nullptr || ws == nullptr || wz == nullptr) return;
   Check(wq->data_type() == onnx::TensorProto::UINT8, "uint8: codes dtype");
-  float scale;
-  std::memcpy(&scale, ws->raw_data().data(), 4);
+  const float scale = onnxsim::LoadLE<float>(ws->raw_data().data());
   // range [-2, 2]: scale 4 / 255, zero point round(2 / scale) (float32)
   Check(scale == 4.0f / 255.0f, "uint8: scale");
   const float zp = std::nearbyint(2.0f / scale);
@@ -211,7 +210,7 @@ void TestFp16() {
   s.set_name("s");
   s.set_data_type(onnx::TensorProto::FLOAT16);
   const uint16_t half = 0x3800;  // 0.5
-  s.set_raw_data(std::string(reinterpret_cast<const char*>(&half), 2));
+  s.set_raw_data(onnxsim::EncodeLE(&half, 1));
   *m.mutable_graph()->add_initializer() = s;
   onnx::TensorProto z;
   z.set_name("z");
@@ -225,9 +224,8 @@ void TestFp16() {
   Check(sc != nullptr && sc->data_type() == onnx::TensorProto::FLOAT,
         "fp16: scale is float32");
   if (sc != nullptr && sc->raw_data().size() == 4) {
-    float f;
-    std::memcpy(&f, sc->raw_data().data(), 4);
-    Check(f == 0.5f, "fp16: scale value");
+    Check(onnxsim::LoadLE<float>(sc->raw_data().data()) == 0.5f,
+          "fp16: scale value");
   }
   Check(OpTypes(out) == std::vector<std::string>{"Cast", "QuantizeLinear",
                                                  "DequantizeLinear", "Cast"},

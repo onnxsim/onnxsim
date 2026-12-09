@@ -25,6 +25,7 @@
 
 #include "onnx/shape_inference/implementation.h"
 #include "pass_registry.h"
+#include "raw_data_le.h"
 
 namespace onnxsim {
 
@@ -123,7 +124,7 @@ F32 ReadF32(const onnx::TensorProto& t) {
       throw std::runtime_error("tensor '" + t.name() +
                                "' raw_data size mismatch");
     }
-    if (n > 0) std::memcpy(a.v.data(), t.raw_data().data(), n * 4);
+    a.v = DecodeLE<float>(t.raw_data());
   } else {
     if (t.float_data_size() != n) {
       throw std::runtime_error("tensor '" + t.name() +
@@ -154,7 +155,7 @@ std::optional<std::vector<double>> ReadNumeric(const onnx::TensorProto& t) {
     case TP::DOUBLE:
       if (raw) {
         if (!raw_ok(8)) return std::nullopt;
-        for (size_t i = 0; i < n; ++i) std::memcpy(&out[i], &r[i * 8], 8);
+        for (size_t i = 0; i < n; ++i) out[i] = LoadLE<double>(&r[i * 8]);
       } else {
         if (static_cast<size_t>(t.double_data_size()) != n) return std::nullopt;
         for (size_t i = 0; i < n; ++i)
@@ -165,9 +166,7 @@ std::optional<std::vector<double>> ReadNumeric(const onnx::TensorProto& t) {
       if (raw) {
         if (!raw_ok(8)) return std::nullopt;
         for (size_t i = 0; i < n; ++i) {
-          int64_t x;
-          std::memcpy(&x, &r[i * 8], 8);
-          out[i] = static_cast<double>(x);
+          out[i] = static_cast<double>(LoadLE<int64_t>(&r[i * 8]));
         }
       } else {
         if (static_cast<size_t>(t.int64_data_size()) != n) return std::nullopt;
@@ -181,8 +180,8 @@ std::optional<std::vector<double>> ReadNumeric(const onnx::TensorProto& t) {
       if (raw) {
         if (!raw_ok(elem)) return std::nullopt;
         for (size_t i = 0; i < n; ++i) {
-          uint64_t x = 0;
-          std::memcpy(&x, &r[i * elem], elem);
+          const uint64_t x = elem == 4 ? LoadLE<uint32_t>(&r[i * elem])
+                                       : LoadLE<uint64_t>(&r[i * elem]);
           out[i] = static_cast<double>(x);
         }
       } else {
@@ -228,8 +227,11 @@ std::optional<std::vector<double>> ReadNumeric(const onnx::TensorProto& t) {
       if (raw) {
         if (!raw_ok(elem)) return std::nullopt;
         for (size_t i = 0; i < n; ++i) {
-          uint32_t bits = 0;
-          std::memcpy(&bits, &r[i * elem], elem);
+          // little-endian element bytes -> the same value an int32_data
+          // entry would hold (int32_data is host-order already)
+          const uint32_t bits = elem == 4   ? LoadLE<uint32_t>(&r[i * elem])
+                                : elem == 2 ? LoadLE<uint16_t>(&r[i * elem])
+                                            : static_cast<uint8_t>(r[i * elem]);
           out[i] = convert(bits);
         }
       } else {
@@ -254,9 +256,7 @@ void WriteF32(onnx::TensorProto* t, const std::vector<int64_t>& shape,
   for (int64_t d : shape) t->add_dims(d);
   t->set_data_type(onnx::TensorProto::FLOAT);
   t->set_name(name);
-  std::string raw(values.size() * 4, '\0');
-  if (!values.empty()) std::memcpy(&raw[0], values.data(), values.size() * 4);
-  t->set_raw_data(std::move(raw));
+  t->set_raw_data(EncodeLE(values));
 }
 
 // ---------------------------------------------------------------------------

@@ -22,6 +22,7 @@
 #include <vector>
 
 #include "pass_registry.h"
+#include "raw_data_le.h"
 
 namespace onnxsim {
 
@@ -119,8 +120,8 @@ class FreshNamer {
 };
 
 // ---------------------------------------------------------------------------
-// Raw tensor access (little-endian hosts; the same assumption numpy_helper's
-// raw_data path makes on the Python side).
+// Raw tensor access. raw_data is little-endian on every host (ONNX spec);
+// scalar crossings go through raw_data_le.h so big-endian hosts swap.
 
 bool HasExternalData(const onnx::TensorProto& t) {
   return t.data_location() == onnx::TensorProto::EXTERNAL;
@@ -146,9 +147,7 @@ std::vector<double> ReadFloat32(const onnx::TensorProto& t) {
                                "' raw_data size mismatch");
     }
     for (int64_t i = 0; i < n; ++i) {
-      float f;
-      std::memcpy(&f, t.raw_data().data() + i * 4, 4);
-      out[static_cast<size_t>(i)] = f;
+      out[static_cast<size_t>(i)] = LoadLE<float>(t.raw_data().data() + i * 4);
     }
   } else {
     if (t.float_data_size() != n) {
@@ -172,8 +171,7 @@ void WriteFloat32(onnx::TensorProto* t, const std::vector<int64_t>& dims,
   t->set_data_type(onnx::TensorProto::FLOAT);
   std::string raw(values.size() * 4, '\0');
   for (size_t i = 0; i < values.size(); ++i) {
-    const float f = static_cast<float>(values[i]);
-    std::memcpy(&raw[i * 4], &f, 4);
+    StoreLE<float>(&raw[i * 4], static_cast<float>(values[i]));
   }
   t->set_raw_data(std::move(raw));
 }
@@ -215,8 +213,7 @@ std::optional<std::string> ReadFloatishBytes(const onnx::TensorProto& t,
   if (t.data_type() == onnx::TensorProto::FLOAT) {
     if (static_cast<size_t>(t.float_data_size()) != n) return std::nullopt;
     for (size_t i = 0; i < n; ++i) {
-      const float f = t.float_data(static_cast<int>(i));
-      std::memcpy(&out[i * 4], &f, 4);
+      StoreLE<float>(&out[i * 4], t.float_data(static_cast<int>(i)));
     }
   } else {
     // FLOAT16 / BFLOAT16 store one uint16 bit pattern per int32_data entry.
@@ -224,7 +221,7 @@ std::optional<std::string> ReadFloatishBytes(const onnx::TensorProto& t,
     for (size_t i = 0; i < n; ++i) {
       const uint16_t bits =
           static_cast<uint16_t>(t.int32_data(static_cast<int>(i)));
-      std::memcpy(&out[i * 2], &bits, 2);
+      StoreLE<uint16_t>(&out[i * 2], bits);
     }
   }
   return out;

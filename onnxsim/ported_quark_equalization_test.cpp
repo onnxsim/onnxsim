@@ -27,6 +27,7 @@
 #include "json_lite.h"
 #include "onnx/defs/parser.h"
 #include "pass_registry.h"
+#include "raw_data_le.h"
 
 namespace {
 
@@ -77,8 +78,7 @@ void AddInit(onnx::ModelProto* m, const std::string& name,
   t->set_name(name);
   for (int64_t d : dims) t->add_dims(d);
   t->set_data_type(onnx::TensorProto::FLOAT);
-  t->set_raw_data(std::string(reinterpret_cast<const char*>(v.data()),
-                              v.size() * sizeof(float)));
+  t->set_raw_data(onnxsim::EncodeLE(v));
 }
 
 std::vector<float> Init(const onnx::ModelProto& m, const std::string& name) {
@@ -86,8 +86,7 @@ std::vector<float> Init(const onnx::ModelProto& m, const std::string& name) {
     if (t.name() != name) continue;
     std::vector<float> v;
     if (t.has_raw_data()) {
-      v.resize(t.raw_data().size() / 4);
-      std::memcpy(v.data(), t.raw_data().data(), t.raw_data().size());
+      v = onnxsim::DecodeLE<float>(t.raw_data());
     } else {
       v.assign(t.float_data().begin(), t.float_data().end());
     }

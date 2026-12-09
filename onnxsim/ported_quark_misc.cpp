@@ -22,6 +22,7 @@
 #include <vector>
 
 #include "pass_registry.h"
+#include "raw_data_le.h"
 
 namespace onnxsim {
 
@@ -91,7 +92,8 @@ int64_t NumElements(const onnx::TensorProto& t) {
 
 // ---------------------------------------------------------------------------
 // Generic tensor element access, following numpy_helper.to_array /
-// from_array (little-endian hosts, as numpy_helper's raw_data path assumes).
+// from_array. Elements are kept as raw_data bytes, i.e. little-endian on
+// every host (raw_data_le.h); typed fields are encoded into that layout.
 
 // Bits per element of every numeric TensorProto type (0: unsupported, i.e.
 // STRING / UNDEFINED).
@@ -137,7 +139,8 @@ int ElemBits(int32_t dt) {
   }
 }
 
-// The elements of a tensor: bits / 8 little-endian bytes each, or, for a
+// The elements of a tensor: bits / 8 little-endian bytes each (raw_data
+// layout, whatever the host's byte order), or, for a
 // sub-byte type, one byte per element holding its bit pattern.
 struct Elements {
   int bits = 0;
@@ -214,17 +217,15 @@ Elements ReadElements(const onnx::TensorProto& t) {
     return e;
   }
   e.data.resize(n * es);
-  auto put = [&](size_t i, const void* src, size_t bytes) {
-    std::memcpy(e.data.data() + i * bytes, src, bytes);
-  };
+  // Typed-field values are host-order scalars: store them little-endian.
+  uint8_t* dst = e.data.data();
   switch (t.data_type()) {
     case onnx::TensorProto::FLOAT:
     case onnx::TensorProto::COMPLEX64: {
       const size_t per = t.data_type() == onnx::TensorProto::FLOAT ? 1 : 2;
       if (static_cast<size_t>(t.float_data_size()) != n * per) SizeMismatch(t);
       for (size_t i = 0; i < n * per; ++i) {
-        const float f = t.float_data(static_cast<int>(i));
-        put(i, &f, 4);
+        StoreLE<float>(dst + i * 4, t.float_data(static_cast<int>(i)));
       }
       break;
     }
@@ -233,16 +234,14 @@ Elements ReadElements(const onnx::TensorProto& t) {
       const size_t per = t.data_type() == onnx::TensorProto::DOUBLE ? 1 : 2;
       if (static_cast<size_t>(t.double_data_size()) != n * per) SizeMismatch(t);
       for (size_t i = 0; i < n * per; ++i) {
-        const double d = t.double_data(static_cast<int>(i));
-        put(i, &d, 8);
+        StoreLE<double>(dst + i * 8, t.double_data(static_cast<int>(i)));
       }
       break;
     }
     case onnx::TensorProto::INT64: {
       if (static_cast<size_t>(t.int64_data_size()) != n) SizeMismatch(t);
       for (size_t i = 0; i < n; ++i) {
-        const int64_t v = t.int64_data(static_cast<int>(i));
-        put(i, &v, 8);
+        StoreLE<int64_t>(dst + i * 8, t.int64_data(static_cast<int>(i)));
       }
       break;
     }
@@ -251,7 +250,11 @@ Elements ReadElements(const onnx::TensorProto& t) {
       if (static_cast<size_t>(t.uint64_data_size()) != n) SizeMismatch(t);
       for (size_t i = 0; i < n; ++i) {
         const uint64_t v = t.uint64_data(static_cast<int>(i));
-        put(i, &v, es);  // UINT32: the low half (astype(np.uint32))
+        if (es == 8) {
+          StoreLE<uint64_t>(dst + i * 8, v);
+        } else {  // UINT32: the low half (astype(np.uint32))
+          StoreLE<uint32_t>(dst + i * 4, static_cast<uint32_t>(v));
+        }
       }
       break;
     }
@@ -269,9 +272,17 @@ Elements ReadElements(const onnx::TensorProto& t) {
       }
       if (static_cast<size_t>(t.int32_data_size()) != n) SizeMismatch(t);
       for (size_t i = 0; i < n; ++i) {
+        // (fp16 / bf16 / int16 bit patterns, int8, fp8, ...: the entry's low
+        // `es` bytes, truncated as numpy's astype does)
         uint32_t v = static_cast<uint32_t>(t.int32_data(static_cast<int>(i)));
         if (e.bits == 6) v &= 0x3F;
-        put(i, &v, es);
+        if (es == 4) {
+          StoreLE<uint32_t>(dst + i * 4, v);
+        } else if (es == 2) {
+          StoreLE<uint16_t>(dst + i * 2, static_cast<uint16_t>(v));
+        } else {
+          dst[i] = static_cast<uint8_t>(v);
+        }
       }
       break;
     }
@@ -303,13 +314,6 @@ onnx::TensorProto ElementsToTensor(const std::string& name, int32_t data_type,
 
 std::vector<int64_t> DimsOf(const onnx::TensorProto& t) {
   return {t.dims().begin(), t.dims().end()};
-}
-
-template <typename T>
-std::string RawOf(const std::vector<T>& v) {
-  std::string raw(v.size() * sizeof(T), '\0');
-  if (!v.empty()) std::memcpy(raw.data(), v.data(), raw.size());
-  return raw;
 }
 
 // numpy's float16 -> float32 (npy_halfbits_to_floatbits; NaN payloads kept).
@@ -347,11 +351,10 @@ onnx::TensorProto Fp16ToFp32(const onnx::TensorProto& t) {
   const Elements e = ReadElements(t);
   std::vector<float> f(static_cast<size_t>(e.count));
   for (size_t i = 0; i < f.size(); ++i) {
-    uint16_t h;
-    std::memcpy(&h, e.data.data() + i * 2, 2);
-    f[i] = HalfToFloat(h);
+    f[i] = HalfToFloat(LoadLE<uint16_t>(e.data.data() + i * 2));
   }
-  return MakeRawTensor(t.name(), onnx::TensorProto::FLOAT, DimsOf(t), RawOf(f));
+  return MakeRawTensor(t.name(), onnx::TensorProto::FLOAT, DimsOf(t),
+                       EncodeLE(f));
 }
 
 // ---------------------------------------------------------------------------
@@ -467,8 +470,7 @@ onnx::ModelProto QuantizeDynamicInteger(
     const Elements e = ReadElements(*it->second);
     FloatArray a;
     a.dims = DimsOf(*it->second);
-    a.v.resize(static_cast<size_t>(e.count));
-    if (!a.v.empty()) std::memcpy(a.v.data(), e.data.data(), a.v.size() * 4);
+    a.v = DecodeLE<float>(e.data.data(), static_cast<size_t>(e.count) * 4);
     return a;
   };
 
@@ -489,7 +491,7 @@ onnx::ModelProto QuantizeDynamicInteger(
                                       std::string(p.q.begin(), p.q.end())));
     new_inits.push_back(MakeRawTensor(wname + "_scale",
                                       onnx::TensorProto::FLOAT, {},
-                                      RawOf(std::vector<float>{p.scale})));
+                                      EncodeLE(std::vector<float>{p.scale})));
     new_inits.push_back(MakeRawTensor(wname + "_zero_point", p.dtype, {},
                                       std::string(1, static_cast<char>(p.zp))));
     Names n{wname + "_quantized", wname + "_scale", wname + "_zero_point"};
@@ -651,7 +653,7 @@ onnx::ModelProto QuantizeDynamicInteger(
         for (int64_t i = 2; i < rank; ++i) shape.push_back(1);
         new_inits.push_back(MakeRawTensor(shape_name, onnx::TensorProto::INT64,
                                           {static_cast<int64_t>(shape.size())},
-                                          RawOf(shape)));
+                                          EncodeLE(shape)));
         const std::string reshaped = y + "_bias_reshape_output";
         out_nodes.push_back(
             MakeNode("Reshape", {*bias, shape_name}, {reshaped}));
