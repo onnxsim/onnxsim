@@ -87,6 +87,15 @@ on:
       - "onnxsim/qat_parity_fixtures.txt"
       - "onnxsim/qat_graph.py"
       - "scripts/make_qat_parity_fixtures.py"
+      # The C++ ports of formerly Python-only passes: they read weights out of
+      # raw_data and write new initializers into it via raw_data_le.h. Their
+      # tests (pass_registry_test, ported_*_test) are built by
+      # build_s390x_extension.sh.
+      - "onnxsim/raw_data_le.h"
+      - "onnxsim/ported_*.cpp"
+      - "onnxsim/ported_*.h"
+      - "onnxsim/pass_registry*.cpp"
+      - "onnxsim/pass_registry.h"
       # The harness, so changes to it are validated before they are relied on.
       - "scripts/cross/bootstrap_s390x_rootfs.sh"
       - "scripts/cross/build_s390x_extension.sh"

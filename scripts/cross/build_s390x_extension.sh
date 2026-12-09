@@ -258,6 +258,12 @@ cmake --build "${BUILD_DIR}" --target sym_expr_test model_metrics_test \
 # described above -- added to CMakeLists.txt, left off this list, and so an
 # instant "Failed 0.00 sec" rather than a test that did not run.
 #
+# pass_registry_test and the ported_<topic>_test targets cover the C++ ports
+# of formerly Python-only passes (ported_*.cpp), which decode float/int
+# weights out of raw_data and encode new initializers back into it through
+# raw_data_le.h; pass_registry_test also runs the four ported_passes.cpp
+# transforms end to end.
+#
 # Adding a target here is half the job. The workflow that runs this script is
 # path-filtered, so a test built here whose source is not listed in
 # .github/workflows/big-endian.yml never runs on a pull request that changes
@@ -268,6 +274,8 @@ cmake --build "${BUILD_DIR}" --target tensor_pool_bridge_test \
   precision_estimator_test contrib_schemas_moe_test \
   graph_grad_test graph_grad_model_test qat_graph_builder_test \
   qat_graph_parity_test qat_entry_test \
+  pass_registry_test ported_quark_equalization_test ported_quark_tools_test \
+  ported_quark_fusions_test ported_quark_misc_test ported_qdq_graph_test \
   -j "${JOBS}"
 
 SO="$(find "${BUILD_DIR}" -name 'onnxsim_cpp2py_export*.so' -print -quit)"
