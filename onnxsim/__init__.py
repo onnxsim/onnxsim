@@ -64,6 +64,7 @@ from onnxsim.compile_training import TrainingLoop, compile_training_loop
 from onnxsim.d2quant import apply_dac, apply_dsq
 from onnxsim.daq import apply_daq
 from onnxsim.deepseek_fp8 import apply_deepseek_fp8, quantize_dequantize_block_fp8
+from onnxsim.dequantize_matmul_nbits import fuse_dequantize_matmul_nbits
 from onnxsim.detectron_export import export_detectron_model
 from onnxsim.diffusion_export import export_diffusion_model
 from onnxsim.double_quantization import apply_double_quantization
@@ -671,6 +672,7 @@ __all__ = [
     "chain_slim",
     "chain_slim_base",
     "workaround_ort_matmul_nbits_axis0_bug",
+    "fuse_dequantize_matmul_nbits",
     "quantize_attention_dynamic",
     "quantize_dynamic",
     "quantize_dynamic_matmul_integer_to_float",
