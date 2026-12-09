@@ -7,6 +7,7 @@ when they were ported; these tests pin the behaviour itself."""
 
 import numpy as np
 import onnx
+import onnx.version_converter
 import pytest
 from onnx import numpy_helper, parser
 from onnx.reference import ReferenceEvaluator
@@ -271,6 +272,34 @@ def test_convert_opset_version():
         qt.convert_opset_version(model, 1000)
     with pytest.raises(ValueError, match="cannot convert to opset"):
         onnxsim.run_pass("convert_opset_version", model, target=1000)
+    via_registry = onnxsim.run_pass("convert_opset_version", model, target=21)
+    assert [o.version for o in via_registry.model.opset_import if o.domain == ""] == [
+        21
+    ]
+    assert via_registry.info == {"changed": True}
+
+
+def test_convert_opset_version_uses_the_installed_onnx_converter():
+    # Quark converts with the pip-installed onnx.version_converter; the
+    # Python function must match it exactly (the registry pass uses
+    # onnxsim's vendored converter, which may emit e.g. extra Resize
+    # attributes for Upsample).
+    model = _model(
+        """
+        g (float[1, 3, 4, 4] x) => (float[1, 3, 8, 8] y)
+          <float[4] sc = {1.0, 1.0, 2.0, 2.0}> {
+          y = Upsample <mode = "nearest"> (x, sc)
+        }
+        """,
+        opset=9,
+        ir_version=7,
+    )
+    want = onnx.version_converter.convert_version(model, 13)
+    got = qt.convert_opset_version(model, 13)
+    assert got.SerializeToString() == want.SerializeToString()
+    assert _ops(got) == _ops(
+        onnxsim.run_pass("convert_opset_version", model, target=13).model
+    )
 
 
 def test_remove_initializer_from_input():

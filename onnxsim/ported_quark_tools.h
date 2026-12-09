@@ -22,7 +22,10 @@
 //                                         QuantizeBf16; only built with
 //                                         ONNXSIM_HAS_NON_CORE_FEATURES, like
 //                                         those)
-//   ConvertOpsetVersion                <- convert_opset_version
+//   ConvertOpsetVersion                <- convert_opset_version (uses the
+//                                         vendored ONNX converter; the Python
+//                                         function keeps the installed onnx
+//                                         package's, for Quark parity)
 //   RemoveInitializerFromInput         <- remove_initializer_from_input
 //
 // Every function takes the model by const reference and returns a new model;
@@ -86,7 +89,10 @@ onnx::ModelProto ConvertFp32ToBf16(const onnx::ModelProto& model,
                                    bool* changed = nullptr);
 #endif  // ONNXSIM_HAS_NON_CORE_FEATURES
 
-// Converts the default-domain opset with ONNX's version converter. Throws
+// Converts the default-domain opset with onnxsim's vendored ONNX C++ version
+// converter (which can differ from the pip onnx package's -- e.g. on
+// Upsample -> Resize -- so quark_tools.convert_opset_version, whose contract
+// is parity with Quark, does not delegate here). Throws
 // std::invalid_argument("cannot convert to opset N: ...") on failure.
 onnx::ModelProto ConvertOpsetVersion(const onnx::ModelProto& model,
                                      int64_t target, bool* changed = nullptr);

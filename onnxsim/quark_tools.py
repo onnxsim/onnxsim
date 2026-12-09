@@ -48,7 +48,9 @@ control-flow subgraphs are left alone.
 The functions defined here are implemented in C++ (``onnxsim/ported_quark_tools.cpp``)
 and registered in the pass registry under the same names (``remove_qdq``,
 ``convert_s8s8_to_u8s8``, ...), so the C, Rust and WebAssembly bindings reach
-the same code through ``run_pass``.
+the same code through ``run_pass``. The exception is :func:`convert_opset_version`,
+which keeps calling the installed ``onnx.version_converter`` (as Quark does); its
+registry pass uses onnxsim's vendored ONNX converter, whose output can differ.
 """
 
 from __future__ import annotations
@@ -56,6 +58,7 @@ from __future__ import annotations
 from typing import Dict, Sequence
 
 import onnx
+import onnx.version_converter
 
 from onnxsim.passes import run_model_pass
 
@@ -163,15 +166,20 @@ def convert_fp32_to_bf16(
 
 def convert_opset_version(model: onnx.ModelProto, target: int) -> onnx.ModelProto:
     """Convert the default-domain opset with ``onnx.version_converter``;
-    ``ValueError`` if the converter cannot do it."""
-    if not isinstance(target, int):
-        # onnx.version_converter's own type check, wrapped like every
-        # converter error
-        raise ValueError(
-            f"cannot convert to opset {target}: VersionConverter only accepts "
-            f"int as target_version, incorrect type: {type(target)}"
-        )
-    return run_model_pass("convert_opset_version", model, target=int(target))[0]
+    ``ValueError`` if the converter cannot do it.
+
+    Deliberately uses the *installed* ``onnx`` package's converter -- the one
+    Quark itself calls -- rather than the ``convert_opset_version`` registry
+    pass, which runs onnxsim's vendored (possibly newer) ONNX converter: the
+    two can differ (e.g. the vendored one spells out Upsample's
+    ``coordinate_transformation_mode`` / ``nearest_mode`` on the Resize it
+    emits), and this function's contract is parity with Quark."""
+    out = onnx.ModelProto()
+    out.CopyFrom(model)
+    try:
+        return onnx.version_converter.convert_version(out, target)
+    except Exception as e:  # the converter raises assorted types
+        raise ValueError(f"cannot convert to opset {target}: {e}") from e
 
 
 def remove_initializer_from_input(model: onnx.ModelProto) -> onnx.ModelProto:

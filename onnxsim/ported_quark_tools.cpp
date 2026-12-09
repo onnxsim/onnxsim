@@ -1373,9 +1373,13 @@ void RegisterQuarkToolsPasses() {
   {
     PassInfo p = Simple(
         "convert_opset_version", "transform",
-        "Converts the default-domain opset with ONNX's version converter; "
-        "an error if the converter cannot do it. info: {changed}. Port of "
-        "onnxsim/quark_tools.py convert_opset_version.");
+        "Converts the default-domain opset with onnxsim's vendored ONNX C++ "
+        "version converter; an error if the converter cannot do it. info: "
+        "{changed}. Counterpart of onnxsim/quark_tools.py "
+        "convert_opset_version, which instead calls the installed onnx "
+        "package's converter (as Quark does): converter versions can differ "
+        "(e.g. the vendored one spells out Upsample's "
+        "coordinate_transformation_mode/nearest_mode on the emitted Resize).");
     p.options = {Opt("target", PassOptionType::kInt, "", "target opset")};
     p.run = [](const PassArgs& a) {
       bool changed = false;
