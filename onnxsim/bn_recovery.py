@@ -88,17 +88,18 @@ unchanged) value.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Dict, List, Optional, Sequence, Set, Tuple, Union
+from typing import List, Optional, Sequence, Tuple, Union
 
-import numpy as np
 import onnx
-import onnx.numpy_helper
 
-from onnxsim import backend
-from onnxsim.bias_correction import _add_probe_outputs, _all_names, _unique_name
 from onnxsim.calibration import Tensors, generate_random_calibration_data
+from onnxsim.passes import run_pass
 
-_CONV_OPS = ("Conv", "ConvTranspose")
+# The graph logic below (candidate search, re-discovery, the BatchNormalization
+# splice and the closed-form statistics) is the C++ code in
+# onnxsim/ported_calib_correction.cpp, reached through the pass registry
+# ("find_recoverable_convs", "find_recovered_bn_nodes", "insert_identity_bn",
+# "calibrate_recovered_bn[_to_target]"); these functions keep the Python API.
 
 
 @dataclass
@@ -168,26 +169,7 @@ def find_recoverable_convs(model: onnx.ModelProto) -> List[str]:
     node's own channel count is known, and not already followed by a real
     ``BatchNormalization`` (nothing to recover there).
     """
-    initializers = {t.name: t for t in model.graph.initializer}
-    has_bn_consumer: Set[str] = set()
-    for n in model.graph.node:
-        if n.op_type == "BatchNormalization" and n.input:
-            has_bn_consumer.add(n.input[0])
-
-    result: List[str] = []
-    for n in model.graph.node:
-        if n.op_type not in _CONV_OPS or not n.output:
-            continue
-        out = n.output[0]
-        if out in has_bn_consumer or len(n.input) < 2:
-            continue
-        weight = initializers.get(n.input[1])
-        if weight is None or weight.data_type != onnx.TensorProto.FLOAT:
-            continue
-        if _conv_output_channels(n, weight) is None:
-            continue
-        result.append(out)
-    return result
+    return list(run_pass("find_recoverable_convs", model).info["names"])
 
 
 def find_recovered_bn_nodes(model: onnx.ModelProto) -> List[RecoveredBatchNorm]:
@@ -198,96 +180,10 @@ def find_recovered_bn_nodes(model: onnx.ModelProto) -> List[RecoveredBatchNorm]:
     trip: the marker is the node's own name, which ``onnx.save``/
     ``onnx.load`` round-trip unchanged.
     """
-    initializers = {t.name: t for t in model.graph.initializer}
-    recovered: List[RecoveredBatchNorm] = []
-    for n in model.graph.node:
-        if n.op_type != "BatchNormalization" or "_bn_recovery" not in n.name:
-            continue
-        if len(n.input) < 5 or not n.output:
-            continue
-        scale_init = initializers.get(n.input[1])
-        channels = (
-            int(scale_init.dims[0]) if scale_init is not None and scale_init.dims else 0
-        )
-        recovered.append(
-            RecoveredBatchNorm(
-                conv_output_name=n.output[0],
-                input_name=n.input[0],
-                node_name=n.name,
-                scale_name=n.input[1],
-                bias_name=n.input[2],
-                mean_name=n.input[3],
-                var_name=n.input[4],
-                channels=channels,
-            )
-        )
-    return recovered
-
-
-def _insert_bn_after(
-    graph: onnx.GraphProto,
-    output_name: str,
-    channels: int,
-    epsilon: float,
-    taken_names: Set[str],
-) -> str:
-    """Splices an identity-initialized ``BatchNormalization`` node right
-    after the node currently producing ``output_name``, taking over that
-    name for its own output -- the same rename-the-producer's-output,
-    insert-the-new-node-under-the-old-name technique
-    ``bias_correction.py``'s own ``_apply_correction`` uses for its inserted
-    ``Add`` node, so every existing consumer of ``output_name`` (another
-    node, a graph output, a ``value_info`` entry) needs no rewiring of its
-    own. Returns the inserted node's own name.
-    """
-    producer_idx = None
-    output_index = None
-    for idx, n in enumerate(graph.node):
-        for oi, out in enumerate(n.output):
-            if out == output_name:
-                producer_idx, output_index = idx, oi
-                break
-        if producer_idx is not None:
-            break
-    if producer_idx is None:
-        raise ValueError(f"{output_name!r} is not produced by any node in this graph")
-
-    pre_name = _unique_name(f"{output_name}_pre_bn_recovery", taken_names)
-    graph.node[producer_idx].output[output_index] = pre_name
-
-    scale_name = _unique_name(f"{output_name}_bn_recovery_scale", taken_names)
-    bias_name = _unique_name(f"{output_name}_bn_recovery_bias", taken_names)
-    mean_name = _unique_name(f"{output_name}_bn_recovery_mean", taken_names)
-    var_name = _unique_name(f"{output_name}_bn_recovery_var", taken_names)
-    graph.initializer.append(
-        onnx.numpy_helper.from_array(
-            np.ones(channels, dtype=np.float32), name=scale_name
-        )
-    )
-    graph.initializer.append(
-        onnx.numpy_helper.from_array(
-            np.zeros(channels, dtype=np.float32), name=bias_name
-        )
-    )
-    graph.initializer.append(
-        onnx.numpy_helper.from_array(
-            np.zeros(channels, dtype=np.float32), name=mean_name
-        )
-    )
-    graph.initializer.append(
-        onnx.numpy_helper.from_array(np.ones(channels, dtype=np.float32), name=var_name)
-    )
-
-    node_name = _unique_name(f"{output_name}_bn_recovery", taken_names)
-    bn_node = onnx.helper.make_node(
-        "BatchNormalization",
-        [pre_name, scale_name, bias_name, mean_name, var_name],
-        [output_name],
-        name=node_name,
-        epsilon=float(epsilon),
-    )
-    graph.node.insert(producer_idx + 1, bn_node)
-    return node_name
+    return [
+        RecoveredBatchNorm(**r)
+        for r in run_pass("find_recovered_bn_nodes", model).info["recovered"]
+    ]
 
 
 def insert_identity_bn(
@@ -318,61 +214,14 @@ def insert_identity_bn(
     """
     if isinstance(model, str):
         model = onnx.load(model, load_external_data=False)
-
-    target_names = (
-        list(find_recoverable_convs(model))
-        if conv_output_names is None
-        else list(dict.fromkeys(conv_output_names))  # de-duplicate, preserve order
-    )
-    if not target_names:
+    options = {"epsilon": float(epsilon)}
+    if conv_output_names is not None:
+        options["conv_output_names"] = list(conv_output_names)
+    result = run_pass("insert_identity_bn", model, **options)
+    recovered = [RecoveredBatchNorm(**r) for r in result.info["recovered"]]
+    if not recovered:
         return model, []
-
-    node_by_output = {n.output[0]: n for n in model.graph.node if n.output}
-    initializers = {t.name: t for t in model.graph.initializer}
-    channels_by_name: Dict[str, int] = {}
-    for name in target_names:
-        node = node_by_output.get(name)
-        if node is None or node.op_type not in _CONV_OPS:
-            raise ValueError(
-                f"{name!r} is not a Conv/ConvTranspose node's own output in this model"
-            )
-        if len(node.input) < 2:
-            raise ValueError(f"{name!r}'s node has no weight input")
-        weight = initializers.get(node.input[1])
-        if weight is None:
-            raise ValueError(
-                f"{name!r}'s weight ({node.input[1]!r}) is not a graph "
-                "initializer -- its output channel count can't be determined"
-            )
-        channels = _conv_output_channels(node, weight)
-        if channels is None:
-            raise ValueError(f"can't determine {name!r}'s own output channel count")
-        channels_by_name[name] = channels
-
-    recovered_model = onnx.ModelProto()
-    recovered_model.CopyFrom(model)
-    graph = recovered_model.graph
-    taken_names = _all_names(graph)
-
-    inserted_node_names = [
-        _insert_bn_after(graph, name, channels_by_name[name], epsilon, taken_names)
-        for name in target_names
-    ]
-
-    by_node_name = {r.node_name: r for r in find_recovered_bn_nodes(recovered_model)}
-    recovered = [by_node_name[n] for n in inserted_node_names]
-    return recovered_model, recovered
-
-
-def _channel_rows(x: np.ndarray) -> Optional[np.ndarray]:
-    """Flattens ``x`` (``[N, C, ...]``, BatchNormalization's own layout) to
-    ``[rows, C]``, the shape every per-channel statistic below is measured
-    over -- ``None`` if ``x`` has no channel axis at all (rank < 2).
-    """
-    if x.ndim < 2:
-        return None
-    channels = x.shape[1]
-    return np.moveaxis(x, 1, -1).reshape(-1, channels)
+    return result.model, recovered
 
 
 def calibrate_recovered_bn(
@@ -439,92 +288,31 @@ def calibrate_recovered_bn(
         calibration_data = generate_random_calibration_data(
             model, num_samples=num_samples, seed=seed
         )
+    calibration_data = list(calibration_data)
+    if not calibration_data:
+        calibrated = onnx.ModelProto()  # nothing measured, nothing overwritten
+        calibrated.CopyFrom(model)
+        return calibrated
 
-    recovered = find_recovered_bn_nodes(model)
+    options = {}
     if node_names is not None:
-        wanted = set(node_names)
-        recovered = [r for r in recovered if r.node_name in wanted]
-    if not recovered:
-        return model
-
-    input_probe = _add_probe_outputs(model, [r.input_name for r in recovered])
-    target_probe = (
-        _add_probe_outputs(target_model, [r.conv_output_name for r in recovered])
-        if target_model is not None
-        else None
-    )
-
-    x_sum: Dict[str, np.ndarray] = {}
-    x_sumsq: Dict[str, np.ndarray] = {}
-    counts: Dict[str, int] = {}
-    t_sum: Dict[str, np.ndarray] = {}
-    t_sumsq: Dict[str, np.ndarray] = {}
-    t_counts: Dict[str, int] = {}
-
-    for batch in calibration_data:
-        x_out = backend.run_model(input_probe, batch, providers=providers)
-        t_out = (
-            backend.run_model(target_probe, batch, providers=providers)
-            if target_probe is not None
-            else None
-        )
-        for r in recovered:
-            x2 = _channel_rows(np.asarray(x_out[r.input_name], dtype=np.float64))
-            if x2 is None:
-                continue
-            if r.input_name in counts:
-                x_sum[r.input_name] += x2.sum(axis=0)
-                x_sumsq[r.input_name] += np.square(x2).sum(axis=0)
-                counts[r.input_name] += x2.shape[0]
-            else:
-                x_sum[r.input_name] = x2.sum(axis=0)
-                x_sumsq[r.input_name] = np.square(x2).sum(axis=0)
-                counts[r.input_name] = x2.shape[0]
-
-            if t_out is None:
-                continue
-            t = np.asarray(t_out[r.conv_output_name], dtype=np.float64)
-            t2 = _channel_rows(t)
-            if t2 is None or t2.shape[1] != x2.shape[1]:
-                continue
-            if r.conv_output_name in t_counts:
-                t_sum[r.conv_output_name] += t2.sum(axis=0)
-                t_sumsq[r.conv_output_name] += np.square(t2).sum(axis=0)
-                t_counts[r.conv_output_name] += t2.shape[0]
-            else:
-                t_sum[r.conv_output_name] = t2.sum(axis=0)
-                t_sumsq[r.conv_output_name] = np.square(t2).sum(axis=0)
-                t_counts[r.conv_output_name] = t2.shape[0]
-
-    calibrated = onnx.ModelProto()
-    calibrated.CopyFrom(model)
-    initializer_index = {t.name: i for i, t in enumerate(calibrated.graph.initializer)}
-
-    def _overwrite(name: str, arr: np.ndarray) -> None:
-        idx = initializer_index.get(name)
-        if idx is None:
-            return
-        calibrated.graph.initializer[idx].CopyFrom(
-            onnx.numpy_helper.from_array(arr.astype(np.float32), name=name)
-        )
-
-    for r in recovered:
-        if r.input_name not in counts:
-            continue
-        n = counts[r.input_name]
-        mean = x_sum[r.input_name] / n
-        var = np.maximum(x_sumsq[r.input_name] / n - mean**2, 0.0)
-        _overwrite(r.mean_name, mean)
-        _overwrite(r.var_name, var)
-
-        if r.conv_output_name in t_counts:
-            tn = t_counts[r.conv_output_name]
-            mean_t = t_sum[r.conv_output_name] / tn
-            var_t = np.maximum(t_sumsq[r.conv_output_name] / tn - mean_t**2, 0.0)
-            _overwrite(r.scale_name, np.sqrt(var_t))
-            _overwrite(r.bias_name, mean_t)
-
-    return calibrated
+        options["node_names"] = list(node_names)
+    if target_model is None:
+        return run_pass(
+            "calibrate_recovered_bn",
+            model,
+            calibration_data=calibration_data,
+            providers=providers,
+            **options,
+        ).model
+    return run_pass(
+        "calibrate_recovered_bn_to_target",
+        model,
+        target_model,
+        calibration_data=calibration_data,
+        providers=providers,
+        **options,
+    ).model
 
 
 def recover_batch_norm(

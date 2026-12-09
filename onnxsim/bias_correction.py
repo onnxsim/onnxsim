@@ -109,28 +109,13 @@ gets a meaningfully stronger check than the built-in default.
 
 from __future__ import annotations
 
-from typing import Dict, List, Optional, Sequence, Set, Union
+from typing import List, Optional, Sequence, Set, Union
 
 import numpy as np
 import onnx
 
-from onnxsim import backend
 from onnxsim.calibration import Tensors, generate_random_calibration_data
-
-# op_type -> the axis its own output tensor's "channel" dimension sits on.
-# Conv and Resize are always NCHW-style (batch, channel, spatial...), so
-# channel is axis 1 regardless of spatial rank (this matches the same
-# assumption structured_pruning's MatchResizeChannelPassThrough makes about
-# Resize's layout). Gemm/MatMul put the output feature dimension last
-# regardless of transpose attributes (Gemm's output shape is always [M, N]
-# whatever transA/transB are; MatMul has no transpose attributes at all),
-# so channel is axis -1.
-_CORRECTABLE_OPS: Dict[str, int] = {
-    "Conv": 1,
-    "Gemm": -1,
-    "MatMul": -1,
-    "Resize": 1,
-}
+from onnxsim.passes import run_pass
 
 
 def _all_names(graph: onnx.GraphProto) -> Set[str]:
@@ -253,167 +238,28 @@ def correct_bias(
         calibration_data = generate_random_calibration_data(
             float_model, num_samples=num_samples, seed=seed
         )
+    calibration_data = list(calibration_data)
+    if not calibration_data:
+        return _copy(quantized_model)  # nothing measured, nothing corrected
 
-    quantized_outputs: Set[str] = set()
-    for n in quantized_model.graph.node:
-        quantized_outputs.update(n.output)
-
-    candidates = []  # (output_name, channel_axis)
-    for n in float_model.graph.node:
-        axis = _CORRECTABLE_OPS.get(n.op_type)
-        if axis is None or not n.output or n.output[0] not in quantized_outputs:
-            continue
-        candidates.append((n.output[0], axis))
-    if not candidates:
-        return quantized_model
-
-    candidate_names = [name for name, _ in candidates]
-    float_probe = _add_probe_outputs(float_model, candidate_names)
-    quantized_probe = _add_probe_outputs(quantized_model, candidate_names)
-
-    sums: Dict[str, np.ndarray] = {}
-    counts: Dict[str, int] = {}
-    ranks: Dict[str, int] = {}
-    for batch in calibration_data:
-        float_out = backend.run_model(float_probe, batch, providers=providers)
-        quantized_out = backend.run_model(quantized_probe, batch, providers=providers)
-        for name, axis in candidates:
-            f = np.asarray(float_out[name], dtype=np.float64)
-            q = np.asarray(quantized_out[name], dtype=np.float64)
-            if f.shape != q.shape or f.ndim == 0:
-                continue
-            ch_axis = axis if axis >= 0 else f.ndim + axis
-            diff = f - q
-            reduce_axes = tuple(i for i in range(diff.ndim) if i != ch_axis)
-            channel_sum = diff.sum(axis=reduce_axes) if reduce_axes else diff
-            channel_count = diff.size // diff.shape[ch_axis]
-            if name in sums:
-                sums[name] = sums[name] + channel_sum
-                counts[name] += channel_count
-            else:
-                sums[name] = channel_sum
-                counts[name] = channel_count
-                ranks[name] = f.ndim
-
-    corrected = onnx.ModelProto()
-    corrected.CopyFrom(quantized_model)
-    taken_names = _all_names(corrected.graph)
-    axis_by_name = dict(candidates)
-
-    for name, total in sums.items():
-        correction = (total / counts[name]).astype(np.float32)
-        if np.max(np.abs(correction)) <= correction_threshold:
-            continue
-        _apply_correction(
-            corrected, name, axis_by_name[name], ranks[name], correction, taken_names
-        )
-
-    return corrected
+    # The candidate search, the per-channel float64 statistics and the graph
+    # splice are the C++ "correct_bias" pass (onnxsim/ported_calib_correction.cpp);
+    # it runs both models through the same inference backend this module
+    # always used.
+    return run_pass(
+        "correct_bias",
+        float_model,
+        quantized_model,
+        calibration_data=calibration_data,
+        providers=providers,
+        correction_threshold=correction_threshold,
+    ).model
 
 
-def _splice_add_correction(
-    model: onnx.ModelProto,
-    output_name: str,
-    correction: np.ndarray,
-    name_prefix: str,
-    taken_names: Set[str],
-) -> None:
-    """Renames ``output_name``'s producer to a fresh internal name, then
-    reinstates ``output_name`` as an ``Add`` of that renamed value with
-    ``correction`` (already broadcastable to the output's shape) -- so
-    ``output_name`` keeps resolving to the *corrected* value for every
-    downstream consumer and graph output alike.
-    """
-    producer_idx = None
-    output_index = None
-    for idx, n in enumerate(model.graph.node):
-        for oi, out in enumerate(n.output):
-            if out == output_name:
-                producer_idx, output_index = idx, oi
-                break
-        if producer_idx is not None:
-            break
-    if producer_idx is None:
-        return  # shouldn't happen -- output_name came from this same graph
-
-    pre_correction_name = _unique_name(f"{output_name}_{name_prefix}_pre", taken_names)
-    model.graph.node[producer_idx].output[output_index] = pre_correction_name
-
-    scale_name = _unique_name(f"{output_name}_{name_prefix}", taken_names)
-    scale_tensor = onnx.numpy_helper.from_array(correction, name=scale_name)
-    model.graph.initializer.append(scale_tensor)
-
-    add_node = onnx.helper.make_node(
-        "Add",
-        [pre_correction_name, scale_name],
-        [output_name],
-        name=_unique_name(f"{output_name}_{name_prefix}_add", taken_names),
-    )
-    model.graph.node.insert(producer_idx + 1, add_node)
-
-
-def _apply_correction(
-    model: onnx.ModelProto,
-    output_name: str,
-    axis: int,
-    rank: int,
-    correction: np.ndarray,
-    taken_names: Set[str],
-) -> None:
-    ch_axis = axis if axis >= 0 else rank + axis
-    broadcast_shape = [1] * rank
-    broadcast_shape[ch_axis] = correction.shape[0]
-    _splice_add_correction(
-        model,
-        output_name,
-        correction.reshape(broadcast_shape),
-        "bias_correction",
-        taken_names,
-    )
-
-
-def _block_average(array: np.ndarray, grid_h: int, grid_w: int) -> np.ndarray:
-    """Downsamples a ``[C, H, W]`` array to ``[C, grid_h, grid_w]`` by
-    averaging each of its (possibly unevenly sized, when ``H``/``W`` doesn't
-    divide evenly) rectangular blocks -- the coarse grid a spatial
-    correction is fit on, before being smoothed back up to full resolution.
-    """
-    row_blocks = np.array_split(np.arange(array.shape[1]), grid_h)
-    col_blocks = np.array_split(np.arange(array.shape[2]), grid_w)
-    coarse = np.empty((array.shape[0], grid_h, grid_w), dtype=array.dtype)
-    for i, rows in enumerate(row_blocks):
-        for j, cols in enumerate(col_blocks):
-            coarse[:, i, j] = array[:, rows][:, :, cols].mean(axis=(1, 2))
-    return coarse
-
-
-def _bilinear_upsample(grid: np.ndarray, out_h: int, out_w: int) -> np.ndarray:
-    """Upsamples a ``[C, gh, gw]`` grid to ``[C, out_h, out_w]`` by bilinear
-    interpolation between grid-cell centers (edge cells extend flat past
-    their center, i.e. clamp-to-edge) -- turns a coarse, low-frequency
-    correction grid into a smooth full-resolution correction map with no
-    blockiness at the grid boundaries.
-    """
-    _, grid_h, grid_w = grid.shape
-    if grid_h == out_h and grid_w == out_w:
-        return grid
-
-    def _interp_coords(out_n: int, grid_n: int) -> tuple:
-        centers = (np.arange(out_n) + 0.5) * grid_n / out_n - 0.5
-        centers = np.clip(centers, 0, grid_n - 1)
-        lo = np.floor(centers).astype(np.int64)
-        hi = np.clip(lo + 1, 0, grid_n - 1)
-        weight = centers - lo
-        return lo, hi, weight
-
-    y0, y1, wy = _interp_coords(out_h, grid_h)
-    x0, x1, wx = _interp_coords(out_w, grid_w)
-    wy = wy[np.newaxis, :, np.newaxis]
-    wx = wx[np.newaxis, np.newaxis, :]
-
-    top = grid[:, y0][:, :, x0] * (1 - wx) + grid[:, y0][:, :, x1] * wx
-    bottom = grid[:, y1][:, :, x0] * (1 - wx) + grid[:, y1][:, :, x1] * wx
-    return top * (1 - wy) + bottom * wy
+def _copy(model: onnx.ModelProto) -> onnx.ModelProto:
+    copied = onnx.ModelProto()
+    copied.CopyFrom(model)
+    return copied
 
 
 def correct_spatial_bias(
@@ -483,86 +329,16 @@ def correct_spatial_bias(
     if len(calibration_data) < 2:
         return modified_model  # can't hold out a validation split
 
-    n_val = min(
-        max(1, round(len(calibration_data) * validation_fraction)),
-        len(calibration_data) - 1,
-    )
-    fit_data, val_data = calibration_data[:-n_val], calibration_data[-n_val:]
-
-    modified_outputs: Set[str] = set()
-    for n in modified_model.graph.node:
-        modified_outputs.update(n.output)
-
-    candidates = [
-        n.output[0]
-        for n in float_model.graph.node
-        if _CORRECTABLE_OPS.get(n.op_type) == 1
-        and n.output
-        and n.output[0] in modified_outputs
-    ]
-    if not candidates:
-        return modified_model
-
-    float_probe = _add_probe_outputs(float_model, candidates)
-    modified_probe = _add_probe_outputs(modified_model, candidates)
-
-    def _per_position_errors(data: Sequence[Tensors]) -> Dict[str, np.ndarray]:
-        sums: Dict[str, np.ndarray] = {}
-        counts: Dict[str, int] = {}
-        for batch in data:
-            float_out = backend.run_model(float_probe, batch, providers=providers)
-            modified_out = backend.run_model(modified_probe, batch, providers=providers)
-            for name in candidates:
-                f = np.asarray(float_out[name], dtype=np.float64)
-                q = np.asarray(modified_out[name], dtype=np.float64)
-                if f.shape != q.shape or f.ndim != 4:
-                    continue  # only NCHW-style, image-shaped outputs have a grid to fit
-                batch_sum = (f - q).sum(axis=0)  # [C, H, W]
-                if name in sums:
-                    sums[name] += batch_sum
-                    counts[name] += f.shape[0]
-                else:
-                    sums[name] = batch_sum
-                    counts[name] = f.shape[0]
-        return {name: total / counts[name] for name, total in sums.items()}
-
-    fit_mean_error = _per_position_errors(fit_data)
-    if not fit_mean_error:
-        return modified_model
-
-    corrections: Dict[str, np.ndarray] = {}
-    for name, mean_error in fit_mean_error.items():
-        _, h, w = mean_error.shape
-        gh, gw = min(grid_size, h), min(grid_size, w)
-        coarse = _block_average(mean_error, gh, gw)
-        corrections[name] = _bilinear_upsample(coarse, h, w).astype(np.float32)
-
-    sq_error_before: Dict[str, float] = {name: 0.0 for name in corrections}
-    sq_error_after: Dict[str, float] = {name: 0.0 for name in corrections}
-    for batch in val_data:
-        float_out = backend.run_model(float_probe, batch, providers=providers)
-        modified_out = backend.run_model(modified_probe, batch, providers=providers)
-        for name, correction in corrections.items():
-            f = np.asarray(float_out[name], dtype=np.float64)
-            q = np.asarray(modified_out[name], dtype=np.float64)
-            if f.shape != q.shape or f.ndim != 4:
-                continue
-            sq_error_before[name] += float(np.sum((f - q) ** 2))
-            sq_error_after[name] += float(np.sum((f - (q + correction)) ** 2))
-
-    accepted = {
-        name: correction
-        for name, correction in corrections.items()
-        if sq_error_after[name] < sq_error_before[name]
-    }
-    if not accepted:
-        return modified_model
-
-    corrected = onnx.ModelProto()
-    corrected.CopyFrom(modified_model)
-    taken_names = _all_names(corrected.graph)
-    for name, correction in accepted.items():
-        _splice_add_correction(
-            corrected, name, correction[np.newaxis], "spatial_correction", taken_names
-        )
-    return corrected
+    # The fit/validation split, the per-position statistics, the coarse grid
+    # (block average + bilinear upsample), the held-out gate and the graph
+    # splice are the C++ "correct_spatial_bias" pass
+    # (onnxsim/ported_calib_correction.cpp).
+    return run_pass(
+        "correct_spatial_bias",
+        float_model,
+        modified_model,
+        calibration_data=calibration_data,
+        providers=providers,
+        grid_size=grid_size,
+        validation_fraction=validation_fraction,
+    ).model

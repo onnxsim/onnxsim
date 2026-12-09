@@ -222,7 +222,7 @@ set(ONNXSIM_BLAKE3_COMPILE_DEFS
     BLAKE3_NO_SSE2 BLAKE3_NO_SSE41 BLAKE3_NO_AVX2 BLAKE3_NO_AVX512
     BLAKE3_USE_NEON=0)
 
-add_library(onnxsim onnxsim/onnxsim.cpp onnxsim/quantize_core.cpp onnxsim/constant_folding.cpp onnxsim/partial_shape_eval.cpp onnxsim/model_prep.cpp onnxsim/contrib_schemas.cpp onnxsim/bev_custom_op_schemas.cpp onnxsim/qonnx_schemas.cpp onnxsim/custom_optimizer_passes.cpp onnxsim/function_rewriter.cpp onnxsim/profiler.cpp onnxsim/model_info.cpp onnxsim/sym_expr.cpp onnxsim/sym_value_eval.cpp onnxsim/sym_shape_infer.cpp onnxsim/shaping_rules.cpp onnxsim/model_metrics.cpp onnxsim/memory_planning.cpp onnxsim/precision_estimator.cpp onnxsim/qat_graph_builder.cpp onnxsim/graph_grad.cpp onnxsim/graph_grad_model.cpp onnxsim/qat_entry.cpp onnxsim/lora_entry.cpp onnxsim/tensor_pool.cpp onnxsim/tensor_pool_gguf.cpp onnxsim/tensor_pool_hash.cpp onnxsim/gemm_fusion_backend.cpp onnxsim/attention_fusion_backend.cpp onnxsim/finetune_entry.cpp onnxsim/json_lite.cpp onnxsim/pass_registry.cpp onnxsim/pass_registry_builtin.cpp onnxsim/ported_passes.cpp onnxsim/ported_partition.cpp onnxsim/ported_quark_equalization.cpp onnxsim/ported_quark_tools.cpp onnxsim/ported_quark_fusions.cpp onnxsim/ported_quark_misc.cpp onnxsim/ported_qdq_graph.cpp ${ONNXSIM_BLAKE3_SOURCES})
+add_library(onnxsim onnxsim/onnxsim.cpp onnxsim/quantize_core.cpp onnxsim/constant_folding.cpp onnxsim/partial_shape_eval.cpp onnxsim/model_prep.cpp onnxsim/contrib_schemas.cpp onnxsim/bev_custom_op_schemas.cpp onnxsim/qonnx_schemas.cpp onnxsim/custom_optimizer_passes.cpp onnxsim/function_rewriter.cpp onnxsim/profiler.cpp onnxsim/model_info.cpp onnxsim/sym_expr.cpp onnxsim/sym_value_eval.cpp onnxsim/sym_shape_infer.cpp onnxsim/shaping_rules.cpp onnxsim/model_metrics.cpp onnxsim/memory_planning.cpp onnxsim/precision_estimator.cpp onnxsim/qat_graph_builder.cpp onnxsim/graph_grad.cpp onnxsim/graph_grad_model.cpp onnxsim/qat_entry.cpp onnxsim/lora_entry.cpp onnxsim/tensor_pool.cpp onnxsim/tensor_pool_gguf.cpp onnxsim/tensor_pool_hash.cpp onnxsim/gemm_fusion_backend.cpp onnxsim/attention_fusion_backend.cpp onnxsim/finetune_entry.cpp onnxsim/json_lite.cpp onnxsim/pass_registry.cpp onnxsim/pass_registry_builtin.cpp onnxsim/ported_passes.cpp onnxsim/ported_calib_correction.cpp onnxsim/ported_partition.cpp onnxsim/ported_quark_equalization.cpp onnxsim/ported_quark_tools.cpp onnxsim/ported_quark_fusions.cpp onnxsim/ported_quark_misc.cpp onnxsim/ported_qdq_graph.cpp ${ONNXSIM_BLAKE3_SOURCES})
 
 if (ONNXSIM_BUILTIN_REMOTE_EXECUTOR)
   target_sources(onnxsim PRIVATE onnxsim/remote_executor.cpp)
@@ -799,6 +799,10 @@ if (ONNXSIM_TESTS)
   target_link_libraries(pass_registry_test onnxsim)
   onnxsim_add_ort_rpath(pass_registry_test)
   add_test(NAME pass_registry_test COMMAND pass_registry_test)
+  add_executable(ported_calib_correction_test onnxsim/ported_calib_correction_test.cpp)
+  target_link_libraries(ported_calib_correction_test onnxsim)
+  onnxsim_add_ort_rpath(ported_calib_correction_test)
+  add_test(NAME ported_calib_correction_test COMMAND ported_calib_correction_test)
   add_executable(ported_partition_test onnxsim/ported_partition_test.cpp)
   target_link_libraries(ported_partition_test onnxsim)
   onnxsim_add_ort_rpath(ported_partition_test)
