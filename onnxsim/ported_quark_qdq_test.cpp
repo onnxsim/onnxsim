@@ -113,9 +113,9 @@ void TestNodeOrder() {
     })");
   onnxsim::QuarkNodeOrder(cyc, &ok);
   Check(!ok, "a cycle is reported");
-  Check(onnxsim::QuarkSorted(cyc).SerializeAsString() ==
-            cyc.SerializeAsString(),
-        "a cycle leaves the model unchanged");
+  Check(
+      onnxsim::QuarkSorted(cyc).SerializeAsString() == cyc.SerializeAsString(),
+      "a cycle leaves the model unchanged");
 }
 
 void TestQdqNames() {
@@ -201,8 +201,8 @@ void TestBoundary() {
     // int8 symmetric over [0, 2.55]: 2 * 2.55 / 254
     Check(scale == static_cast<float>(static_cast<double>(2.55f * 2) / 254.0),
           "symmetric int8 scale");
-    Check(z->data_type() == onnx::TensorProto::INT8 && z->raw_data() ==
-                                                           std::string(1, '\0'),
+    Check(z->data_type() == onnx::TensorProto::INT8 &&
+              z->raw_data() == std::string(1, '\0'),
           "int8 zero point 0");
   }
   bool rewired = false;
@@ -213,17 +213,14 @@ void TestBoundary() {
 
   // nothing promoted, no overrides: nothing to do
   inserted = -1;
-  auto same = onnxsim::InsertBoundaryQuantNodes(m, &ranges, {}, {}, {}, {},
-                                                &inserted);
-  Check(inserted == 0 &&
-            same.SerializeAsString() == m.SerializeAsString(),
+  auto same =
+      onnxsim::InsertBoundaryQuantNodes(m, &ranges, {}, {}, {}, {}, &inserted);
+  Check(inserted == 0 && same.SerializeAsString() == m.SerializeAsString(),
         "no promotion, no change");
 
   ranges["t"].nan = true;
   CheckThrows(
-      [&] {
-        onnxsim::InsertBoundaryQuantNodes(m, &ranges, {"dx"}, {"mm"});
-      },
+      [&] { onnxsim::InsertBoundaryQuantNodes(m, &ranges, {"dx"}, {"mm"}); },
       "NaN detected", "a NaN range throws");
 }
 
@@ -260,7 +257,8 @@ void TestFakeQuantBlock() {
   // x, w, b, t (y is a pass-through output behind t, also quantized)
   Check(bfp == 5, "five block nodes (got " + std::to_string(bfp) + ")");
   bool cop = false;
-  for (const auto& op : out.opset_import()) cop |= op.domain() == "com.amd.quark";
+  for (const auto& op : out.opset_import())
+    cop |= op.domain() == "com.amd.quark";
   Check(cop, "com.amd.quark opset added");
   CheckThrows(
       [&] {
@@ -301,10 +299,9 @@ void TestFakeQuantHalfAndFold() {
 
 void TestRegistry() {
   EnsureRegistered();
-  for (const char* n :
-       {"quark_node_order", "quark_sorted", "quark_qdq_sorted",
-        "quark_skipped_nodes", "insert_boundary_quant_nodes",
-        "apply_fake_quant_format"}) {
+  for (const char* n : {"quark_node_order", "quark_sorted", "quark_qdq_sorted",
+                        "quark_skipped_nodes", "insert_boundary_quant_nodes",
+                        "apply_fake_quant_format"}) {
     Check(onnxsim::FindPass(n) != nullptr, std::string("registered ") + n);
   }
   auto m = ConvModel();
@@ -321,11 +318,10 @@ void TestRegistry() {
   Check(overridden, "attribute override applied");
 
   auto order = onnxsim::RunPass("quark_node_order", {m}, "");
-  Check(!order.model.has_value() &&
-            order.info.AsObject().at("is_dag").AsBool(),
+  Check(!order.model.has_value() && order.info.AsObject().at("is_dag").AsBool(),
         "quark_node_order is an analysis");
-  auto skip = onnxsim::RunPass("quark_skipped_nodes", {m},
-                               R"({"op_types": ["Relu"]})");
+  auto skip =
+      onnxsim::RunPass("quark_skipped_nodes", {m}, R"({"op_types": ["Relu"]})");
   const auto& sk = skip.info.AsObject().at("skipped").AsArray();
   Check(sk.size() == 1 && sk[0].AsString() == "r", "skipped via registry");
 

@@ -67,11 +67,10 @@ struct DevicePartitionPlan {
 // std::invalid_argument for an unknown device. With `compute_transfer` the
 // model is shape-inferred (onnx shape inference) to size the boundary
 // tensors; without it `transfer_bytes` is left unset.
-DevicePartitionPlan PartitionGraph(const onnx::ModelProto& model,
-                                   const std::string& primary,
-                                   const std::vector<std::string>& fallback =
-                                       {"cpu"},
-                                   bool compute_transfer = true);
+DevicePartitionPlan PartitionGraph(
+    const onnx::ModelProto& model, const std::string& primary,
+    const std::vector<std::string>& fallback = {"cpu"},
+    bool compute_transfer = true);
 
 // ---------------------------------------------------------------------------
 // partition_export

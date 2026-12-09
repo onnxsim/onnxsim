@@ -3,6 +3,8 @@
 // Standalone test of the full_qdq.py port (ported_full_qdq.h): the passes
 // through the registry on small hand-built models. Returns nonzero on failure.
 
+#include "ported_full_qdq.h"
+
 #include <cmath>
 #include <cstdint>
 #include <iostream>
@@ -12,20 +14,19 @@
 #include <vector>
 
 #include "pass_registry.h"
-#include "ported_full_qdq.h"
 #include "raw_data_le.h"
 
 namespace {
 
 int g_failures = 0;
 
-#define CHECK(cond)                                                     \
-  do {                                                                  \
-    if (!(cond)) {                                                      \
+#define CHECK(cond)                                                        \
+  do {                                                                     \
+    if (!(cond)) {                                                         \
       std::cerr << __FILE__ << ":" << __LINE__ << ": CHECK failed: " #cond \
-                << "\n";                                                \
-      ++g_failures;                                                     \
-    }                                                                   \
+                << "\n";                                                   \
+      ++g_failures;                                                        \
+    }                                                                      \
   } while (0)
 
 onnx::TensorProto FloatInit(const std::string& name,
@@ -70,7 +71,8 @@ onnx::ModelProto ConvModel() {
   AddValueInfo(g->add_input(), "x", {1, 2, 4, 4});
   AddValueInfo(g->add_output(), "y", {1, 3, 2, 2});
   std::vector<float> w(3 * 2);
-  for (size_t i = 0; i < w.size(); ++i) w[i] = 0.25f * static_cast<float>(i) - 0.6f;
+  for (size_t i = 0; i < w.size(); ++i)
+    w[i] = 0.25f * static_cast<float>(i) - 0.6f;
   *g->add_initializer() = FloatInit("W", {3, 2, 1, 1}, w);
   *g->add_initializer() = FloatInit("B", {3}, {0.1f, -0.2f, 0.3f});
   AddNode(g, "Conv", {"x", "W", "B"}, {"c"});
@@ -148,9 +150,11 @@ void TestQuantize() {
   CHECK(bdq != nullptr);
   const auto* bq = InitOf(g, bdq->input(0));
   CHECK(bq != nullptr && bq->data_type() == onnx::TensorProto::INT32);
-  const auto xs = onnxsim::DecodeLE<float>(InitOf(g, "x/qdq1/scale")->raw_data());
+  const auto xs =
+      onnxsim::DecodeLE<float>(InitOf(g, "x/qdq1/scale")->raw_data());
   const auto wsv = onnxsim::DecodeLE<float>(ws->raw_data());
-  const auto bs = onnxsim::DecodeLE<float>(InitOf(g, bdq->input(1))->raw_data());
+  const auto bs =
+      onnxsim::DecodeLE<float>(InitOf(g, bdq->input(1))->raw_data());
   CHECK(xs.size() == 1 && std::fabs(xs[0] - 2.0f / 255.0f) < 1e-9f);
   for (int c = 0; c < 3; ++c) CHECK(bs[c] == xs[0] * wsv[c]);
   // the folded range starts at 0: zero point 0
@@ -167,8 +171,8 @@ void TestErrors() {
   try {
     onnxsim::RunPass("quantize_full_qdq", {m}, R"({"ranges": {"x": [0, 1]}})");
   } catch (const std::invalid_argument& e) {
-    threw = std::string(e.what()).find("no calibration data and no ranges for 3") !=
-            std::string::npos;
+    threw = std::string(e.what()).find(
+                "no calibration data and no ranges for 3") != std::string::npos;
   }
   CHECK(threw);
   threw = false;
@@ -187,12 +191,15 @@ void TestQuantizedIoAndSampling() {
       R"({"per_channel": false, "ranges": {"x": [-1, 1], "c": [-2, 3], "r": [0, 3], "y": [0, 3]}})");
   auto io = onnxsim::RunPass("quantized_io", {*q.model}, "{}");
   const auto& g = io.model->graph();
-  CHECK(g.input(0).type().tensor_type().elem_type() == onnx::TensorProto::UINT8);
-  CHECK(g.output(0).type().tensor_type().elem_type() == onnx::TensorProto::UINT8);
+  CHECK(g.input(0).type().tensor_type().elem_type() ==
+        onnx::TensorProto::UINT8);
+  CHECK(g.output(0).type().tensor_type().elem_type() ==
+        onnx::TensorProto::UINT8);
   const auto& order = io.info.AsObject().at("order").AsArray();
   CHECK(order.size() == 2 && order[0].AsString() == "x" &&
         order[1].AsString() == "y");
-  const auto& x = io.info.AsObject().at("tensors").AsObject().at("x").AsObject();
+  const auto& x =
+      io.info.AsObject().at("tensors").AsObject().at("x").AsObject();
   CHECK(x.at("dtype").AsString() == "uint8");
   CHECK(x.at("zero_point").AsInt() == 128);
 

@@ -21,13 +21,13 @@ namespace {
 
 int g_failures = 0;
 
-#define CHECK(cond)                                                    \
-  do {                                                                 \
-    if (!(cond)) {                                                     \
+#define CHECK(cond)                                                        \
+  do {                                                                     \
+    if (!(cond)) {                                                         \
       std::cerr << __FILE__ << ":" << __LINE__ << ": CHECK failed: " #cond \
-                << "\n";                                               \
-      ++g_failures;                                                    \
-    }                                                                  \
+                << "\n";                                                   \
+      ++g_failures;                                                        \
+    }                                                                      \
   } while (0)
 
 template <typename F>
@@ -176,8 +176,8 @@ void TestExport() {
   CHECK(small.skipped.size() == 2 &&
         small.skipped[0].reason == "fewer than 3 nodes");
 
-  auto nc = onnxsim::ExportPartitionedModel(ConvModModel(true), "webnn",
-                                            {"cpu"}, 1);
+  auto nc =
+      onnxsim::ExportPartitionedModel(ConvModModel(true), "webnn", {"cpu"}, 1);
   CHECK(nc.skipped.size() == 1 && nc.skipped[0].reason == "non-convex region");
   CHECK(nc.skipped[0].node_indices == (std::vector<int64_t>{0, 2}));
   CHECK(nc.functions.size() == 1 && nc.functions[0].device == "cpu");
@@ -224,25 +224,23 @@ void TestDropByDrop() {
   CHECK(cb0 && cb1 && codes0 && codes1 && shape);
   if (cb0 && cb1 && codes0 && codes1 && shape) {
     CHECK(Bits(*cb0) ==
-          (std::vector<uint32_t>{0x3ea013b1u, 0xbfa7fb14u, 0xbd7f6276u,
-                                 0x3f9804ecu, 0xbf89ea5cu, 0x3e30ad20u,
-                                 0x3eda20efu, 0xbe4f52e0u, 0xbe711a88u,
-                                 0x3f81dcafu, 0xbf1c46a2u, 0x3f23b95eu,
-                                 0x3f733ddcu, 0xbf2cc224u, 0x3f133ddcu,
-                                 0xbf866112u}));
+          (std::vector<uint32_t>{
+              0x3ea013b1u, 0xbfa7fb14u, 0xbd7f6276u, 0x3f9804ecu, 0xbf89ea5cu,
+              0x3e30ad20u, 0x3eda20efu, 0xbe4f52e0u, 0xbe711a88u, 0x3f81dcafu,
+              0xbf1c46a2u, 0x3f23b95eu, 0x3f733ddcu, 0xbf2cc224u, 0x3f133ddcu,
+              0xbf866112u}));
     CHECK(Bits(*cb1) ==
-          (std::vector<uint32_t>{0x3eacb454u, 0x3eacb454u, 0x3eacb454u,
-                                 0x3eacb454u, 0xbd2d12a6u, 0xbd2d12a6u,
-                                 0x3ed1734au, 0xbd2d12a6u, 0xbe4b32f1u,
-                                 0xbe4b32f1u, 0xbe4b32f1u, 0xbe4b32f1u,
-                                 0xbf03b95eu, 0xbf03b95eu, 0xbf03b95eu,
-                                 0xbf03b95eu}));
-    CHECK(onnxsim::DecodeLE<int64_t>(codes0->raw_data()) ==
-          (std::vector<int64_t>{1, 3, 2, 2, 0, 2, 1, 3, 2, 3, 3, 2, 3, 0, 2,
-                                1}));
-    CHECK(onnxsim::DecodeLE<int64_t>(codes1->raw_data()) ==
-          (std::vector<int64_t>{1, 2, 0, 3, 1, 2, 1, 1, 3, 0, 2, 1, 1, 2, 2,
-                                1}));
+          (std::vector<uint32_t>{
+              0x3eacb454u, 0x3eacb454u, 0x3eacb454u, 0x3eacb454u, 0xbd2d12a6u,
+              0xbd2d12a6u, 0x3ed1734au, 0xbd2d12a6u, 0xbe4b32f1u, 0xbe4b32f1u,
+              0xbe4b32f1u, 0xbe4b32f1u, 0xbf03b95eu, 0xbf03b95eu, 0xbf03b95eu,
+              0xbf03b95eu}));
+    CHECK(
+        onnxsim::DecodeLE<int64_t>(codes0->raw_data()) ==
+        (std::vector<int64_t>{1, 3, 2, 2, 0, 2, 1, 3, 2, 3, 3, 2, 3, 0, 2, 1}));
+    CHECK(
+        onnxsim::DecodeLE<int64_t>(codes1->raw_data()) ==
+        (std::vector<int64_t>{1, 2, 0, 3, 1, 2, 1, 1, 3, 0, 2, 1, 1, 2, 2, 1}));
     CHECK(onnxsim::DecodeLE<int64_t>(shape->raw_data()) ==
           (std::vector<int64_t>{4, 16}));
   }
@@ -294,10 +292,11 @@ void TestRegistry() {
       "quantize_weight_only_drop_by_drop", {DbdModel()},
       R"({"group_dim": 4, "num_codebooks": 2, "codebook_size": 4, "num_iterations": 3, "seed": 42})");
   CHECK(q.model && q.info.AsObject().at("layers").AsInt() == 1);
-  auto direct = onnxsim::QuantizeWeightOnlyDropByDrop(DbdModel(), 4, 2, 4, 3, 42);
+  auto direct =
+      onnxsim::QuantizeWeightOnlyDropByDrop(DbdModel(), 4, 2, 4, 3, 42);
   CHECK(q.model->SerializeAsString() == direct.SerializeAsString());
-  auto s = onnxsim::RunPass("select_drop_by_drop_prefix", {*q.model},
-                            R"({"k": 1})");
+  auto s =
+      onnxsim::RunPass("select_drop_by_drop_prefix", {*q.model}, R"({"k": 1})");
   CHECK(s.model && s.info.AsObject().at("layers").AsInt() == 1);
   CHECK(Throws([&] {
     onnxsim::RunPass("select_drop_by_drop_prefix", {*q.model}, "{}");

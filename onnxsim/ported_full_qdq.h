@@ -71,7 +71,7 @@ struct FullQdqOptions {
   std::map<std::string, bool> tensor_symmetric;
   std::optional<std::vector<std::string>> remove_qdq_after;
   std::vector<std::string> remove_qdq_producers = {
-      "Conv",   "Add",  "MaxPool", "AveragePool", "GlobalAveragePool",
+      "Conv",   "Add",  "MaxPool",      "AveragePool", "GlobalAveragePool",
       "MatMul", "Gemm", "ConvTranspose"};
   std::optional<bool> fold_activation;
   bool adjust_activation_ranges = false;
@@ -137,8 +137,7 @@ onnx::ModelProto QuantizedIo(
 // sampling_coordinate_tensors: the backward slice of every GridSample's grid.
 std::vector<std::string> SamplingCoordinateTensors(
     const onnx::ModelProto& model,
-    const std::vector<std::string>& stop_op_types = {"Gemm", "MatMul",
-                                                     "Conv"});
+    const std::vector<std::string>& stop_op_types = {"Gemm", "MatMul", "Conv"});
 
 // Registers quantize_full_qdq, list_full_qdq_activations, quantized_io and
 // sampling_coordinate_tensors with the pass registry.

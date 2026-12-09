@@ -12,8 +12,8 @@
 #include <cfloat>
 #include <climits>
 #include <cmath>
-#include <cstdio>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <map>
 #include <set>
@@ -87,7 +87,7 @@ uint16_t DoubleToHalfBits(double x) {
   if (std::isnan(x)) return static_cast<uint16_t>(sign | 0x7e00);
   double a = std::fabs(x);
   if (a >= 65520.0) return static_cast<uint16_t>(sign | 0x7c00);
-  if (a < 6.103515625e-05) {  // subnormal (or zero)
+  if (a < 6.103515625e-05) {                    // subnormal (or zero)
     double m = std::nearbyint(a * 16777216.0);  // a / 2^-24, exact
     return static_cast<uint16_t>(sign | static_cast<uint16_t>(m));
   }
@@ -155,9 +155,9 @@ onnx::TensorProto ScalarRaw(const std::string& name, int32_t data_type,
 // ---------------------------------------------------------------------------
 // quark_marking
 
-std::vector<int> OrderIndices(
-    const onnx::GraphProto& g,
-    const std::map<std::string, std::string>* rename, bool* is_dag) {
+std::vector<int> OrderIndices(const onnx::GraphProto& g,
+                              const std::map<std::string, std::string>* rename,
+                              bool* is_dag) {
   const int n = g.node_size();
   std::vector<int> deps_count(n, 0);
   std::unordered_map<std::string, std::vector<int>> deps_to_nodes;
@@ -221,12 +221,11 @@ bool HardSigmoidOk(const onnx::NodeProto& node) {
   // {a.name: a.f}: the last attribute of a name wins
   std::map<std::string, float> attrs;
   for (const auto& a : node.attribute()) attrs[a.name()] = a.f();
-  const bool alpha = Has(attrs, "alpha") &&
-                     std::fabs(static_cast<double>(attrs["alpha"]) -
-                               1.0 / 6.0) <= 1e-6;
-  const bool beta =
-      !Has(attrs, "beta") ||
-      std::fabs(static_cast<double>(attrs["beta"]) - 0.5) <= 1e-6;
+  const bool alpha =
+      Has(attrs, "alpha") &&
+      std::fabs(static_cast<double>(attrs["alpha"]) - 1.0 / 6.0) <= 1e-6;
+  const bool beta = !Has(attrs, "beta") ||
+                    std::fabs(static_cast<double>(attrs["beta"]) - 0.5) <= 1e-6;
   return alpha && beta;
 }
 
@@ -361,8 +360,8 @@ std::set<std::string> QuarkSkippedNodes(const onnx::ModelProto& model,
       }
     }
   }
-  std::unordered_set<std::string> direct = {"Reshape", "Transpose", "Squeeze",
-                                            "Unsqueeze", "Resize", "MaxPool"};
+  std::unordered_set<std::string> direct = {
+      "Reshape", "Transpose", "Squeeze", "Unsqueeze", "Resize", "MaxPool"};
   if (options.direct_pool) direct.insert("AveragePool");
   Marks marked;
   marked.order = marked_out;
@@ -675,8 +674,9 @@ void ComputeScaleZpInt(const BoundaryRange& r, int32_t qtype, bool symmetric,
 }
 
 // _toposort of quark_mixing: a stable topological order.
-std::vector<size_t> StableToposort(const std::vector<onnx::NodeProto>& nodes,
-                                   const std::unordered_set<std::string>& known) {
+std::vector<size_t> StableToposort(
+    const std::vector<onnx::NodeProto>& nodes,
+    const std::unordered_set<std::string>& known) {
   std::unordered_set<std::string> produced;
   for (const auto& n : nodes) {
     for (const auto& o : n.output()) {
@@ -738,8 +738,7 @@ onnx::ModelProto InsertBoundaryQuantNodes(
   std::unordered_set<std::string> overrides;
   for (const auto& t : promoted_tensors) overrides.insert(Canon(t));
   for (const auto& t : override_tensors) overrides.insert(Canon(t));
-  std::unordered_set<std::string> mixed(mixed_nodes.begin(),
-                                        mixed_nodes.end());
+  std::unordered_set<std::string> mixed(mixed_nodes.begin(), mixed_nodes.end());
   mixed.insert(promoted_nodes.begin(), promoted_nodes.end());
 
   std::unordered_map<std::string, size_t> out_to_node;
@@ -782,17 +781,19 @@ onnx::ModelProto InsertBoundaryQuantNodes(
   };
   auto quant_signature = [&](const onnx::NodeProto& q) {
     const auto t = qtype_of(q);
-    return "quant|" + (q.domain().empty() ? std::string("ai.onnx") : q.domain()) +
+    return "quant|" +
+           (q.domain().empty() ? std::string("ai.onnx") : q.domain()) +
            "::" + q.op_type() + "|" + (t ? std::to_string(*t) : "None");
   };
   int nan_counter = 0;
   auto fn_signature = [&](const onnx::NodeProto& n) {
     std::vector<std::string> keys;
-    for (const auto& a : n.attribute()) keys.push_back(AttrKey(a, &nan_counter));
+    for (const auto& a : n.attribute())
+      keys.push_back(AttrKey(a, &nan_counter));
     std::sort(keys.begin(), keys.end());
-    std::string s = "fn|" +
-                    (n.domain().empty() ? std::string(kCopDomain) : n.domain()) +
-                    "::" + n.op_type() + "|";
+    std::string s =
+        "fn|" + (n.domain().empty() ? std::string(kCopDomain) : n.domain()) +
+        "::" + n.op_type() + "|";
     for (const auto& k : keys) s += k + '\x02';
     return s;
   };
@@ -844,8 +845,9 @@ onnx::ModelProto InsertBoundaryQuantNodes(
     }
     return std::nullopt;
   };
-  auto override_name = [&](const std::string& name,
-                           const std::string& other) -> std::optional<std::string> {
+  auto override_name =
+      [&](const std::string& name,
+          const std::string& other) -> std::optional<std::string> {
     if (has_override(name)) return name;
     if (!other.empty() && other != name && has_override(other)) return other;
     return std::nullopt;
@@ -897,8 +899,8 @@ onnx::ModelProto InsertBoundaryQuantNodes(
     }
   };
 
-  auto insert_between = [&](const std::string& source, size_t target,
-                            bool pair, const std::vector<size_t>& stage_nodes,
+  auto insert_between = [&](const std::string& source, size_t target, bool pair,
+                            const std::vector<size_t>& stage_nodes,
                             const std::string& qparam_tensor,
                             const std::string& scope) {
     if (pair) {
@@ -1040,7 +1042,8 @@ onnx::ModelProto InsertBoundaryQuantNodes(
         break;
       }
     }
-    const Stage* tmpl = tmpl_index >= 0 ? &stages[tmpl_index] : borrowed(stages);
+    const Stage* tmpl =
+        tmpl_index >= 0 ? &stages[tmpl_index] : borrowed(stages);
     if (tmpl == nullptr) continue;
     // (copied: `tmpl` may point into `stages`, whose entries are updated)
     const bool tmpl_pair = tmpl->pair;
@@ -1090,28 +1093,41 @@ namespace {
 const char kDqSuffix[] = "_DequantizeLinear_Output";
 const char kQInputSuffix[] = "_QuantizeLinear_Input";
 
-const std::unordered_set<std::string> kActiveOps = {
-    "Conv",    "ConvTranspose", "MatMul",     "Gemm",
-    "Add",     "Sub",           "Mul",        "Div",
-    "Concat",  "Pad",           "Sigmoid",    "Tanh",
-    "LeakyRelu", "Softmax",     "Erf",        "Gelu",
-    "AveragePool", "GlobalAveragePool", "InstanceNormalization"};
+const std::unordered_set<std::string> kActiveOps = {"Conv",
+                                                    "ConvTranspose",
+                                                    "MatMul",
+                                                    "Gemm",
+                                                    "Add",
+                                                    "Sub",
+                                                    "Mul",
+                                                    "Div",
+                                                    "Concat",
+                                                    "Pad",
+                                                    "Sigmoid",
+                                                    "Tanh",
+                                                    "LeakyRelu",
+                                                    "Softmax",
+                                                    "Erf",
+                                                    "Gelu",
+                                                    "AveragePool",
+                                                    "GlobalAveragePool",
+                                                    "InstanceNormalization"};
 const std::unordered_set<std::string> kFollowingActiveOps = {
     "LayerNormalization"};
 const std::unordered_set<std::string> kPassThroughOps = {
-    "Relu",    "MaxPool",   "Flatten", "Reshape",
+    "Relu",      "MaxPool", "Flatten",   "Reshape",
     "Transpose", "Squeeze", "Unsqueeze", "Resize"};
 const std::unordered_set<std::string> kSharingOps = {
     "Reshape", "Transpose", "Squeeze", "Unsqueeze",
     "Resize",  "MaxPool",   "Split",   "Gather"};
 const std::unordered_set<std::string> kHalfShapeOps = {
-    "MaxPool", "Reshape", "Transpose", "Squeeze",
-    "Unsqueeze", "Resize", "LayerNormalization"};
+    "MaxPool",   "Reshape", "Transpose",         "Squeeze",
+    "Unsqueeze", "Resize",  "LayerNormalization"};
 const std::unordered_set<std::string> kFuseProducers = {
-    "Conv",   "Add",  "MaxPool", "AveragePool", "GlobalAveragePool",
+    "Conv",   "Add",  "MaxPool",      "AveragePool", "GlobalAveragePool",
     "MatMul", "Gemm", "ConvTranspose"};
 const std::unordered_set<std::string> kFuseActivations = {"Relu", "LeakyRelu",
-                                                           "PRelu"};
+                                                          "PRelu"};
 
 bool IsHalfDtype(const std::string& d) {
   return d == "float16" || d == "bfloat16";
@@ -1170,7 +1186,8 @@ std::optional<onnx::AttributeProto> JsonAttr(const std::string& name,
     for (const auto& x : items) {
       const bool num = x.is_number() || x.is_bool();
       all_num = all_num && num;
-      all_int = all_int && (x.is_bool() || (x.is_number() && is_int_literal(x)));
+      all_int =
+          all_int && (x.is_bool() || (x.is_number() && is_int_literal(x)));
       all_str = all_str && x.is_string();
     }
     if (all_int) {
@@ -1192,8 +1209,7 @@ std::optional<onnx::AttributeProto> JsonAttr(const std::string& name,
                                   ": unsupported list value");
     }
   } else {
-    throw std::invalid_argument("attribute " + name +
-                                ": unsupported value");
+    throw std::invalid_argument("attribute " + name + ": unsupported value");
   }
   return a;
 }
@@ -1205,14 +1221,13 @@ std::string NodeSpec(const std::string& dtype, int64_t axis, AttrMap* attrs) {
   if (dtype == "bfp16" || dtype == "mx4" || dtype == "mx6" || dtype == "mx9") {
     const bool prime = dtype != "bfp16";
     if (attrs != nullptr) {
-      (*attrs)["bfp_method"] = StrAttr("bfp_method",
-                                       prime ? "to_bfp_prime" : "to_bfp");
+      (*attrs)["bfp_method"] =
+          StrAttr("bfp_method", prime ? "to_bfp_prime" : "to_bfp");
       (*attrs)["axis"] = IntAttr("axis", axis);
-      (*attrs)["bit_width"] = IntAttr(
-          "bit_width", dtype == "bfp16" ? 16
-                       : dtype == "mx4" ? 11
-                       : dtype == "mx6" ? 13
-                                        : 16);
+      (*attrs)["bit_width"] = IntAttr("bit_width", dtype == "bfp16" ? 16
+                                                   : dtype == "mx4" ? 11
+                                                   : dtype == "mx6" ? 13
+                                                                    : 16);
       (*attrs)["block_size"] = IntAttr("block_size", prime ? 16 : 8);
       (*attrs)["rounding_mode"] = IntAttr("rounding_mode", 2);
       (*attrs)["sub_block_size"] = IntAttr("sub_block_size", 2);
@@ -1281,14 +1296,14 @@ void MakeHalfPair(const std::string& dtype, const std::string& x,
   const std::string base = share != nullptr ? *share : tensor;
   const std::string scale = base + "_scale", zp = base + "_zero_point";
   const std::string qout = tensor + "_QuantizeLinear_Output";
-  nodes->push_back(MakeCopNode("ExtendedQuantizeLinear", {x, scale, zp},
-                               {qout}, tensor + "_QuantizeLinear"));
+  nodes->push_back(MakeCopNode("ExtendedQuantizeLinear", {x, scale, zp}, {qout},
+                               tensor + "_QuantizeLinear"));
   nodes->push_back(MakeCopNode("ExtendedDequantizeLinear", {qout, scale, zp},
                                {y}, tensor + "_DequantizeLinear"));
   if (share != nullptr) return;
   float one = 1.0f;
-  inits->push_back(ScalarRaw(scale, onnx::TensorProto::FLOAT,
-                             EncodeLE(&one, 1)));
+  inits->push_back(
+      ScalarRaw(scale, onnx::TensorProto::FLOAT, EncodeLE(&one, 1)));
   // helper.make_tensor(zp, <half type>, [], [0.0]): int32_data
   onnx::TensorProto z;
   z.set_data_type(HalfTensorType(dtype));
@@ -1425,7 +1440,8 @@ bool IsReluClip(const onnx::NodeProto& node, const onnx::GraphProto& g,
     if (t.data_type() != onnx::TensorProto::FLOAT) return false;
     const auto v = FloatValues(t);
     if (v.empty()) {
-      throw std::invalid_argument("index 0 is out of bounds for axis 0 with size 0");
+      throw std::invalid_argument(
+          "index 0 is out of bounds for axis 0 with size 0");
     }
     bounds.push_back(v[0]);
   }
@@ -1647,8 +1663,8 @@ onnx::ModelProto ApplyFakeQuantFormat(
   }
   std::vector<std::string> quantized;
   if (opt.marking) {
-    quantized =
-        plan.MarkedTensors(work, opt.marking_op_types, opt.force_no_input_check);
+    quantized = plan.MarkedTensors(work, opt.marking_op_types,
+                                   opt.force_no_input_check);
   } else {
     quantized = plan.QuantizedTensors(work, use_extra ? &extra : nullptr);
   }
@@ -1666,7 +1682,8 @@ onnx::ModelProto ApplyFakeQuantFormat(
                                              quantized.end());
   const auto axes = RefineAxes(m, qset, plan.inits);
   std::unordered_map<std::string, std::string> roots;
-  if (opt.marking) roots = plan.ShareRoots(work, quantized, opt.marking_op_types);
+  if (opt.marking)
+    roots = plan.ShareRoots(work, quantized, opt.marking_op_types);
   std::vector<std::string> consts, acts;
   for (const auto& t : quantized) {
     (Has(plan.inits, t) ? consts : acts).push_back(t);
@@ -1782,7 +1799,8 @@ onnx::ModelProto ApplyFakeQuantFormat(
   g->mutable_node()->Swap(&ordered);
   if (!const_nodes.empty() || !act_nodes.empty()) {
     bool has = false;
-    for (const auto& o : m.opset_import()) has = has || o.domain() == kCopDomain;
+    for (const auto& o : m.opset_import())
+      has = has || o.domain() == kCopDomain;
     if (!has) {
       auto* op = m.add_opset_import();
       op->set_domain(kCopDomain);
@@ -1966,8 +1984,8 @@ void RegisterQuarkQdqPasses() {
       if (a.Has("ranges")) {
         ranges.emplace();
         for (const auto& kv : a.GetRangeMapF64("ranges")) {
-          (*ranges)[kv.first] = BoundaryRange{kv.second.first,
-                                              kv.second.second, false, false};
+          (*ranges)[kv.first] =
+              BoundaryRange{kv.second.first, kv.second.second, false, false};
         }
         for (const auto& n : a.GetStringList("f16_ranges")) {
           auto it = ranges->find(n);
@@ -1980,11 +1998,12 @@ void RegisterQuarkQdqPasses() {
       }
       int inserted = 0;
       PassResult r;
-      r.model = InsertBoundaryQuantNodes(
-          a.model(0), ranges ? &*ranges : nullptr,
-          a.GetStringList("promoted_tensors"), a.GetStringList("promoted_nodes"),
-          a.GetStringList("override_tensors"), a.GetStringList("mixed_nodes"),
-          &inserted);
+      r.model =
+          InsertBoundaryQuantNodes(a.model(0), ranges ? &*ranges : nullptr,
+                                   a.GetStringList("promoted_tensors"),
+                                   a.GetStringList("promoted_nodes"),
+                                   a.GetStringList("override_tensors"),
+                                   a.GetStringList("mixed_nodes"), &inserted);
       r.info.MutableObject()["inserted"] = json::Value::Int(inserted);
       return r;
     };

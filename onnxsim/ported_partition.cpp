@@ -107,12 +107,16 @@ std::optional<std::vector<double>> TensorAsDoubles(const onnx::TensorProto& t) {
   };
   switch (t.data_type()) {
     case TP::FLOAT:
-      if (raw) from_raw(float{});
-      else for (float v : t.float_data()) out.push_back(v);
+      if (raw)
+        from_raw(float{});
+      else
+        for (float v : t.float_data()) out.push_back(v);
       break;
     case TP::DOUBLE:
-      if (raw) from_raw(double{});
-      else for (double v : t.double_data()) out.push_back(v);
+      if (raw)
+        from_raw(double{});
+      else
+        for (double v : t.double_data()) out.push_back(v);
       break;
     case TP::FLOAT16:
     case TP::BFLOAT16: {
@@ -126,37 +130,56 @@ std::optional<std::vector<double>> TensorAsDoubles(const onnx::TensorProto& t) {
       break;
     }
     case TP::INT8:
-      if (raw) from_raw(int8_t{});
-      else for (int32_t v : t.int32_data()) out.push_back(static_cast<int8_t>(v));
+      if (raw)
+        from_raw(int8_t{});
+      else
+        for (int32_t v : t.int32_data()) out.push_back(static_cast<int8_t>(v));
       break;
     case TP::UINT8:
     case TP::BOOL:
-      if (raw) from_raw(uint8_t{});
-      else for (int32_t v : t.int32_data()) out.push_back(static_cast<uint8_t>(v));
+      if (raw)
+        from_raw(uint8_t{});
+      else
+        for (int32_t v : t.int32_data()) out.push_back(static_cast<uint8_t>(v));
       break;
     case TP::INT16:
-      if (raw) from_raw(int16_t{});
-      else for (int32_t v : t.int32_data()) out.push_back(static_cast<int16_t>(v));
+      if (raw)
+        from_raw(int16_t{});
+      else
+        for (int32_t v : t.int32_data()) out.push_back(static_cast<int16_t>(v));
       break;
     case TP::UINT16:
-      if (raw) from_raw(uint16_t{});
-      else for (int32_t v : t.int32_data()) out.push_back(static_cast<uint16_t>(v));
+      if (raw)
+        from_raw(uint16_t{});
+      else
+        for (int32_t v : t.int32_data())
+          out.push_back(static_cast<uint16_t>(v));
       break;
     case TP::INT32:
-      if (raw) from_raw(int32_t{});
-      else for (int32_t v : t.int32_data()) out.push_back(v);
+      if (raw)
+        from_raw(int32_t{});
+      else
+        for (int32_t v : t.int32_data()) out.push_back(v);
       break;
     case TP::INT64:
-      if (raw) from_raw(int64_t{});
-      else for (int64_t v : t.int64_data()) out.push_back(static_cast<double>(v));
+      if (raw)
+        from_raw(int64_t{});
+      else
+        for (int64_t v : t.int64_data()) out.push_back(static_cast<double>(v));
       break;
     case TP::UINT32:
-      if (raw) from_raw(uint32_t{});
-      else for (uint64_t v : t.uint64_data()) out.push_back(static_cast<uint32_t>(v));
+      if (raw)
+        from_raw(uint32_t{});
+      else
+        for (uint64_t v : t.uint64_data())
+          out.push_back(static_cast<uint32_t>(v));
       break;
     case TP::UINT64:
-      if (raw) from_raw(uint64_t{});
-      else for (uint64_t v : t.uint64_data()) out.push_back(static_cast<double>(v));
+      if (raw)
+        from_raw(uint64_t{});
+      else
+        for (uint64_t v : t.uint64_data())
+          out.push_back(static_cast<double>(v));
       break;
     default:
       return std::nullopt;
@@ -168,21 +191,88 @@ std::optional<std::vector<double>> TensorAsDoubles(const onnx::TensorProto& t) {
 // graph_partition: device op tables and hazard checks
 
 const std::set<std::string>& WebnnOps() {
-  static const std::set<std::string> ops = {
-      "Abs", "Add", "And", "ArgMax", "ArgMin", "AveragePool",
-      "BatchNormalization", "Cast", "Ceil", "Clip", "Concat", "Constant",
-      "Conv", "ConvTranspose", "Cos", "Div", "Elu", "Equal", "Erf", "Exp",
-      "Expand", "Flatten", "Floor", "Gather", "Gelu", "Gemm",
-      "GlobalAveragePool", "GlobalMaxPool", "Greater", "GreaterOrEqual",
-      "HardSigmoid", "HardSwish", "Identity", "InstanceNormalization",
-      "LayerNormalization", "LeakyRelu", "Less", "LessOrEqual", "Log",
-      "MatMul", "Max", "MaxPool", "Min", "Mul", "Neg", "Not", "Or", "PRelu",
-      "Pad", "Pow", "Reciprocal", "ReduceL1", "ReduceL2", "ReduceLogSum",
-      "ReduceLogSumExp", "ReduceMax", "ReduceMean", "ReduceMin", "ReduceProd",
-      "ReduceSum", "ReduceSumSquare", "Relu", "Reshape", "Round", "Sigmoid",
-      "Sign", "Sin", "Slice", "Softmax", "Softplus", "Softsign", "Split",
-      "Sqrt", "Squeeze", "Sub", "Sum", "Tan", "Tanh", "Transpose",
-      "Unsqueeze", "Where", "Xor"};
+  static const std::set<std::string> ops = {"Abs",
+                                            "Add",
+                                            "And",
+                                            "ArgMax",
+                                            "ArgMin",
+                                            "AveragePool",
+                                            "BatchNormalization",
+                                            "Cast",
+                                            "Ceil",
+                                            "Clip",
+                                            "Concat",
+                                            "Constant",
+                                            "Conv",
+                                            "ConvTranspose",
+                                            "Cos",
+                                            "Div",
+                                            "Elu",
+                                            "Equal",
+                                            "Erf",
+                                            "Exp",
+                                            "Expand",
+                                            "Flatten",
+                                            "Floor",
+                                            "Gather",
+                                            "Gelu",
+                                            "Gemm",
+                                            "GlobalAveragePool",
+                                            "GlobalMaxPool",
+                                            "Greater",
+                                            "GreaterOrEqual",
+                                            "HardSigmoid",
+                                            "HardSwish",
+                                            "Identity",
+                                            "InstanceNormalization",
+                                            "LayerNormalization",
+                                            "LeakyRelu",
+                                            "Less",
+                                            "LessOrEqual",
+                                            "Log",
+                                            "MatMul",
+                                            "Max",
+                                            "MaxPool",
+                                            "Min",
+                                            "Mul",
+                                            "Neg",
+                                            "Not",
+                                            "Or",
+                                            "PRelu",
+                                            "Pad",
+                                            "Pow",
+                                            "Reciprocal",
+                                            "ReduceL1",
+                                            "ReduceL2",
+                                            "ReduceLogSum",
+                                            "ReduceLogSumExp",
+                                            "ReduceMax",
+                                            "ReduceMean",
+                                            "ReduceMin",
+                                            "ReduceProd",
+                                            "ReduceSum",
+                                            "ReduceSumSquare",
+                                            "Relu",
+                                            "Reshape",
+                                            "Round",
+                                            "Sigmoid",
+                                            "Sign",
+                                            "Sin",
+                                            "Slice",
+                                            "Softmax",
+                                            "Softplus",
+                                            "Softsign",
+                                            "Split",
+                                            "Sqrt",
+                                            "Squeeze",
+                                            "Sub",
+                                            "Sum",
+                                            "Tan",
+                                            "Tanh",
+                                            "Transpose",
+                                            "Unsqueeze",
+                                            "Where",
+                                            "Xor"};
   return ops;
 }
 
@@ -198,20 +288,25 @@ const std::set<std::string>& WebgpuOps() {
 }
 
 const std::set<std::string>& HeavyOps() {
-  static const std::set<std::string> ops = {
-      "Conv", "ConvTranspose", "MatMul", "Gemm", "Attention",
-      "MultiHeadAttention"};
+  static const std::set<std::string> ops = {"Conv",      "ConvTranspose",
+                                            "MatMul",    "Gemm",
+                                            "Attention", "MultiHeadAttention"};
   return ops;
 }
 
 // model_info._KERNEL_ELEMENTWISE_OPS.
 const std::set<std::string>& KernelElementwiseOps() {
   static const std::set<std::string> ops = {
-      "Abs", "Add", "And", "Cast", "Ceil", "Clip", "Cos", "Div", "Elu",
-      "Equal", "Erf", "Exp", "Floor", "Gelu", "Greater", "GreaterOrEqual",
-      "HardSigmoid", "HardSwish", "LeakyRelu", "Less", "LessOrEqual", "Log",
-      "Max", "Min", "Mul", "Neg", "Not", "Or", "Pow", "Reciprocal", "Relu",
-      "Round", "Sigmoid", "Sin", "Sqrt", "Sub", "Tanh", "Where"};
+      "Abs",         "Add",        "And",       "Cast",
+      "Ceil",        "Clip",       "Cos",       "Div",
+      "Elu",         "Equal",      "Erf",       "Exp",
+      "Floor",       "Gelu",       "Greater",   "GreaterOrEqual",
+      "HardSigmoid", "HardSwish",  "LeakyRelu", "Less",
+      "LessOrEqual", "Log",        "Max",       "Min",
+      "Mul",         "Neg",        "Not",       "Or",
+      "Pow",         "Reciprocal", "Relu",      "Round",
+      "Sigmoid",     "Sin",        "Sqrt",      "Sub",
+      "Tanh",        "Where"};
   return ops;
 }
 
@@ -220,8 +315,10 @@ const char* const kCpu = "cpu";
 bool DeviceSupports(const std::string& device, const onnx::NodeProto& node) {
   if (device == kCpu) return true;
   const std::set<std::string>* ops = nullptr;
-  if (device == "webnn") ops = &WebnnOps();
-  else if (device == "webgpu") ops = &WebgpuOps();
+  if (device == "webnn")
+    ops = &WebnnOps();
+  else if (device == "webgpu")
+    ops = &WebgpuOps();
   if (ops == nullptr) {
     throw std::invalid_argument("unknown device '" + device +
                                 "'; known: ['webgpu', 'webnn'] and 'cpu'");
@@ -339,22 +436,38 @@ std::set<int64_t> DeviceHazards(const onnx::GraphProto& g,
 std::optional<int64_t> ElemSize(int elem_type) {
   using TP = onnx::TensorProto;
   switch (elem_type) {
-    case TP::FLOAT: return 4;
-    case TP::UINT8: return 1;
-    case TP::INT8: return 1;
-    case TP::UINT16: return 2;
-    case TP::INT16: return 2;
-    case TP::INT32: return 4;
-    case TP::INT64: return 8;
-    case TP::BOOL: return 1;
-    case TP::FLOAT16: return 2;
-    case TP::DOUBLE: return 8;
-    case TP::UINT32: return 4;
-    case TP::UINT64: return 8;
-    case TP::COMPLEX64: return 8;
-    case TP::COMPLEX128: return 16;
-    case TP::FLOAT8E5M2: return 1;
-    default: return std::nullopt;
+    case TP::FLOAT:
+      return 4;
+    case TP::UINT8:
+      return 1;
+    case TP::INT8:
+      return 1;
+    case TP::UINT16:
+      return 2;
+    case TP::INT16:
+      return 2;
+    case TP::INT32:
+      return 4;
+    case TP::INT64:
+      return 8;
+    case TP::BOOL:
+      return 1;
+    case TP::FLOAT16:
+      return 2;
+    case TP::DOUBLE:
+      return 8;
+    case TP::UINT32:
+      return 4;
+    case TP::UINT64:
+      return 8;
+    case TP::COMPLEX64:
+      return 8;
+    case TP::COMPLEX128:
+      return 16;
+    case TP::FLOAT8E5M2:
+      return 1;
+    default:
+      return std::nullopt;
   }
 }
 
@@ -375,8 +488,10 @@ SizeTables CollectSizes(const onnx::GraphProto& g) {
     if (vi.type().has_tensor_type() && tt.has_shape()) {
       Shape s;
       for (const auto& d : tt.shape().dim()) {
-        if (d.has_dim_value()) s.push_back(d.dim_value());
-        else s.push_back(std::nullopt);
+        if (d.has_dim_value())
+          s.push_back(d.dim_value());
+        else
+          s.push_back(std::nullopt);
       }
       t.shapes[vi.name()] = std::move(s);
     }
@@ -631,8 +746,10 @@ DevicePartitionPlan PartitionGraph(const onnx::ModelProto& model,
       plan.boundary_tensors.emplace_back(name, src, dst);
       if (compute_transfer) {
         auto size = TensorBytes(name, *sizes);
-        if (!size || !plan.transfer_bytes) plan.transfer_bytes.reset();
-        else *plan.transfer_bytes += *size;
+        if (!size || !plan.transfer_bytes)
+          plan.transfer_bytes.reset();
+        else
+          *plan.transfer_bytes += *size;
       }
     }
   }
@@ -802,9 +919,8 @@ PartitionExportResult ExportPartitionedModel(
       }
       for (int64_t i : members) {
         for (const auto& o : g.node(static_cast<int>(i)).output()) {
-          if (o.empty() ||
-              std::find(r.outputs.begin(), r.outputs.end(), o) !=
-                  r.outputs.end())
+          if (o.empty() || std::find(r.outputs.begin(), r.outputs.end(), o) !=
+                               r.outputs.end())
             continue;
           bool used_outside = false;
           auto it = readers.find(o);
@@ -984,7 +1100,8 @@ class NumpyPcg64 {
       for (int d = 0; d < kPool; ++d)
         if (s != d) pool[d] = mix(pool[d], hashmix(pool[s]));
     for (size_t s = kPool; s < entropy.size(); ++s)
-      for (int d = 0; d < kPool; ++d) pool[d] = mix(pool[d], hashmix(entropy[s]));
+      for (int d = 0; d < kPool; ++d)
+        pool[d] = mix(pool[d], hashmix(entropy[s]));
     uint32_t words[8];
     uint32_t hc = kInitB;
     for (int i = 0; i < 8; ++i) {
@@ -1116,13 +1233,15 @@ double PairwiseSum(const double* a, int64_t n, int64_t stride = 1) {
     int64_t i = 8;
     for (; i < n - (n % 8); i += 8)
       for (int j = 0; j < 8; ++j) r[j] += a[(i + j) * stride];
-    double res = ((r[0] + r[1]) + (r[2] + r[3])) + ((r[4] + r[5]) + (r[6] + r[7]));
+    double res =
+        ((r[0] + r[1]) + (r[2] + r[3])) + ((r[4] + r[5]) + (r[6] + r[7]));
     for (; i < n; ++i) res += a[i * stride];
     return res;
   }
   int64_t n2 = n / 2;
   n2 -= n2 % 8;
-  return PairwiseSum(a, n2, stride) + PairwiseSum(a + n2 * stride, n - n2, stride);
+  return PairwiseSum(a, n2, stride) +
+         PairwiseSum(a + n2 * stride, n - n2, stride);
 }
 
 // np.argmin over a row: the first NaN if there is one, else the first min.
@@ -1291,13 +1410,10 @@ const char* const kDbdSuffix = "_dbd";
 
 }  // namespace
 
-onnx::ModelProto QuantizeWeightOnlyDropByDrop(const onnx::ModelProto& model,
-                                              int64_t group_dim,
-                                              int64_t num_codebooks,
-                                              int64_t codebook_size,
-                                              int64_t num_iterations,
-                                              uint64_t seed,
-                                              int64_t* num_layers) {
+onnx::ModelProto QuantizeWeightOnlyDropByDrop(
+    const onnx::ModelProto& model, int64_t group_dim, int64_t num_codebooks,
+    int64_t codebook_size, int64_t num_iterations, uint64_t seed,
+    int64_t* num_layers) {
   if (num_layers) *num_layers = 0;
   onnx::ModelProto out = model;
   onnx::GraphProto* g = out.mutable_graph();
@@ -1347,8 +1463,7 @@ onnx::ModelProto QuantizeWeightOnlyDropByDrop(const onnx::ModelProto& model,
                                   "' has the wrong number of elements");
     const int64_t n = cand.transposed ? dim0 : dim1;
     const int64_t k = cand.transposed ? dim1 : dim0;
-    if (group_dim < 1)
-      throw std::invalid_argument("group_dim must be >= 1");
+    if (group_dim < 1) throw std::invalid_argument("group_dim must be >= 1");
     if (k % group_dim != 0) continue;
     if (num_codebooks < 1)
       throw std::invalid_argument("num_codebooks must be >= 1");
@@ -1494,7 +1609,8 @@ onnx::ModelProto SelectDropByDropPrefix(const onnx::ModelProto& model,
   const std::string suffix = "_reshape_node";
   const std::string marker = std::string(kDbdSuffix) + suffix;
   auto ends_with = [](const std::string& s, const std::string& t) {
-    return s.size() >= t.size() && s.compare(s.size() - t.size(), t.size(), t) == 0;
+    return s.size() >= t.size() &&
+           s.compare(s.size() - t.size(), t.size(), t) == 0;
   };
   for (auto& node : *g->mutable_node()) {
     if (node.op_type() != "Reshape" || !ends_with(node.name(), marker))
@@ -1572,16 +1688,16 @@ void RegisterPartitionPasses() {
       o["assignment"] = json::Value::Array(std::move(assignment));
       std::vector<json::Value> parts;
       for (const auto& part : plan.partitions)
-        parts.push_back(json::Value::Object(
-            {{"device", json::Value::String(part.device)},
-             {"node_indices", IntArray(part.node_indices)},
-             {"convex", json::Value::Bool(part.convex)}}));
+        parts.push_back(
+            json::Value::Object({{"device", json::Value::String(part.device)},
+                                 {"node_indices", IntArray(part.node_indices)},
+                                 {"convex", json::Value::Bool(part.convex)}}));
       o["partitions"] = json::Value::Array(std::move(parts));
       std::vector<json::Value> boundary;
       for (const auto& [t, s, d] : plan.boundary_tensors)
-        boundary.push_back(json::Value::Array({json::Value::String(t),
-                                               json::Value::String(s),
-                                               json::Value::String(d)}));
+        boundary.push_back(
+            json::Value::Array({json::Value::String(t), json::Value::String(s),
+                                json::Value::String(d)}));
       o["boundary_tensors"] = json::Value::Array(std::move(boundary));
       o["transfer_bytes"] = plan.transfer_bytes
                                 ? json::Value::Int(*plan.transfer_bytes)
@@ -1623,19 +1739,19 @@ void RegisterPartitionPasses() {
       auto& o = r.info.MutableObject();
       std::vector<json::Value> fns;
       for (const auto& f : res.functions)
-        fns.push_back(json::Value::Object(
-            {{"name", json::Value::String(f.name)},
-             {"device", json::Value::String(f.device)},
-             {"node_count", json::Value::Int(f.node_count)},
-             {"node_indices", IntArray(f.node_indices)}}));
+        fns.push_back(
+            json::Value::Object({{"name", json::Value::String(f.name)},
+                                 {"device", json::Value::String(f.device)},
+                                 {"node_count", json::Value::Int(f.node_count)},
+                                 {"node_indices", IntArray(f.node_indices)}}));
       o["functions"] = json::Value::Array(std::move(fns));
       o["inline_nodes"] = json::Value::Int(res.inline_nodes);
       std::vector<json::Value> skipped;
       for (const auto& s : res.skipped)
-        skipped.push_back(json::Value::Object(
-            {{"device", json::Value::String(s.device)},
-             {"node_indices", IntArray(s.node_indices)},
-             {"reason", json::Value::String(s.reason)}}));
+        skipped.push_back(
+            json::Value::Object({{"device", json::Value::String(s.device)},
+                                 {"node_indices", IntArray(s.node_indices)},
+                                 {"reason", json::Value::String(s.reason)}}));
       o["skipped"] = json::Value::Array(std::move(skipped));
       return r;
     };

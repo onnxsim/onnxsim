@@ -49,10 +49,10 @@ namespace {
 // Tables (full_qdq.py's module constants)
 
 const std::unordered_set<std::string> kSharedQParamOps = {
-    "Reshape", "Transpose", "Flatten",      "Squeeze",      "Unsqueeze",
-    "MaxPool", "Slice",     "Split",        "Expand",       "Tile",
-    "Gather",  "DepthToSpace", "SpaceToDepth", "Identity", "GridSample",
-    "Resize"};
+    "Reshape",      "Transpose", "Flatten",    "Squeeze",
+    "Unsqueeze",    "MaxPool",   "Slice",      "Split",
+    "Expand",       "Tile",      "Gather",     "DepthToSpace",
+    "SpaceToDepth", "Identity",  "GridSample", "Resize"};
 
 const std::unordered_map<std::string, std::vector<int>>& DataInputSlots() {
   static const std::unordered_map<std::string, std::vector<int>> kMap = {
@@ -66,9 +66,13 @@ const std::unordered_map<std::string, std::vector<int>>& DataInputSlots() {
 }
 
 const std::unordered_set<std::string> kNeverQuantized = {
-    "QuantizeLinear", "DequantizeLinear", "Shape",  "Size", "Constant",
-    "ConstantOfShape", "Range",           "NonZero", "Cast", "If",
-    "Loop",            "Scan",            "ArgMax",  "ArgMin"};
+    "QuantizeLinear", "DequantizeLinear",
+    "Shape",          "Size",
+    "Constant",       "ConstantOfShape",
+    "Range",          "NonZero",
+    "Cast",           "If",
+    "Loop",           "Scan",
+    "ArgMax",         "ArgMin"};
 
 const std::unordered_set<std::string> kWeightAxisOps = {"Conv", "ConvTranspose",
                                                         "Gemm", "MatMul"};
@@ -115,8 +119,8 @@ const char* kCopDomain = "com.amd.quark";  // quark_fakequant_graph.COP_DOMAIN
 // ---------------------------------------------------------------------------
 // numpy / Python numerics
 
-constexpr double kTinyF32 = 1.1754943508222875e-38;   // np.finfo(f32).tiny
-constexpr double kTinyF16 = 6.103515625e-05;          // np.finfo(f16).tiny
+constexpr double kTinyF32 = 1.1754943508222875e-38;  // np.finfo(f32).tiny
+constexpr double kTinyF16 = 6.103515625e-05;         // np.finfo(f16).tiny
 
 inline float RoundEvenF(float v) { return std::nearbyintf(v); }
 inline double RoundEven(double v) { return std::nearbyint(v); }
@@ -129,12 +133,14 @@ inline double PyMax(double a, double b) { return b > a ? b : a; }
 // np.minimum / np.maximum (NaN-propagating).
 template <typename T>
 T NpMinimum(T a, T b) {
-  if (std::isnan(a) || std::isnan(b)) return std::numeric_limits<T>::quiet_NaN();
+  if (std::isnan(a) || std::isnan(b))
+    return std::numeric_limits<T>::quiet_NaN();
   return a < b ? a : b;
 }
 template <typename T>
 T NpMaximum(T a, T b) {
-  if (std::isnan(a) || std::isnan(b)) return std::numeric_limits<T>::quiet_NaN();
+  if (std::isnan(a) || std::isnan(b))
+    return std::numeric_limits<T>::quiet_NaN();
   return a > b ? a : b;
 }
 
@@ -205,7 +211,8 @@ float PairwiseSum(const float* a, size_t n) {
     for (; i < n - (n % 8); i += 8) {
       for (size_t j = 0; j < 8; ++j) r[j] += a[i + j];
     }
-    float res = ((r[0] + r[1]) + (r[2] + r[3])) + ((r[4] + r[5]) + (r[6] + r[7]));
+    float res =
+        ((r[0] + r[1]) + (r[2] + r[3])) + ((r[4] + r[5]) + (r[6] + r[7]));
     for (; i < n; ++i) res += a[i];
     return res;
   }
@@ -295,7 +302,8 @@ double Pof2(double scale) {
 
 // int(np.rint(-np.log2(min(max(scale, 2^-127), 2^127))))
 int64_t Pof2Position(double scale) {
-  const double s = PyMin(PyMax(scale, std::ldexp(1.0, -127)), std::ldexp(1.0, 127));
+  const double s =
+      PyMin(PyMax(scale, std::ldexp(1.0, -127)), std::ldexp(1.0, 127));
   return static_cast<int64_t>(RoundEven(-std::log2(s)));
 }
 
@@ -323,20 +331,21 @@ QP QuarkPof2Params(double lo, double hi, int64_t qmin, int64_t qmax,
     rmin = -absmax;
     rmax = absmax;
   }
-  const double scale = static_cast<double>(rmax - rmin) /
-                       static_cast<double>(qmax - qmin);
+  const double scale =
+      static_cast<double>(rmax - rmin) / static_cast<double>(qmax - qmin);
   float scale32;
   int64_t zp;
   if (scale < kTinyF32) {
     scale32 = 1.0f;
     zp = 0;
   } else {
-    zp = static_cast<int64_t>(
-        RoundEven(static_cast<double>(qmin) - static_cast<double>(rmin) / scale));
+    zp = static_cast<int64_t>(RoundEven(static_cast<double>(qmin) -
+                                        static_cast<double>(rmin) / scale));
     scale32 = static_cast<float>(scale);
   }
   const int64_t pos = Pof2Position(static_cast<double>(scale32));
-  const float pof2 = static_cast<float>(std::ldexp(1.0, static_cast<int>(-pos)));
+  const float pof2 =
+      static_cast<float>(std::ldexp(1.0, static_cast<int>(-pos)));
   const float new_rmin = NpMinimum(
       (static_cast<float>(qmin) - static_cast<float>(zp)) * pof2, 0.0f);
   int64_t new_zp = static_cast<int64_t>(
@@ -361,9 +370,9 @@ float CandidateError(const std::vector<float>& data, float s, float zpf,
 // _pof2_minmse_asymmetric
 QP Pof2MinmseAsymmetric(const std::vector<float>& data) {
   if (data.empty()) return {1.0, 0};
-  const QP base = QuarkPof2Params(static_cast<double>(NpMin(data)),
-                                  static_cast<double>(NpMax(data)), -128, 127,
-                                  false);
+  const QP base =
+      QuarkPof2Params(static_cast<double>(NpMin(data)),
+                      static_cast<double>(NpMax(data)), -128, 127, false);
   const int64_t pos = Pof2Position(base.scale);
   float best = std::numeric_limits<float>::infinity();
   float best_s = static_cast<float>(base.scale);
@@ -386,16 +395,18 @@ std::pair<int64_t, int64_t> Pof2Base(double rmin, double rmax, int64_t qmin,
   const float lo = static_cast<float>(PyMin(rmin, 0.0));
   const float hi = static_cast<float>(PyMax(rmax, 0.0));
   const float absmax = NpMaximum(std::fabs(lo), std::fabs(hi));
-  const double scale = static_cast<double>(absmax + absmax) /
-                       static_cast<double>(qmax - qmin);
+  const double scale =
+      static_cast<double>(absmax + absmax) / static_cast<double>(qmax - qmin);
   if (scale < kTinyF32) return {Pof2Position(1.0), 0};
   int64_t zp = static_cast<int64_t>(RoundEven(
       static_cast<double>(qmin) + static_cast<double>(absmax) / scale));
-  const int64_t pos = Pof2Position(static_cast<double>(static_cast<float>(scale)));
+  const int64_t pos =
+      Pof2Position(static_cast<double>(static_cast<float>(scale)));
   const float s = static_cast<float>(std::ldexp(1.0, static_cast<int>(-pos)));
   const float a = (static_cast<float>(qmin) - static_cast<float>(zp)) * s;
   const float new_rmin = (0.0f < a) ? 0.0f : a;  // Python min(a, f32(0))
-  zp = static_cast<int64_t>(RoundEvenF(static_cast<float>(qmin) - new_rmin / s));
+  zp =
+      static_cast<int64_t>(RoundEvenF(static_cast<float>(qmin) - new_rmin / s));
   if (qmin == 0 && qmax == 255 && zp == 127) zp = 128;
   return {pos, zp};
 }
@@ -454,7 +465,8 @@ QP QParams(double lo, double hi, int64_t qmin, int64_t qmax, bool symmetric,
   if (scale < kTinyF32) return {1.0, 0};
   if (power_of_two) scale = Pof2(scale);
   double z = RoundEven(static_cast<double>(qmin) - lo / scale);
-  z = std::min(std::max(z, static_cast<double>(qmin)), static_cast<double>(qmax));
+  z = std::min(std::max(z, static_cast<double>(qmin)),
+               static_cast<double>(qmax));
   return {scale, static_cast<int64_t>(z)};
 }
 
@@ -471,8 +483,8 @@ std::pair<float, int64_t> WeightQParams(float lo, float hi, int64_t qmin,
   const double scale =
       static_cast<double>(hi32 - lo32) / static_cast<double>(qmax - qmin);
   if (scale < kTinyF32) return {1.0f, 0};
-  int64_t zp = static_cast<int64_t>(RoundEven(
-      static_cast<double>(qmin) - static_cast<double>(lo32) / scale));
+  int64_t zp = static_cast<int64_t>(
+      RoundEven(static_cast<double>(qmin) - static_cast<double>(lo32) / scale));
   if (symmetric && qmin == 0 && qmax == 255 && zp == 127) zp = 128;
   return {static_cast<float>(scale), zp};
 }
@@ -495,11 +507,11 @@ std::pair<float, int64_t> Fp16QParams(double lo_in, double hi_in, int64_t qmin,
   if (scale < kTinyF16) return {1.0f, 0};
   int64_t zp;
   if (symmetric) {
-    zp = static_cast<int64_t>(
-        RoundEven(static_cast<double>(qmin + qmax) / 2.0));
+    zp =
+        static_cast<int64_t>(RoundEven(static_cast<double>(qmin + qmax) / 2.0));
   } else {
-    zp = static_cast<int64_t>(RoundEven(static_cast<double>(qmin) -
-                                        static_cast<double>(lo) / scale));
+    zp = static_cast<int64_t>(
+        RoundEven(static_cast<double>(qmin) - static_cast<double>(lo) / scale));
   }
   if (symmetric && qmin == 0 && qmax == 255 && zp == 127) zp = 128;
   return {F16(scale), zp};
@@ -651,11 +663,10 @@ std::string EncodeInts(int32_t elem, const std::vector<int64_t>& v) {
 
 // helper.make_node: the name only when non-empty, the domain when given (an
 // explicit "" is serialized, as Python sets the field).
-onnx::NodeProto MakeNode(const std::string& op_type,
-                         const std::vector<std::string>& inputs,
-                         const std::vector<std::string>& outputs,
-                         const std::string& name,
-                         const std::optional<std::string>& domain = std::nullopt) {
+onnx::NodeProto MakeNode(
+    const std::string& op_type, const std::vector<std::string>& inputs,
+    const std::vector<std::string>& outputs, const std::string& name,
+    const std::optional<std::string>& domain = std::nullopt) {
   onnx::NodeProto n;
   n.set_op_type(op_type);
   for (const auto& i : inputs) n.add_input(i);
@@ -717,7 +728,8 @@ void Toposort(onnx::GraphProto* g) {
       }
     }
     if (rest.size() == pending.size()) {
-      std::vector<std::string> ins(rest[0].input().begin(), rest[0].input().end());
+      std::vector<std::string> ins(rest[0].input().begin(),
+                                   rest[0].input().end());
       throw std::invalid_argument("graph has a cycle or dangling input at " +
                                   rest[0].name() + ": " + PyListRepr(ins));
     }
@@ -879,7 +891,7 @@ std::pair<std::string, std::map<std::string, AttrValue>> NodeSpec(
     const bool prime = dtype != "bfp16";
     attrs["bfp_method"] = StrVal(prime ? "to_bfp_prime" : "to_bfp");
     attrs["axis"] = IntVal(axis);
-    attrs["bit_width"] = IntVal(dtype == "bfp16"  ? 16
+    attrs["bit_width"] = IntVal(dtype == "bfp16" ? 16
                                 : dtype == "mx4" ? 11
                                 : dtype == "mx6" ? 13
                                                  : 16);
@@ -916,8 +928,8 @@ std::vector<std::string> DataInputs(
   for (int i = 0; i < n.input_size(); ++i) {
     const auto& x = n.input(i);
     if (x.empty()) continue;
-    if (it != slots.end() &&
-        std::find(it->second.begin(), it->second.end(), i) == it->second.end()) {
+    if (it != slots.end() && std::find(it->second.begin(), it->second.end(),
+                                       i) == it->second.end()) {
       continue;
     }
     out.push_back(x);
@@ -938,10 +950,11 @@ std::vector<std::string> DataInputs(
 
 using StrSet = std::unordered_set<std::string>;
 
-bool IsQuantizedNode(const onnx::NodeProto& n, const std::optional<StrSet>& op_types,
-                     const StrSet& exclude_op_types, const StrSet& exclude_nodes,
-                     const StrSet& skip_nodes, const StrSet& contrib_ops,
-                     bool constants) {
+bool IsQuantizedNode(const onnx::NodeProto& n,
+                     const std::optional<StrSet>& op_types,
+                     const StrSet& exclude_op_types,
+                     const StrSet& exclude_nodes, const StrSet& skip_nodes,
+                     const StrSet& contrib_ops, bool constants) {
   const std::string& d = n.domain();
   if ((d != "" && d != "ai.onnx" &&
        !(d == "com.microsoft" && contrib_ops.count(n.op_type()))) ||
@@ -951,14 +964,17 @@ bool IsQuantizedNode(const onnx::NodeProto& n, const std::optional<StrSet>& op_t
   }
   if (op_types && !op_types->count(n.op_type())) return false;
   const std::string o0 = Out0(n);
-  if (!skip_nodes.empty() && (skip_nodes.count(n.name()) || skip_nodes.count(o0))) {
+  if (!skip_nodes.empty() &&
+      (skip_nodes.count(n.name()) || skip_nodes.count(o0))) {
     return false;
   }
-  return !exclude_op_types.count(n.op_type()) && !exclude_nodes.count(n.name()) &&
-         !exclude_nodes.count(o0);
+  return !exclude_op_types.count(n.op_type()) &&
+         !exclude_nodes.count(n.name()) && !exclude_nodes.count(o0);
 }
 
-StrSet ToSet(const std::vector<std::string>& v) { return StrSet(v.begin(), v.end()); }
+StrSet ToSet(const std::vector<std::string>& v) {
+  return StrSet(v.begin(), v.end());
+}
 
 std::string Join3(const std::string& a, const std::string& b,
                   const std::string& c) {
@@ -1061,8 +1077,8 @@ class FullQdq {
     if (o.excluded_nodes_stay_float) {
       for (int i = 0; i < g_->node_size(); ++i) {
         const auto& n = g_->node(i);
-        if (is_qnode_[i] || !IsQuantizedNode(n, op_types_, {}, {}, skip_,
-                                             contrib_, false)) {
+        if (is_qnode_[i] ||
+            !IsQuantizedNode(n, op_types_, {}, {}, skip_, contrib_, false)) {
           continue;
         }
         std::vector<std::string> ins, outs;
@@ -1140,7 +1156,8 @@ class FullQdq {
     const auto lo = ReadNumeric(Init(n.input(1)));
     const auto hi = ReadNumeric(Init(n.input(2)));
     if (lo.size() != 1 || hi.size() != 1) return std::nullopt;
-    for (const auto& want : {std::make_pair(0.0, 6.0), std::make_pair(0.0, 1.0)}) {
+    for (const auto& want :
+         {std::make_pair(0.0, 6.0), std::make_pair(0.0, 1.0)}) {
       if (std::fabs(lo[0] - want.first) < 1e-6 &&
           std::fabs(hi[0] - want.second) < 1e-6) {
         return want;
@@ -1177,7 +1194,8 @@ class FullQdq {
            (*vals[1] == 6.0 || *vals[1] == 1.0);
   }
 
-  std::optional<int64_t> WeightAxis(const onnx::NodeProto& n, size_t rank) const {
+  std::optional<int64_t> WeightAxis(const onnx::NodeProto& n,
+                                    size_t rank) const {
     if (n.op_type() == "Conv") return 0;
     if (n.op_type() == "ConvTranspose") return 1;
     if (rank != 2) return std::nullopt;
@@ -1319,8 +1337,8 @@ std::string FullQdq::DqNode(const std::string& base, const std::string& q_name,
   return out;
 }
 
-onnx::NodeProto FullQdq::MakeFakeNode(const std::string& x, const std::string& y,
-                                      int64_t axis,
+onnx::NodeProto FullQdq::MakeFakeNode(const std::string& x,
+                                      const std::string& y, int64_t axis,
                                       const std::string& name) const {
   auto [op, attrs] = NodeSpec(*o_.fake_weight_dtype, axis);
   auto ov = fake_attrs_.find(op);
@@ -1377,7 +1395,8 @@ std::string FullQdq::FakeConstant(const std::string& x) {
     act_nodes_.push_back(MakeFakeNode(x, out, fake_axes_.at(x), base + "/DQ"));
   }
   bool has = false;
-  for (const auto& op : m_.opset_import()) has = has || op.domain() == kCopDomain;
+  for (const auto& op : m_.opset_import())
+    has = has || op.domain() == kCopDomain;
   if (!has) {
     auto* op = m_.add_opset_import();
     op->set_domain(kCopDomain);
@@ -1438,7 +1457,8 @@ std::string FullQdq::Int8TensorDq(const std::string& x,
           s.push_back(static_cast<float>(sz.scale));
           z.push_back(static_cast<int8_t>(sz.zp));
         } else {
-          const auto [a, b] = WeightQParams(NpMin(r), NpMax(r), -qm - 1, qm, false);
+          const auto [a, b] =
+              WeightQParams(NpMin(r), NpMax(r), -qm - 1, qm, false);
           s.push_back(a);
           z.push_back(static_cast<int8_t>(b));
         }
@@ -1446,8 +1466,8 @@ std::string FullQdq::Int8TensorDq(const std::string& x,
       std::vector<int64_t> q(w.size());
       for (size_t i = 0; i < w.size(); ++i) {
         const int64_t c = ChannelOf(i, l);
-        q[i] = static_cast<int64_t>(
-            ClipF(RoundEvenF(w[i] / s[c]) + static_cast<float>(z[c]), -qmf, qmf));
+        q[i] = static_cast<int64_t>(ClipF(
+            RoundEvenF(w[i] / s[c]) + static_cast<float>(z[c]), -qmf, qmf));
       }
       const std::string base = Fresh(x);
       AddInts(base + "/int8", dims, kI8, q);
@@ -1561,8 +1581,8 @@ std::string FullQdq::WeightDq(const std::string& x, const std::vector<float>& w,
   auto quantize = [&](float lo, float hi) {
     for (size_t i = 0; i < w.size(); ++i) {
       const size_t c = ch(i);
-      q[i] = static_cast<int64_t>(ClipF(
-          RoundEvenF(w[i] / s.v[c]) + static_cast<float>(zp[c]), lo, hi));
+      q[i] = static_cast<int64_t>(
+          ClipF(RoundEvenF(w[i] / s.v[c]) + static_cast<float>(zp[c]), lo, hi));
     }
   };
   if (l) s.dims = {l->c};
@@ -1631,7 +1651,8 @@ std::string FullQdq::WeightDq(const std::string& x, const std::vector<float>& w,
     if (!l) {
       if (!p2_) {
         const float hmin = F16(NpMin(w)), hmax = F16(NpMax(w));
-        const auto [sc, z] = Fp16QParams(hmin, hmax, wmin, wmax, o_.weight_symmetric);
+        const auto [sc, z] =
+            Fp16QParams(hmin, hmax, wmin, wmax, o_.weight_symmetric);
         s.v = {sc};
         zp = {narrow(z)};
       } else {
@@ -1673,7 +1694,8 @@ onnx::ModelProto FullQdq::Run(const FullQdqRanges& given,
     }
     if (!missing.empty()) {
       std::vector<std::string> head(
-          missing.begin(), missing.begin() + std::min<size_t>(3, missing.size()));
+          missing.begin(),
+          missing.begin() + std::min<size_t>(3, missing.size()));
       throw std::invalid_argument("no calibration data and no ranges for " +
                                   std::to_string(missing.size()) +
                                   " tensors, e.g. " + PyListRepr(head));
@@ -1716,8 +1738,8 @@ onnx::ModelProto FullQdq::Run(const FullQdqRanges& given,
       for (int i : qnodes_) {
         const auto& r = g.node(i);
         if ((r.op_type() == "Relu" || r.op_type() == "Clip") &&
-            r.input_size() > 0 && NumConsumers(r.input(0)) == 1 && ranges_.count(r.input(0)) &&
-            ranges_.count(Out0(r))) {
+            r.input_size() > 0 && NumConsumers(r.input(0)) == 1 &&
+            ranges_.count(r.input(0)) && ranges_.count(Out0(r))) {
           ranges_[r.input(0)] = ranges_.at(Out0(r));
         }
       }
@@ -1773,7 +1795,8 @@ onnx::ModelProto FullQdq::Run(const FullQdqRanges& given,
     StrSet skip;
     for (int i = 0; i < num_nodes; ++i) {
       const auto& c = g.node(i);
-      if (!consumer_ops.count(c.op_type()) || c.input_size() == 0 || removed[i]) {
+      if (!consumer_ops.count(c.op_type()) || c.input_size() == 0 ||
+          removed[i]) {
         continue;
       }
       const std::string& src = c.input(0);
@@ -1787,7 +1810,8 @@ onnx::ModelProto FullQdq::Run(const FullQdqRanges& given,
     }
     for (int i = 0; i < num_nodes; ++i) {
       const auto& c = g.node(i);
-      if ((c.op_type() != "AveragePool" && c.op_type() != "GlobalAveragePool") ||
+      if ((c.op_type() != "AveragePool" &&
+           c.op_type() != "GlobalAveragePool") ||
           c.input_size() == 0) {
         continue;
       }
@@ -1910,14 +1934,15 @@ onnx::ModelProto FullQdq::Run(const FullQdqRanges& given,
       for (const auto& t : groups[root_of(dst)]) qp_[t] = v;
       return true;
     };
-    static const std::vector<std::pair<std::vector<std::string>, bool>> kPasses = {
-        {{"Concat"}, true},
-        {{"MaxPool", "AveragePool", "GlobalAveragePool"}, false},
-        {{"Pad"}, true},
-        {{"Slice"}, false},
-        {{"Transpose"}, true},
-        {{"Reshape"}, true},
-    };
+    static const std::vector<std::pair<std::vector<std::string>, bool>>
+        kPasses = {
+            {{"Concat"}, true},
+            {{"MaxPool", "AveragePool", "GlobalAveragePool"}, false},
+            {{"Pad"}, true},
+            {{"Slice"}, false},
+            {{"Transpose"}, true},
+            {{"Reshape"}, true},
+        };
     for (int round = 0; round < 5; ++round) {
       bool changed = false;
       for (const auto& [pass_ops, out_to_in] : kPasses) {
@@ -1929,8 +1954,9 @@ onnx::ModelProto FullQdq::Run(const FullQdqRanges& given,
           }
           if (out_to_in) {
             if (n.output_size() == 0 || !has_qdq.count(n.output(0))) continue;
-            const int count = n.op_type() == "Concat" ? n.input_size()
-                                                      : std::min(1, n.input_size());
+            const int count = n.op_type() == "Concat"
+                                  ? n.input_size()
+                                  : std::min(1, n.input_size());
             for (int k = 0; k < count; ++k) {
               changed = copy(n.output(0), n.input(k)) || changed;
             }
@@ -1986,7 +2012,8 @@ onnx::ModelProto FullQdq::Run(const FullQdqRanges& given,
   if (o_.fake_weight_dtype) {
     if (!o_.fake_weight_attributes_json.empty()) {
       const auto parsed = json::Parse(o_.fake_weight_attributes_json);
-      for (const auto& [op, attrs] : parsed.AsObject("fake_weight_attributes")) {
+      for (const auto& [op, attrs] :
+           parsed.AsObject("fake_weight_attributes")) {
         auto& dst = fake_attrs_[op];
         for (const auto& [k, v] : attrs.AsObject("fake_weight_attributes")) {
           dst[k] = AttrFromJson(v, op + "." + k);
@@ -2034,9 +2061,9 @@ onnx::ModelProto FullQdq::Run(const FullQdqRanges& given,
         if (inits_.count(x) && floats_.count(x)) qset.insert(x);
       }
     }
-    static const StrSet kSharingOps = {"Reshape", "Transpose", "Squeeze",
-                                       "Unsqueeze", "Resize", "MaxPool",
-                                       "Split", "Gather"};
+    static const StrSet kSharingOps = {"Reshape",   "Transpose", "Squeeze",
+                                       "Unsqueeze", "Resize",    "MaxPool",
+                                       "Split",     "Gather"};
     std::unordered_map<std::string, std::string> roots;
     for (const auto& n : g.node()) {
       const std::string key = n.name().empty() ? Out0(n) : n.name();
@@ -2096,8 +2123,8 @@ onnx::ModelProto FullQdq::Run(const FullQdqRanges& given,
       }
       act_nodes_.push_back(
           MakeNode("QuantizeLinear", {a, sn, zn}, {q_out}, a + "/Q", dom));
-      act_nodes_.push_back(
-          MakeNode("DequantizeLinear", {q_out, sn, zn}, {dq_out}, a + "/DQ", dom));
+      act_nodes_.push_back(MakeNode("DequantizeLinear", {q_out, sn, zn},
+                                    {dq_out}, a + "/DQ", dom));
     } else {
       const std::string pre = a + "/f";
       rename[a] = pre;
@@ -2134,7 +2161,8 @@ onnx::ModelProto FullQdq::Run(const FullQdqRanges& given,
           src = x.substr(0, x.size() - 3);
         }
         if (!qdt_.count(src) || !acts_set.count(src) ||
-            qdt_.at(src) == node_dt || (n->op_type() == "GridSample" && k == 1)) {
+            qdt_.at(src) == node_dt ||
+            (n->op_type() == "GridSample" && k == 1)) {
           continue;
         }
         const auto ckey = std::make_pair(src, node_dt);
@@ -2142,8 +2170,8 @@ onnx::ModelProto FullQdq::Run(const FullQdqRanges& given,
           const std::string c = src + "/as_" + node_dt;
           const DType& d = DTypeOf(node_dt);
           const auto& r = ranges_.at(src);
-          const QP cv = QParams(r.first, r.second, d.qmin, d.qmax, sym_, p2_,
-                                p2_search_);
+          const QP cv =
+              QParams(r.first, r.second, d.qmin, d.qmax, sym_, p2_, p2_search_);
           if (!qp_.count(c)) qp_order_.push_back(c);
           qp_[c] = cv;
           qdt_[c] = node_dt;
@@ -2151,8 +2179,8 @@ onnx::ModelProto FullQdq::Run(const FullQdqRanges& given,
               AddF32(Fresh(c) + "/scale", {}, {static_cast<float>(cv.scale)});
           const std::string zn = AddInts(Fresh(c) + "/zp", {}, d.elem, {cv.zp});
           const std::string dom = DomainOf(node_dt);
-          act_nodes_.push_back(
-              MakeNode("QuantizeLinear", {x, sn, zn}, {c + "/q"}, c + "/Q", dom));
+          act_nodes_.push_back(MakeNode("QuantizeLinear", {x, sn, zn},
+                                        {c + "/q"}, c + "/Q", dom));
           act_nodes_.push_back(MakeNode("DequantizeLinear", {c + "/q", sn, zn},
                                         {c}, c + "/DQ", dom));
           converted[ckey] = c;
@@ -2204,8 +2232,8 @@ onnx::ModelProto FullQdq::Run(const FullQdqRanges& given,
     const auto data_list = DataInputs(*n, &inits_);
     const StrSet data(data_list.begin(), data_list.end());
     const std::vector<std::string> inputs(n->input().begin(), n->input().end());
-    const bool bias_op =
-        kBiasOps.count(op) || (op == "InstanceNormalization" && o_.int8_constants);
+    const bool bias_op = kBiasOps.count(op) ||
+                         (op == "InstanceNormalization" && o_.int8_constants);
     for (int k = 0; k < static_cast<int>(inputs.size()); ++k) {
       const std::string& x = inputs[k];
       if (slope_only && k != 1) continue;
@@ -2270,7 +2298,8 @@ onnx::ModelProto FullQdq::Run(const FullQdqRanges& given,
               "operands could not be broadcast together (bias " + x + ")");
         }
         std::vector<float> ws(w.size());
-        for (size_t j = 0; j < w.size(); ++j) ws[j] = ws_raw[per_tensor ? 0 : j];
+        for (size_t j = 0; j < w.size(); ++j)
+          ws[j] = ws_raw[per_tensor ? 0 : j];
         std::vector<float> s(w.size());
         for (size_t j = 0; j < w.size(); ++j) {
           // a Python float times a float32 (float16) array: computed in the
@@ -2282,7 +2311,8 @@ onnx::ModelProto FullQdq::Run(const FullQdqRanges& given,
         }
         std::vector<int64_t> q(w.size());
         for (size_t j = 0; j < w.size(); ++j) {
-          double v = RoundEven(static_cast<double>(w[j]) / static_cast<double>(s[j]));
+          double v =
+              RoundEven(static_cast<double>(w[j]) / static_cast<double>(s[j]));
           v = std::min(std::max(v, -2147483648.0), 2147483647.0);
           q[j] = static_cast<int32_t>(v);
         }
@@ -2316,18 +2346,20 @@ onnx::ModelProto FullQdq::Run(const FullQdqRanges& given,
           AddInts(base + "/zp", dims, onnx::TensorProto::INT32,
                   std::vector<int64_t>(s.size(), 0));
         }
-        const std::string out = DqNode(
-            base, base + "/int32",
-            per_tensor ? std::nullopt : std::optional<int64_t>(0), std::nullopt);
+        const std::string out =
+            DqNode(base, base + "/int32",
+                   per_tensor ? std::nullopt : std::optional<int64_t>(0),
+                   std::nullopt);
         cache[bkey] = out;
         n->set_input(k, out);
       } else if (o_.int8_constants &&
                  !(o_.align_eltwise_dtype && kEltwiseOps.count(op))) {
         const std::string key = Join3("c8", x, "None");
         if (!cache.count(key)) {
-          cache[key] = Int8TensorDq(x, w, dims,
-                                    o_.per_channel && o_.prelu_slope_per_row &&
-                                        !p2_ && op == "PRelu" && dims.size() > 1);
+          cache[key] =
+              Int8TensorDq(x, w, dims,
+                           o_.per_channel && o_.prelu_slope_per_row && !p2_ &&
+                               op == "PRelu" && dims.size() > 1);
         }
         n->set_input(k, cache.at(key));
       } else {
@@ -2388,7 +2420,8 @@ onnx::ModelProto FullQdq::Run(const FullQdqRanges& given,
   g.mutable_node()->Swap(&nodes);
   for (auto& t : new_inits_) *g.add_initializer() = std::move(t);
   StrSet used(graph_outputs_.begin(), graph_outputs_.end());
-  for (const auto& n : g.node()) used.insert(n.input().begin(), n.input().end());
+  for (const auto& n : g.node())
+    used.insert(n.input().begin(), n.input().end());
   google::protobuf::RepeatedPtrField<onnx::TensorProto> kept;
   for (auto& t : *g.mutable_initializer()) {
     if (used.count(t.name())) *kept.Add() = std::move(t);
@@ -2424,18 +2457,30 @@ namespace {
 
 std::string NpDtypeName(int32_t elem) {
   switch (elem) {
-    case onnx::TensorProto::UINT8: return "uint8";
-    case onnx::TensorProto::INT8: return "int8";
-    case onnx::TensorProto::UINT16: return "uint16";
-    case onnx::TensorProto::INT16: return "int16";
-    case onnx::TensorProto::INT32: return "int32";
-    case onnx::TensorProto::UINT32: return "uint32";
-    case onnx::TensorProto::INT64: return "int64";
-    case onnx::TensorProto::UINT64: return "uint64";
-    case onnx::TensorProto::FLOAT: return "float32";
-    case onnx::TensorProto::FLOAT16: return "float16";
-    case onnx::TensorProto::DOUBLE: return "float64";
-    case onnx::TensorProto::BOOL: return "bool";
+    case onnx::TensorProto::UINT8:
+      return "uint8";
+    case onnx::TensorProto::INT8:
+      return "int8";
+    case onnx::TensorProto::UINT16:
+      return "uint16";
+    case onnx::TensorProto::INT16:
+      return "int16";
+    case onnx::TensorProto::INT32:
+      return "int32";
+    case onnx::TensorProto::UINT32:
+      return "uint32";
+    case onnx::TensorProto::INT64:
+      return "int64";
+    case onnx::TensorProto::UINT64:
+      return "uint64";
+    case onnx::TensorProto::FLOAT:
+      return "float32";
+    case onnx::TensorProto::FLOAT16:
+      return "float16";
+    case onnx::TensorProto::DOUBLE:
+      return "float64";
+    case onnx::TensorProto::BOOL:
+      return "bool";
     default:
       throw std::invalid_argument("quantized_io: unsupported zero point type");
   }
@@ -2499,7 +2544,8 @@ onnx::ModelProto QuantizedIo(
   for (auto& vi : *g->mutable_input()) {
     if (!wanted(inputs, vi.name())) continue;
     const auto& cs = consumers[vi.name()];
-    if (cs.size() != 1 || g->node(cs[0]).op_type() != "QuantizeLinear") continue;
+    if (cs.size() != 1 || g->node(cs[0]).op_type() != "QuantizeLinear")
+      continue;
     const int qi = cs[0];
     const auto q = g->node(qi);
     const auto& zt = init(q.input(2));
@@ -2509,7 +2555,8 @@ onnx::ModelProto QuantizedIo(
     const auto zv = ReadNumeric(zt);
     if (sv.size() != 1 || zv.size() != 1) {
       throw std::invalid_argument(
-          "quantized_io: only size-1 arrays can be converted to Python scalars");
+          "quantized_io: only size-1 arrays can be converted to Python "
+          "scalars");
     }
     e.scale = sv[0];
     e.zero_point = static_cast<int64_t>(zv[0]);
@@ -2557,7 +2604,8 @@ onnx::ModelProto QuantizedIo(
     const auto sv = ReadNumeric(init(dq.input(1)));
     if (sv.size() != 1) {
       throw std::invalid_argument(
-          "quantized_io: only size-1 arrays can be converted to Python scalars");
+          "quantized_io: only size-1 arrays can be converted to Python "
+          "scalars");
     }
     e.scale = sv[0];
     e.zero_point = static_cast<int64_t>(ReadNumeric(zt).at(0));
@@ -2591,7 +2639,8 @@ onnx::ModelProto QuantizedIo(
 }
 
 std::vector<std::string> SamplingCoordinateTensors(
-    const onnx::ModelProto& model, const std::vector<std::string>& stop_op_types) {
+    const onnx::ModelProto& model,
+    const std::vector<std::string>& stop_op_types) {
   const auto& g = model.graph();
   std::unordered_map<std::string, int> producer;
   for (int i = 0; i < g.node_size(); ++i) {
@@ -2659,8 +2708,7 @@ std::vector<PassOptionSpec> FullQdqOptionSpecs() {
               "other constants as symmetric int8 like weights"),
       OptBool("reduce_range", false, "Quark's reduced weight code range"),
       OptBool("softmax_unit_range", false, "Softmax outputs get (0, 1)"),
-      OptBool("align_eltwise_dtype", false,
-              "Quark's AlignEltwiseQuantType"),
+      OptBool("align_eltwise_dtype", false, "Quark's AlignEltwiseQuantType"),
       OptBool("ort_gemm_beta", false, "move a Gemm's beta into its bias scale"),
       OptBool("prelu_slope_per_row", false, "per-row PRelu slope scales"),
       OptBool("excluded_nodes_stay_float", true,
@@ -2694,7 +2742,8 @@ std::vector<PassOptionSpec> FullQdqOptionSpecs() {
       Opt("keep_constant_names", T::kStringList, "[]",
           "keep the Constant nodes producing these tensors"),
       Opt("fake_weight_dtype", T::kString, "null",
-          "Quark fake-quant format of the constants (bfp16, mx6, float16, ...)"),
+          "Quark fake-quant format of the constants (bfp16, mx6, float16, "
+          "...)"),
       OptString("fake_weight_attributes", "",
                 "JSON {op_type: {attr: value}} overriding the fake-quant "
                 "node attributes"),
@@ -2867,7 +2916,8 @@ void RegisterFullQdqPasses() {
         tensors[e.tensor] = json::Value::Object(std::move(d));
         order.push_back(e.tensor);
       }
-      r.info.MutableObject()["tensors"] = json::Value::Object(std::move(tensors));
+      r.info.MutableObject()["tensors"] =
+          json::Value::Object(std::move(tensors));
       r.info.MutableObject()["order"] = NamesJson(order);
       return r;
     };
@@ -2891,8 +2941,8 @@ void RegisterFullQdqPasses() {
     };
     p.run = [](const PassArgs& a) {
       PassResult r;
-      r.info.MutableObject()["names"] = NamesJson(
-          SamplingCoordinateTensors(a.model(0), a.GetStringList("stop_op_types")));
+      r.info.MutableObject()["names"] = NamesJson(SamplingCoordinateTensors(
+          a.model(0), a.GetStringList("stop_op_types")));
       return r;
     };
     RegisterPass(std::move(p));
