@@ -39,6 +39,19 @@ input of rank >= 2 (``Gather``: the table); a norm's ``gamma`` / ``beta`` are
 its constant rank-1 float inputs, in order. Only rotation "R1" exists here
 (Quark's ONNX implementation has R2-R4 as TODO as well). The model must be
 float32; the transformation is exact up to float rounding.
+
+The same transformation is in onnxsim's C++ core as the ``quark_rotate_model``
+pass (``onnxsim/ported_quark_rotation.cpp``), so the C, Rust and WebAssembly
+bindings reach it through ``run_pass``, and the R1 matrix itself comes from
+the C++ ``hadamard_rotation`` pass (see :mod:`onnxsim.quark_hadamard`).
+:func:`rotate_model` keeps its float64 products in numpy on purpose: its
+contract is bit-identical weights to Quark's ``rotation_transforms``, which
+multiplies through numpy's BLAS, and BLAS kernels sum in a CPU-specific order
+(e.g. OpenBLAS's AVX-512 dgemm reduces the last 4 columns of an N % 8 == 4
+product as an 8-lane tree), so only the same BLAS call reproduces Quark's
+float32 rounding everywhere. The C++ pass accumulates each product with one
+fused multiply-add per term in index order, which agrees with it except for
+rare 1-ulp float32 differences on such kernel edges.
 """
 
 from __future__ import annotations

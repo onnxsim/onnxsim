@@ -26,7 +26,10 @@ by looking at a node's neighbours alone:
   breadth-first sweep over the outputs.
 
 :func:`quark_node_order` reproduces the sort exactly, :func:`skipped_nodes` runs
-the marking pass for the nodes that decide nothing by themselves.
+the marking pass for the nodes that decide nothing by themselves. Both run in C++
+(``onnxsim/ported_quark_qdq.cpp``, registry passes ``quark_node_order``,
+``quark_sorted``, ``quark_qdq_sorted`` and ``quark_skipped_nodes``), so they are
+reachable from every binding.
 """
 
 from __future__ import annotations
@@ -34,6 +37,8 @@ from __future__ import annotations
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Set
 
 import onnx
+
+from onnxsim.passes import run_pass
 
 # the union of ``QLinearOpsRegistry`` and ``QDQRegistry`` (quark.onnx.quantizers.registry)
 QUARK_QDQ_OP_TYPES = frozenset(
@@ -87,7 +92,6 @@ QUARK_NPU_CNN_OP_TYPES = frozenset(
         "Sub",
     }
 )
-_DIRECT_OPS = ("Reshape", "Transpose", "Squeeze", "Unsqueeze")
 
 
 def quark_op_types(npu_cnn_ops: bool, extra: Iterable[str] = ()) -> "frozenset[str]":
@@ -99,38 +103,33 @@ def quark_op_types(npu_cnn_ops: bool, extra: Iterable[str] = ()) -> "frozenset[s
     return frozenset(types)
 
 
+def _skeleton(
+    model: onnx.ModelProto, nodes: Optional[Iterable[onnx.NodeProto]] = None
+) -> onnx.ModelProto:
+    """What the C++ order / marking passes read of ``model``: its nodes (or
+    ``nodes``), graph inputs and outputs and the *names* and types of its
+    initializers (their data stays here)."""
+    s = onnx.ModelProto()
+    s.ir_version = model.ir_version
+    s.opset_import.extend(model.opset_import)
+    g = s.graph
+    g.node.extend(model.graph.node if nodes is None else nodes)
+    g.input.extend(model.graph.input)
+    g.output.extend(model.graph.output)
+    for t in model.graph.initializer:
+        g.initializer.add(name=t.name, data_type=t.data_type)
+    return s
+
+
+def _order_info(model: onnx.ModelProto, qdq_names: bool = False) -> Dict[str, Any]:
+    return run_pass("quark_node_order", _skeleton(model), qdq_names=qdq_names).info
+
+
 def _order_indices(model: onnx.ModelProto) -> List[int]:
-    nodes = list(model.graph.node)
-    deps_count = [0] * len(nodes)
-    deps_to_nodes: Dict[str, List[int]] = {}
-    ordered: List[int] = []
-    for idx, node in enumerate(nodes):
-        deps_count[idx] = sum(1 for x in node.input if x)
-        if deps_count[idx] == 0:
-            ordered.append(idx)
-            continue
-        for name in node.input:
-            if name:
-                deps_to_nodes.setdefault(name, []).append(idx)
-    names = sorted(
-        {t.name for t in model.graph.initializer} | {i.name for i in model.graph.input}
-    )
-    for name in names:
-        for idx in deps_to_nodes.get(name, ()):
-            deps_count[idx] -= 1
-            if deps_count[idx] == 0:
-                ordered.append(idx)
-    start = 0
-    while start < len(ordered):
-        for out in nodes[ordered[start]].output:
-            for idx in deps_to_nodes.get(out, ()):
-                deps_count[idx] -= 1
-                if deps_count[idx] == 0:
-                    ordered.append(idx)
-        start += 1
-    if len(ordered) != len(nodes):
+    info = _order_info(model)
+    if not info["is_dag"]:
         raise ValueError("Graph is not a DAG")
-    return ordered
+    return list(info["order"])
 
 
 def quark_node_order(model: onnx.ModelProto) -> List[onnx.NodeProto]:
@@ -177,29 +176,7 @@ def _quark_names(model: onnx.ModelProto) -> Dict[str, str]:
     the tensor: ``<t>_scale`` / ``<t>_zero_point``, and ``<w>_quantized`` /
     ``<w>_scale`` / ``<w>_zero_point`` for a constant; an int32 bias's are
     ``<b>_quantized_scale`` / ``<b>_quantized_zero_point``)."""
-    inits = {t.name for t in model.graph.initializer}
-    rename: Dict[str, str] = {}
-
-    def tensor_of(name: str) -> str:
-        return name.split("/qdq")[0]
-
-    for n in model.graph.node:
-        if n.op_type not in ("QuantizeLinear", "DequantizeLinear") or len(n.input) < 3:
-            continue
-        data, scale, zp = n.input[0], n.input[1], n.input[2]
-        if data in inits:  # a constant: DQ of the stored integer codes
-            base = tensor_of(data)
-            int32 = data.endswith("/int32")
-            rename.setdefault(data, base + "_quantized")
-            rename.setdefault(scale, base + ("_quantized_scale" if int32 else "_scale"))
-            rename.setdefault(
-                zp, base + ("_quantized_zero_point" if int32 else "_zero_point")
-            )
-        elif n.op_type == "QuantizeLinear":
-            base = data[:-2] if data.endswith("/f") else data
-            rename.setdefault(scale, base + "_scale")
-            rename.setdefault(zp, base + "_zero_point")
-    return rename
+    return dict(_order_info(model, qdq_names=True)["rename"])
 
 
 def quark_qdq_sorted(model: onnx.ModelProto) -> onnx.ModelProto:
@@ -207,18 +184,10 @@ def quark_qdq_sorted(model: onnx.ModelProto) -> onnx.ModelProto:
     ``topological_sort`` gives the equivalent graph: the sort seeds on the
     alphabetical order of the initializer and input names, so it is run on a
     copy whose Q/DQ parameters carry Quark's names."""
-    tmp = onnx.ModelProto()
-    tmp.CopyFrom(model)
-    rename = _quark_names(tmp)
-    for t in tmp.graph.initializer:
-        t.name = rename.get(t.name, t.name)
-    for n in tmp.graph.node:
-        for k, x in enumerate(n.input):
-            n.input[k] = rename.get(x, x)
-    try:
-        order = _order_indices(tmp)
-    except ValueError:  # pragma: no cover - not a DAG
+    info = _order_info(model, qdq_names=True)
+    if not info["is_dag"]:  # pragma: no cover - not a DAG
         return model
+    order = info["order"]
     out = onnx.ModelProto()
     out.CopyFrom(model)
     nodes = [onnx.NodeProto() for _ in order]
@@ -227,13 +196,6 @@ def quark_qdq_sorted(model: onnx.ModelProto) -> onnx.ModelProto:
     del out.graph.node[:]
     out.graph.node.extend(nodes)
     return out
-
-
-def _hard_sigmoid_ok(node: onnx.NodeProto) -> bool:
-    attrs = {a.name: a.f for a in node.attribute}
-    alpha = "alpha" in attrs and abs(attrs["alpha"] - 1.0 / 6.0) <= 1e-6
-    beta = "beta" not in attrs or abs(attrs["beta"] - 0.5) <= 1e-6
-    return bool(alpha and beta)
 
 
 def opset_unquantized_ops(model: onnx.ModelProto) -> "frozenset[str]":
@@ -282,105 +244,26 @@ def skipped_nodes(
 
     Everything else marks its inputs and outputs. ``marked_out``, when given, is
     filled with the marked tensors in the order the nodes marked them."""
-    types = None if op_types is None else set(op_types)
-    excl = set(excluded)
-    unquantized = set(unquantized_ops)
-    inits = {t.name for t in model.graph.initializer}
-    nodes = list(order) if order is not None else quark_node_order(model)
-    constant_outputs = {
-        o for n in model.graph.node if n.op_type == "Constant" for o in n.output
-    }
-    direct = set(_DIRECT_OPS) | {"Resize", "MaxPool"}
-    if direct_pool:
-        direct.add("AveragePool")
-    marked: Set[str] = set()
-    skipped: Set[str] = set()
-
-    class _Marks(set):  # a set that also records the order tensors were added in
-        def update(self, *others: Iterable[str]) -> None:  # type: ignore[override]
-            for names in others:
-                for x in names:
-                    if x not in self:
-                        self.add(x)
-                        if marked_out is not None:
-                            marked_out.append(x)
-
-    marked = _Marks()
-
-    def key(n: onnx.NodeProto) -> str:
-        return n.name or (n.output[0] if n.output else "")
-
-    for n in nodes:
-        # (Quark's quantizers go by op type: the contrib ``Gelu`` its FuseGelu
-        # writes is visited like the ai.onnx one)
-        contrib_gelu = n.domain == "com.microsoft" and n.op_type == "Gelu"
-        if (n.domain not in ("", "ai.onnx") and not contrib_gelu) or n.op_type in (
-            "QuantizeLinear",
-            "DequantizeLinear",
-        ):
-            continue
-        if types is not None and n.op_type not in types:
-            continue
-        if n.name in excl or (n.output and n.output[0] in excl):
-            continue
-        if n.op_type in unquantized:
-            skipped.add(key(n))
-            continue
-        ins = [x for x in n.input if x]
-        outs = [x for x in n.output if x]
-        op = n.op_type
-        if op in ("Relu", "Clip"):
-            if not ins or ins[0] not in marked:
-                skipped.add(key(n))
-                continue
-            marked.update(ins[:1] + outs)
-        elif op in direct:
-            if force_no_input_check:
-                marked.update(ins[:1] + outs)
-            elif ins and ins[0] in marked:
-                marked.update(outs)
-            else:
-                skipped.add(key(n))
-        elif op == "Gather":
-            if (ins and ins[0] in inits) or force_no_input_check:
-                marked.update(ins[:1] + outs[:1])
-            elif ins and ins[0] in marked:
-                marked.update(outs[:1])
-            else:
-                skipped.add(key(n))
-        elif op == "Where":
-            if force_no_input_check:
-                marked.update(ins[1:3] + outs)
-            elif len(ins) > 2 and ins[1] in marked and ins[2] in marked:
-                marked.update(outs)
-            else:
-                skipped.add(key(n))
-        elif op == "LayerNormalization":
-            # (QDQLayerNorm: without ForceQuantizeNoInputCheck it touches nothing --
-            # scale and bias included -- unless its input is already marked)
-            if force_no_input_check or (ins and ins[0] in marked):
-                marked.update(ins + outs[:1])
-            else:
-                skipped.add(key(n))
-        elif op == "HardSigmoid" and npu_registry:
-            if _hard_sigmoid_ok(n):
-                marked.update(ins[:1] + outs[:1])
-            else:
-                skipped.add(key(n))
-        elif op == "Split":
-            marked.update(ins[:1] + outs)
-        elif op in ("Conv", "ConvTranspose", "Gemm"):
-            # A surviving Constant weight is quantized as an activation. Bias
-            # quantization still requires an initializer.
-            marked.update(
-                ins[:1]
-                + [x for x in ins[1:2] if x in inits or x in constant_outputs]
-                + [x for x in ins[2:3] if x in inits]
-                + outs
-            )
-        else:
-            marked.update(ins + outs)
-    return skipped
+    options: Dict[str, Any] = dict(
+        op_types=None if op_types is None else [str(x) for x in op_types],
+        excluded=[str(x) for x in excluded],
+        force_no_input_check=bool(force_no_input_check),
+        direct_pool=bool(direct_pool),
+        npu_registry=bool(npu_registry),
+        unquantized_ops=[str(x) for x in unquantized_ops],
+    )
+    if order is not None:
+        skeleton = _skeleton(model, order)
+        options["graph_order"] = True
+        options["constant_outputs"] = [
+            o for n in model.graph.node if n.op_type == "Constant" for o in n.output
+        ]
+    else:
+        skeleton = _skeleton(model)
+    info = run_pass("quark_skipped_nodes", skeleton, **options).info
+    if marked_out is not None:
+        marked_out.extend(info["marked"])
+    return set(info["skipped"])
 
 
 __all__: Any = [

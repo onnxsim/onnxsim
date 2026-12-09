@@ -24,43 +24,28 @@ other inputs need a range from ``input_ranges`` or an ``onnxsim.range.*`` annota
 
 Bounds are computed in float64, so they are exact for integer-valued operands below 2**53. For
 non-integer operands they carry float64 rounding error.
+
+The checks run in C++ (the ``certify_no_overflow`` pass of :func:`onnxsim.run_pass`,
+``onnxsim/ported_analysis_checks.cpp``); this module propagates the intervals with
+:mod:`onnxsim.interval` and hands them to the pass.
 """
 
 import dataclasses
-import math
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
-import numpy as np
 import onnx
-from onnx import numpy_helper
 
 from onnxsim import interval as _interval
 from onnxsim import ranges as _ranges
+from onnxsim.nan_check import _pack_intervals
+from onnxsim.passes import run_pass
 
-_FLOAT_TYPES = {
-    onnx.TensorProto.FLOAT,
-    onnx.TensorProto.FLOAT16,
-    onnx.TensorProto.DOUBLE,
-    onnx.TensorProto.BFLOAT16,
-}
 _NATIVE = {
     **_interval._INT_RANGE,
     onnx.TensorProto.INT64: (-(2**63), 2**63 - 1),
     onnx.TensorProto.UINT64: (0, 2**64 - 1),
 }
 _DEFAULT_INPUT = {**_NATIVE, onnx.TensorProto.BOOL: (0, 1)}
-_INTEGER_OPS = {"MatMulInteger", "ConvInteger", "QLinearMatMul", "QLinearConv"}
-_ACCUMULATORS = {"MatMul", "Gemm", "Conv"} | _INTEGER_OPS
-# (activation, activation zero point, weight, weight zero point, bias) input indices
-_OPERANDS = {
-    "MatMul": (0, None, 1, None, None),
-    "Gemm": (0, None, 1, None, 2),
-    "Conv": (0, None, 1, None, 2),
-    "MatMulInteger": (0, 2, 1, 3, None),
-    "ConvInteger": (0, 2, 1, 3, None),
-    "QLinearMatMul": (0, 2, 3, 5, None),
-    "QLinearConv": (0, 2, 3, 5, 8),
-}
 
 
 @dataclasses.dataclass(frozen=True)
@@ -96,10 +81,6 @@ class OverflowReport:
         return not self.violations and not self.unanalysed
 
 
-class _Skip(Exception):
-    pass
-
-
 def _window(bits: Optional[int], field_modulus: Optional[int]) -> Window:
     if (bits is None) == (field_modulus is None):
         raise ValueError("pass exactly one of bits or field_modulus")
@@ -114,13 +95,6 @@ def _window(bits: Optional[int], field_modulus: Optional[int]) -> Window:
     return Window(f"F_{p}", -half, half)
 
 
-def _required_bits(lo: int, hi: int) -> int:
-    def need(v: int) -> int:
-        return v.bit_length() + 1 if v >= 0 else (-v - 1).bit_length() + 1
-
-    return max(need(lo), need(hi))
-
-
 def _feeds(model: onnx.ModelProto, input_ranges: Optional[Dict]) -> Dict:
     feeds = dict(input_ranges or {})
     annotated = _ranges.get_ranges(model)
@@ -133,105 +107,6 @@ def _feeds(model: onnx.ModelProto, input_ranges: Optional[Dict]) -> Dict:
         if elem.get(n) in _DEFAULT_INPUT:
             feeds[n] = _DEFAULT_INPUT[elem[n]]
     return feeds
-
-
-def _hull(result: _interval.IntervalResult, name: str) -> Tuple[float, float]:
-    if name in result.ranged:
-        return result.ranged[name].hull
-    if name not in result.intervals:
-        raise _Skip(f"no interval for {name}")
-    lo, hi = result.intervals[name]
-    if np.size(lo) == 0:
-        return 0.0, 0.0
-    return float(np.min(lo)), float(np.max(hi))
-
-
-def _bounded(result: _interval.IntervalResult, name: str) -> Tuple[float, float]:
-    lo, hi = _hull(result, name)
-    if not (math.isfinite(lo) and math.isfinite(hi)):
-        raise _Skip(f"unbounded {name}")
-    return lo, hi
-
-
-def _shape(result: _interval.IntervalResult, name: str) -> Tuple[int, ...]:
-    if name in result.ranged or name not in result.intervals:
-        raise _Skip(f"dynamic or unknown shape of {name}")
-    return result.intervals[name][0].shape
-
-
-def _zero_point(node: onnx.NodeProto, idx: Optional[int], consts: Dict) -> float:
-    if idx is None or idx >= len(node.input) or not node.input[idx]:
-        return 0.0
-    name = node.input[idx]
-    if name not in consts:
-        raise _Skip(f"zero point {name} is not constant")
-    z = consts[name].astype(np.float64)
-    if not np.any(z):
-        return 0.0
-    if z.size != 1:
-        raise _Skip(f"per-channel zero point {name}")
-    return float(z.reshape(-1)[0])
-
-
-def _centered_mag(lo: float, hi: float, zp: float) -> float:
-    return max(abs(lo - zp), abs(hi - zp))
-
-
-def _accumulator_bound(
-    node: onnx.NodeProto, result: _interval.IntervalResult, consts: Dict
-) -> float:
-    x_i, zx_i, w_i, zw_i, b_i = _OPERANDS[node.op_type]
-    attrs = _interval._attrs(node)
-    is_gemm = node.op_type == "Gemm"
-    alpha = abs(float(attrs.get("alpha", 1.0))) if is_gemm else 1.0
-    zx = _zero_point(node, zx_i, consts)
-    zw = _zero_point(node, zw_i, consts)
-    mx = _centered_mag(*_bounded(result, node.input[x_i]), zx)
-    wname = node.input[w_i]
-    if wname in consts:
-        W = consts[wname].astype(np.float64) - zw
-        if is_gemm and attrs.get("transB", 0):
-            W = W.T
-        A = np.abs(W)
-        if is_gemm:
-            s = A.sum(axis=0).max(initial=0.0)
-        elif node.op_type in ("Conv", "ConvInteger", "QLinearConv"):
-            s = A.reshape(A.shape[0], -1).sum(axis=1).max(initial=0.0)
-        elif A.ndim == 1:
-            s = A.sum()
-        else:
-            s = A.sum(axis=-2).max(initial=0.0)
-        acc = alpha * s * mx
-    else:
-        mw = _centered_mag(*_bounded(result, wname), zw)
-        if node.op_type in ("Conv", "ConvInteger", "QLinearConv"):
-            depth = int(np.prod(_shape(result, wname)[1:]))
-        elif is_gemm:
-            a = _shape(result, node.input[x_i])
-            depth = a[0] if attrs.get("transA", 0) else a[1]
-        else:
-            depth = _shape(result, node.input[x_i])[-1]
-        acc = alpha * depth * mx * mw
-    if b_i is not None and b_i < len(node.input) and node.input[b_i]:
-        blo, bhi = _bounded(result, node.input[b_i])
-        beta = abs(float(attrs.get("beta", 1.0))) if is_gemm else 1.0
-        acc += beta * max(abs(blo), abs(bhi))
-    return acc
-
-
-def _finding(
-    node: str, tensor: str, kind: str, lo: float, hi: float, window: Window
-) -> OverflowFinding:
-    ilo, ihi = math.floor(lo), math.ceil(hi)
-    return OverflowFinding(
-        node,
-        tensor,
-        kind,
-        ilo,
-        ihi,
-        _required_bits(ilo, ihi),
-        window.lo <= ilo and ihi <= window.hi,
-    )
 
 
 def certify_no_overflow(
@@ -253,58 +128,28 @@ def certify_no_overflow(
     every checked value is bounded and inside the window.
     """
     window = _window(bits, field_modulus)
-    field = field_modulus is not None
     result = _interval.propagate(model, _feeds(model, input_ranges))
-    elem = _interval._elem_types(model)
-    consts = {t.name: numpy_helper.to_array(t) for t in model.graph.initializer}
-    report = OverflowReport(window.name, [], [])
-
-    def unanalysed(node_name: str, reason: str) -> None:
-        entry = f"{node_name}: {reason}"
-        if entry not in report.unanalysed:
-            report.unanalysed.append(entry)
-
-    def in_scope(name: str) -> bool:
-        return field or elem.get(name) not in _FLOAT_TYPES
-
-    for k, node in enumerate(model.graph.node):
-        name = node.name or f"{node.op_type}_{k}"
-        covered = node.op_type in ("MatMulInteger", "ConvInteger")
-        if node.op_type == "Cast" and node.input[0]:
-            to = int(_interval._attrs(node).get("to", 0))
-            if to in _NATIVE:
-                covered = True
-                src = node.input[0]
-                try:
-                    lo, hi = _bounded(result, src)
-                except _Skip as e:
-                    unanalysed(name, str(e))
-                else:
-                    native = Window(onnx.TensorProto.DataType.Name(to), *_NATIVE[to])
-                    report.findings.append(_finding(name, src, "cast", lo, hi, native))
-                    if in_scope(node.output[0]):
-                        report.findings.append(
-                            _finding(name, node.output[0], "tensor", lo, hi, window)
-                        )
-        if node.op_type in _ACCUMULATORS and node.output[0]:
-            if node.op_type in _INTEGER_OPS or in_scope(node.output[0]):
-                try:
-                    acc = _accumulator_bound(node, result, consts)
-                except _Skip as e:
-                    unanalysed(name, str(e))
-                else:
-                    report.findings.append(
-                        _finding(name, node.output[0], "accumulator", -acc, acc, window)
-                    )
-        if covered:
-            continue  # output is the accumulator, or bounded by the input hull above
-        for o in node.output:
-            if not o or not in_scope(o):
-                continue
-            try:
-                lo, hi = _bounded(result, o)
-            except _Skip as e:
-                unanalysed(name, str(e))
-                continue
-            report.findings.append(_finding(name, o, "tensor", lo, hi, window))
-    return report
+    options: Dict[str, Any] = (
+        {"bits": int(bits)}
+        if bits is not None
+        else {"field_modulus": str(int(field_modulus or 0))}
+    )
+    info = run_pass(
+        "certify_no_overflow", model, _pack_intervals(result, model), **options
+    ).info
+    return OverflowReport(
+        window.name,
+        [
+            OverflowFinding(
+                f["node"],
+                f["tensor"],
+                f["kind"],
+                int(f["lo"]),
+                int(f["hi"]),
+                int(f["required_bits"]),
+                bool(f["fits"]),
+            )
+            for f in info["findings"]
+        ],
+        list(info["unanalysed"]),
+    )
