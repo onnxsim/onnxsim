@@ -22,6 +22,7 @@
 #include <vector>
 
 #include "pass_registry.h"
+#include "raw_data_le.h"
 
 namespace onnxsim {
 
@@ -208,12 +209,19 @@ std::optional<ConstValue> ReadConst(const TensorProto& t) {
     }
     if (numel == 0) return out;
     const char* p = t.raw_data().data();
+    // (raw_data is little-endian on every host)
     if (kind == NumKind::kFloat) {
-      std::memcpy(&f, p, 4);
+      f = LoadLE<float>(p);
     } else if (kind == NumKind::kDouble) {
-      std::memcpy(&d, p, 8);
+      d = LoadLE<double>(p);
+    } else if (esz == 1) {
+      raw = LoadLE<uint8_t>(p);
+    } else if (esz == 2) {
+      raw = LoadLE<uint16_t>(p);
+    } else if (esz == 4) {
+      raw = LoadLE<uint32_t>(p);
     } else {
-      std::memcpy(&raw, p, esz);  // little-endian hosts
+      raw = LoadLE<uint64_t>(p);
     }
   } else {
     if (count != numel) return std::nullopt;
