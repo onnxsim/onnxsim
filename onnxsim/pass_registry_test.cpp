@@ -26,6 +26,7 @@
 #include "onnx/defs/parser.h"
 #include "onnxsim.h"
 #include "ported_passes.h"
+#include "raw_data_le.h"
 
 namespace {
 
@@ -275,9 +276,8 @@ void TestEqualizeLinearLayers() {
   auto get = [&](const std::string& name) {
     for (const auto& t : out.graph().initializer()) {
       if (t.name() != name) continue;
-      std::vector<float> v(4);
-      std::memcpy(v.data(), t.raw_data().data(), 16);
-      return v;
+      // raw_data is little-endian on every host (see raw_data_le.h).
+      return onnxsim::DecodeLE<float>(t.raw_data());
     }
     return std::vector<float>{};
   };
