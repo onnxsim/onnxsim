@@ -98,7 +98,9 @@ with no per-binding code. Options cross FFI boundaries as one JSON object
 
 - Existing entry points are registered in `pass_registry_builtin.cpp` (names and
   defaults mirror the Python bindings).
-- C++ ports of formerly Python-only transforms live in `ported_passes.{h,cpp}`; the Python
+- C++ ports of formerly Python-only transforms live in `ported_passes.{h,cpp}` and
+  `ported_<topic>.{h,cpp}` (each with a `Register<Topic>Passes()` called from
+  `RegisterBuiltinPasses()` and a `ported_<topic>_test`); the Python
   modules they came from now delegate to them.
 - Registration is lazy (`std::call_once`), not static initializers: a static library
   would drop unreferenced registration objects.
