@@ -49,6 +49,7 @@ sys.path.insert(0, HERE)
 sys.path.insert(0, os.path.join(HERE, ".."))  # zenpu
 
 STOP = (1, 16)  # <|plamo:bos|>, <|plamo:tag|>: the model ends a translation with either
+BOS = 1  # <|plamo:bos|>: a prompt starts with it (the model card's format); the checkpoint's tokenizer does not add it
 
 
 def prompt(text, target):
@@ -519,7 +520,7 @@ def generate(npu, ids, logits, max_new, spec, medusa=None):
 
 
 def run(checkpoint, out, text, target, max_new, turbo, check, spec=False, medusa=False):
-    ids = tokenizer_call(checkpoint, "encode", prompt(text, target))
+    ids = [BOS] + tokenizer_call(checkpoint, "encode", prompt(text, target))
     t = time.time()
     npu = Npu(out, turbo)
     print("loaded in %.1f s; prompt %d tokens" % (time.time() - t, len(ids)), flush=True)
