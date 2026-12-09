@@ -4076,14 +4076,18 @@ EMSCRIPTEN_BINDINGS(module) {
   function("onnxsim_apply_embedding_vocab_magnitude_pruning",
            &onnxsim_apply_embedding_vocab_magnitude_pruning);
 
+  // Generic pass registry (see onnxsim_run_pass above). Qualified: the
+  // unqualified function(...) calls in this block only resolve through ADL on
+  // an em::val signature, and onnxsim_list_passes returns std::string.
+  em::function("onnxsim_list_passes", &onnxsim_list_passes);
+  em::function("onnxsim_run_pass", &onnxsim_run_pass);
+
   // Calibration-driven passes (see their own doc comments above): each takes
   // calibration batches -- [{ name: { dtype, dims, data } }, ...] with raw
   // little-endian bytes -- runs probe sub-models through the module's
   // executor, and applies the rewrite. Like onnxsim_fold_constant, these may
   // return a Promise in the ORT-web build and the caller must await it when
   // it is one.
-  function("onnxsim_list_passes", &onnxsim_list_passes);
-  function("onnxsim_run_pass", &onnxsim_run_pass);
   function("onnxsim_apply_structured_wanda_pruning",
            &onnxsim_apply_structured_wanda_pruning);
   function("onnxsim_apply_attention_head_wanda_pruning",

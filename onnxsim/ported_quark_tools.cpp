@@ -25,6 +25,7 @@
 #include "onnx/shape_inference/implementation.h"
 #include "onnx/version_converter/convert.h"
 #include "pass_registry.h"
+#include "raw_data_le.h"
 #ifdef ONNXSIM_HAS_NON_CORE_FEATURES
 #include "onnxsim.h"
 #endif
@@ -290,38 +291,32 @@ std::vector<float> ToFloat32(const TensorProto& t) {
       const uint8_t* e = p + i * item;
       switch (type) {
         case TensorProto::FLOAT: {
-          float v;
-          std::memcpy(&v, e, 4);
+          const auto v = LoadLE<float>(e);
           out.push_back(v);
           break;
         }
         case TensorProto::INT32: {
-          int32_t v;
-          std::memcpy(&v, e, 4);
+          const auto v = LoadLE<int32_t>(e);
           out.push_back(static_cast<float>(v));
           break;
         }
         case TensorProto::UINT32: {
-          uint32_t v;
-          std::memcpy(&v, e, 4);
+          const auto v = LoadLE<uint32_t>(e);
           out.push_back(static_cast<float>(v));
           break;
         }
         case TensorProto::DOUBLE: {
-          double v;
-          std::memcpy(&v, e, 8);
+          const auto v = LoadLE<double>(e);
           out.push_back(static_cast<float>(v));
           break;
         }
         case TensorProto::INT64: {
-          int64_t v;
-          std::memcpy(&v, e, 8);
+          const auto v = LoadLE<int64_t>(e);
           out.push_back(static_cast<float>(v));
           break;
         }
         case TensorProto::UINT64: {
-          uint64_t v;
-          std::memcpy(&v, e, 8);
+          const auto v = LoadLE<uint64_t>(e);
           out.push_back(static_cast<float>(v));
           break;
         }
@@ -329,8 +324,7 @@ std::vector<float> ToFloat32(const TensorProto& t) {
         case TensorProto::BFLOAT16:
         case TensorProto::INT16:
         case TensorProto::UINT16: {
-          uint16_t v;
-          std::memcpy(&v, e, 2);
+          const auto v = LoadLE<uint16_t>(e);
           if (type == TensorProto::FLOAT16) {
             out.push_back(HalfToFloat(v));
           } else if (type == TensorProto::BFLOAT16) {
@@ -454,12 +448,9 @@ std::vector<float> ToFloat32(const TensorProto& t) {
 std::vector<double> ToDoubles(const TensorProto& t) {
   CheckReadable(t);
   const int64_t n = NumElements(Dims(t));
-  std::vector<double> out;
   if (t.has_raw_data()) {
     if (t.raw_data().size() != static_cast<size_t>(n) * 8) SizeMismatch(t);
-    out.resize(static_cast<size_t>(n));
-    if (n > 0) std::memcpy(out.data(), t.raw_data().data(), n * 8);
-    return out;
+    return DecodeLE<double>(t.raw_data());
   }
   if (t.double_data_size() != n) SizeMismatch(t);
   return {t.double_data().begin(), t.double_data().end()};
@@ -480,9 +471,7 @@ TensorProto FromRaw(const std::string& name, const std::vector<int64_t>& dims,
 TensorProto FromFloat32(const std::string& name,
                         const std::vector<int64_t>& dims,
                         const std::vector<float>& v) {
-  std::string raw(v.size() * 4, '\0');
-  if (!v.empty()) std::memcpy(&raw[0], v.data(), v.size() * 4);
-  return FromRaw(name, dims, TensorProto::FLOAT, std::move(raw));
+  return FromRaw(name, dims, TensorProto::FLOAT, EncodeLE<float>(v));
 }
 
 // ---------------------------------------------------------------------------
@@ -844,8 +833,7 @@ onnx::ModelProto ReplaceInfWeights(const onnx::ModelProto& model,
       for (float& v : arr) {
         if (std::isinf(v)) v = v > 0 ? pos : neg;
       }
-      raw.assign(arr.size() * 4, '\0');
-      if (!arr.empty()) std::memcpy(&raw[0], arr.data(), arr.size() * 4);
+      raw = EncodeLE<float>(arr);
     } else {
       std::vector<double> arr = ToDoubles(t);
       bool any_inf = false;
@@ -854,8 +842,7 @@ onnx::ModelProto ReplaceInfWeights(const onnx::ModelProto& model,
       for (double& v : arr) {
         if (std::isinf(v)) v = v > 0 ? max_value : -max_value;
       }
-      raw.assign(arr.size() * 8, '\0');
-      if (!arr.empty()) std::memcpy(&raw[0], arr.data(), arr.size() * 8);
+      raw = EncodeLE<double>(arr);
     }
     t = FromRaw(t.name(), dims, t.data_type(), std::move(raw));
   }

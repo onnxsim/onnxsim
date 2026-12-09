@@ -24,6 +24,7 @@
 
 #include "onnx/defs/parser.h"
 #include "pass_registry.h"
+#include "raw_data_le.h"
 
 namespace {
 
@@ -72,9 +73,8 @@ const onnx::TensorProto* Init(const onnx::ModelProto& m,
 }
 
 std::vector<float> RawFloats(const onnx::TensorProto& t) {
-  std::vector<float> v(t.raw_data().size() / 4);
-  if (!v.empty()) std::memcpy(v.data(), t.raw_data().data(), v.size() * 4);
-  return v;
+  // raw_data is little-endian on every host.
+  return onnxsim::DecodeLE<float>(t.raw_data());
 }
 
 bool Changed(const onnxsim::PassResult& r) {
