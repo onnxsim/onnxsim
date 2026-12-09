@@ -156,6 +156,7 @@ class Ours:
             self.layers.append(g)
             self.raw.append(raw)
             self.y.append(next(iter(g.outputs.values())).reshape(-1))
+        self.block_seen = None  # the block's causality as the masks hold it (lower triangle from the build)
         self.seq = None
         if chain:
             self.seq = zenpu.Sequence(dev)
@@ -179,21 +180,43 @@ class Ours:
         offs = self.kind[self.full(i)][2]
         return self.raw[i][offs[name]:offs[name] + count * np.dtype(dtype).itemsize].view(dtype)
 
-    def feed(self, tokens, logits_rows, keep=None):
+    tree = True  # feed() takes `parents`: the block's rows as a tree of drafts
+
+    def feed(self, tokens, logits_rows, keep=None, parents=None):
         """Up to `rows` tokens in one pass (the rest of the block padded with zeros); the logits after each of
-        `logits_rows`. `keep(logits)`: how many of the tokens stay (all by default). Every row's k and v go into its
-        slot, but only the kept rows' slots open: a dropped row's slot holds a position no later pass sees, and is
-        written again when its position comes (the window's ring has room for the block, KS.window_keys())."""
+        `logits_rows`. `keep(logits)`: how many of the tokens stay (all by default), or the rows that stay, in order (a
+        path from row 0 down the tree). Every row's k and v go into its slot, but only the kept rows' slots open: a
+        dropped row's slot holds a position no later pass sees, and is written again when its position comes (the
+        window's ring has room for the block, KS.window_keys()).
+
+        `parents` (row r's parent row, -1 for row 0; a chain by default): a tree of drafts. Row r sits at position
+        pos + its depth and sees only itself and its ancestors in the block; a kept path whose rows are not 0, 1, 2 ..
+        has their k and v copied into the slots of its positions after the pass."""
         S, n, pos = self.S, len(tokens), self.pos
         if not 0 < n <= S:
             raise ValueError("%d tokens: a pass holds %d" % (n, S))
+        par = list(parents) if parents is not None else list(range(-1, n - 1))
+        par += list(range(n - 1, S - 1))  # padded rows: after the last real one, as before
+        depth, seen = [0] * S, np.zeros((S, S), bool)
+        for r in range(S):
+            if r and not 0 <= par[r] < r:
+                raise ValueError("row %d's parent %d is not an earlier row" % (r, par[r]))
+            depth[r] = depth[par[r]] + 1 if r else 0
+            seen[r] = seen[par[r]] if r else seen[r]
+            seen[r, r] = True
+        if self.block_seen is None or not np.array_equal(seen, self.block_seen):  # the block's causality changed
+            for i in range(len(self.layers)):
+                chunk = self.kind[self.full(i)][0].chunk
+                blk = self.part(i, "mask", A.G * S * chunk, np.float16).reshape(A.G, S, chunk)
+                blk[:, :, :S] = np.where(seen, 0, KS.FP16_MASK).astype(np.float16)
+            self.block_seen = seen
         state = {}
         for full, (_, sl, _) in self.kind.items():  # a full-attention layer refuses positions past its slots
-            state[full] = (sl.slots(pos, n), sl.bias(pos), sl.row_mask(pos))
+            state[full] = (sl.slots(pos, n), sl.bias(pos), sl.row_mask(pos, depth))
         x = np.zeros((S, H), np.float16)
         x[:n] = np.asarray(self.embed[np.asarray(tokens)], np.float32)
         tables = {}
-        at = np.arange(pos, pos + S, dtype=np.float64)[:, None]
+        at = (pos + np.asarray(depth, np.float64))[:, None]
         for full, (inv, conc) in self.rope.items():
             ang = np.concatenate([at * inv, at * inv], -1)
             tables[full] = ((np.cos(ang) * conc).astype(np.float16), (np.sin(ang) * conc).astype(np.float16))
@@ -236,10 +259,29 @@ class Ours:
         else:
             logits = P.head_logits(self.head, self.head_rows, x.astype(np.float32), logits_rows)
         m = keep(logits) if keep else n
+        if not isinstance(m, int):  # the kept rows: move any off their positions' slots
+            path, m = list(m), len(m)
+            if path != list(range(m)):
+                self.move_rows(path, n)
         for sl in {id(sl): sl for _, sl, _ in self.kind.values()}.values():
             sl.write(pos, m)
         self.pos += m
         return logits
+
+    def move_rows(self, path, n):
+        """After a pass whose kept rows `path` (row path[j] at position pos + j) are not rows 0, 1, ..: copy their k and v
+        from the pass's outputs into the slots of positions pos .. pos + len(path) - 1."""
+        S, pos = self.S, self.pos
+        for i in range(len(self.layers)):
+            full = self.full(i)
+            keys, sl, _ = self.kind[full]
+            slots = sl.slots(pos, len(path))
+            y = self.y[i]
+            k = y[S * H:S * H + NKV * S * HD].reshape(NKV, S, HD)[:, path]
+            v = y[S * H + NKV * S * HD:S * H + 2 * NKV * S * HD].reshape(NKV, S, HD)[:, path]
+            self.part(i, "kc", NKV * keys.Cn * HD, np.float16).reshape(NKV, keys.Cn, HD)[:, slots] = k
+            vtc = self.part(i, "vtc", NKV * HD * keys.Cn, np.float16).reshape(NKV, HD * keys.Cn)
+            vtc[:, keys.v_offsets(slots)] = v.transpose(0, 2, 1)
 
 
 def main():
@@ -260,6 +302,8 @@ def main():
     ap.add_argument("--chunk", type=int, default=CHUNK, help="build: keys a chunk of the full-attention layers")
     ap.add_argument("--text-file", help="run: the text to translate, from a file")
     ap.add_argument("--spec", action="store_true", help="run: prompt-lookup speculative decoding (greedy's output)")
+    ap.add_argument("--medusa", action="store_true", help="run: drafts from the head's draft heads (medusa_head.py)")
+    ap.add_argument("--no-tree", action="store_true", help="run: draft chains only (no tree of the heads' top-2)")
     a = ap.parse_args()
     if a.what == "build":
         build(a.checkpoint, a.out, a.rows, a.int4, a.context, a.chunk)
@@ -267,7 +311,9 @@ def main():
     if a.text_file:
         a.text = open(a.text_file, encoding="utf-8").read().strip()
     P.Npu = lambda out, turbo: Ours(out, a.head_dir, a.checkpoint, turbo, not a.no_chain)  # plamo3_npu.run() on our programs
-    P.run(a.checkpoint, a.out, a.text, a.target, a.max_new, a.turbo, a.check, a.spec)
+    P.MEDUSA = a.medusa
+    Ours.tree = not a.no_tree
+    P.run(a.checkpoint, a.out, a.text, a.target, a.max_new, a.turbo, a.check, a.spec, a.medusa)
 
 
 layouts = C.load_layouts(os.environ["NPU_COMPILER_SRC"])

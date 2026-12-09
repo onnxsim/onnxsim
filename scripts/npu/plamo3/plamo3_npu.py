@@ -16,10 +16,17 @@ token for token, in fewer passes. Only the kept rows' cache slots open; a reject
 until its position comes again. `head OUT --rows R` compiles the LM head for R rows a run (head_rR.blob, used by run
 when present), so a pass's R rows of logits cost one head run.
 
+--medusa takes a pass's drafts from draft heads in the LM head's graph (medusa_head.py, trained by medusa_train.py): each
+pass's head run also guesses the 3 tokens after the next one, from the last kept row, for about 0.2 ms. On our layer
+programs (../dpu-probes/plamo_decode.py) the 3 draft rows are a tree: the first head's best guess, the second head's
+after it, and the first head's second best beside them. With --spec as well, a prompt-lookup match of at least 2
+tokens (PLAMO_LOOKUP_MIN) drafts instead.
+
   python plamo3_npu.py export CHECKPOINT OUT [--cache-len 255] [--rows 16] [--int4 QDIR]
   python plamo3_npu.py compile OUT [--turbo]
   python plamo3_npu.py head OUT [--rows 4] [--turbo]
   python plamo3_npu.py run CHECKPOINT OUT --text "..." [--target en] [--max-new 64] [--turbo] [--check] [--spec]
+      [--medusa]
 
 --check runs the float32 numpy reference (plamo3_reference.py) once over the prompt and the generated tokens, and reports
 whether the reference's greedy choice after every prefix is the token the NPU picked, and the last-logit error. Weights
@@ -30,6 +37,7 @@ Tokenizing needs the checkpoint's tokenization_plamo.py (numba, transformers); T
 import argparse
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -213,13 +221,52 @@ def compile_head(out, rows, turbo=False):
     print("head for %d rows compiled in %.0f s" % (rows, time.time() - t), flush=True)
 
 
+LOOKUP_MIN = int(os.environ.get("PLAMO_LOOKUP_MIN", "2"))  # --spec with --medusa: the shortest match that drafts
+MEDUSA = False  # run --medusa: load_head() takes the head with draft heads (medusa_head.py)
+
+
 def load_head(dev, out):
-    """(graph, rows a run): head_rR.blob with the most rows in `out`, else head.blob (one row)."""
+    """(graph, rows a run): head_rR.blob with the most rows in `out`, else head.blob (one row). With MEDUSA, the
+    head_med_kK_rR.blob of medusa_head.py, whose graph gets `med_k` = K (0 for the others)."""
     import glob
+    if MEDUSA:
+        found = sorted(glob.glob(os.path.join(out, "head_med_k*_r*.blob")))
+        if not found:
+            raise FileNotFoundError("no head_med_k*_r*.blob in %s (medusa_head.py build)" % out)
+        k, rows = (int(v) for v in re.match(r"head_med_k(\d+)_r(\d+)\.blob", os.path.basename(found[-1])).groups())
+        with open(found[-1], "rb") as f:
+            g = dev.graph(f.read())
+        g.med_k = k
+        return g, rows
     best = max(((int(os.path.basename(p)[6:-5]), p) for p in glob.glob(os.path.join(out, "head_r*.blob"))), default=None)
     rows, path = best or (1, os.path.join(out, "head.blob"))
     with open(path, "rb") as f:
-        return dev.graph(f.read()), rows
+        g = dev.graph(f.read())
+    g.med_k = 0
+    return g, rows
+
+
+def med_drafts(head, head_rows, row, top=1):
+    """The draft heads' guesses after `row` of the last head run (the K tokens after the one row's logits pick): with
+    top 1 a list of K tokens, else K lists of each head's `top` best, best first."""
+    k = getattr(head, "med_k", 0)
+    if not k:
+        return []
+    y = head.view("logits", (head_rows * (k + 1), -1))
+    rows = [y[head_rows * (j + 1) + row] for j in range(k)]
+    if top == 1:
+        return [int(np.argmax(r)) for r in rows]
+    return [[int(t) for t in sorted(np.argpartition(r, -top)[-top:], key=lambda t: -r[t])] for r in rows]
+
+
+def med_tree(guesses, room):
+    """A draft tree from the draft heads' top-2 guesses (K lists, best first) in `room` rows after the pass's first:
+    (tokens, parents) of the drafts, rows numbered from 1. With 3 rows: the first head's best, the second head's best
+    after it, and the first head's second best beside them; else the chain of the heads' best guesses."""
+    if room >= 3 and len(guesses) >= 2:
+        return [guesses[0][0], guesses[1][0], guesses[0][1]], [0, 1, 0]
+    chain = [g[0] for g in guesses][:room]
+    return chain, list(range(len(chain)))
 
 
 def head_start(head, head_rows, hidden, rows):
@@ -238,7 +285,7 @@ def head_start(head, head_rows, hidden, rows):
 
 def head_finish(head, head_rows, rows, thread):
     thread.join()
-    y = head.view("logits", (head_rows, -1))
+    y = head.view("logits", (head_rows * (getattr(head, "med_k", 0) + 1), -1))  # draft heads' rows after
     return [y[j].copy() for j in range(len(rows))]
 
 
@@ -252,15 +299,15 @@ def head_logits(head, head_rows, hidden, rows):
         x[...] = 0
         x[:len(group)] = hidden[group]
         head.run()
-        y = head.view("logits", (head_rows, -1))
+        y = head.view("logits", (head_rows * (getattr(head, "med_k", 0) + 1), -1))  # draft heads' rows after
         logits += [y[j].copy() for j in range(len(group))]
     return logits
 
 
-def draft_tokens(seq, k, nmax=4):
+def draft_tokens(seq, k, nmax=4, nmin=1):
     """Prompt lookup: up to k tokens that followed the latest earlier occurrence of seq's longest suffix (nmax tokens
-    down to 1); [] when none recurs."""
-    for n in range(min(nmax, len(seq) - 1), 0, -1):
+    down to nmin); [] when none recurs."""
+    for n in range(min(nmax, len(seq) - 1), nmin - 1, -1):
         suffix = seq[-n:]
         for s in range(len(seq) - n - 1, -1, -1):
             if seq[s:s + n] == suffix:
@@ -340,6 +387,21 @@ def reference_logits(checkpoint, ids, first=0, window=True):
     return h @ model.w("lm_head.weight").T
 
 
+def accept_tree(tokens, parents, logits):
+    """(path, new): of a pass that fed the next token and draft rows `tokens` (row r + 1 holds tokens[r], after row
+    parents[r]), the rows that stay (from row 0 down the tree while a row's greedy choice is a child's token) and the
+    tokens that come out (those children's and the choice after the last)."""
+    g = [int(np.argmax(lg)) for lg in logits]
+    path, new = [0], []
+    while True:
+        cur = path[-1]
+        nxt = next((r + 1 for r, (t, p) in enumerate(zip(tokens, parents)) if p == cur and t == g[cur]), None)
+        new.append(g[cur])
+        if nxt is None:
+            return path, new
+        path.append(nxt)
+
+
 def accept(drafts, logits):
     """(kept, new): of a pass that fed the next token and `drafts`, how many tokens stay (the next token and the drafts
     the greedy choices confirm) and the tokens that come out (those drafts and the choice after them)."""
@@ -350,27 +412,40 @@ def accept(drafts, logits):
     return k + 1, drafts[:k] + [g[k]]
 
 
-def generate(npu, ids, logits, max_new, spec):
+def generate(npu, ids, logits, max_new, spec, medusa=None):
     """Greedy decoding after the prompt `ids` (already fed; `logits` its last row's): (tokens, pass times, the logits
     each token was chosen from, drafts fed, drafts kept). With `spec`, prompt-lookup drafts fill a pass's other rows, as
     many as one head run gives logits for (npu.head_rows: with a one-row head, every draft would cost a head run)."""
     R = min(npu.meta["rows"], getattr(npu, "head_rows", npu.meta["rows"]))
+    tree = getattr(npu, "tree", False)  # feed() takes a tree of drafts (plamo_decode.Ours); else chains only
     out_ids, times, all_logits, drafted, kept = [int(np.argmax(logits))], [], [logits], 0, 0
     while out_ids[-1] not in STOP and len(out_ids) < max_new:
-        drafts = draft_tokens(ids + out_ids, min(R - 1, max_new - len(out_ids) - 1)) if spec else []
+        room = min(R - 1, max_new - len(out_ids) - 1)
+        # beside the draft heads, a lookup draft only after a match of LOOKUP_MIN tokens (shorter ones guess worse)
+        drafts = draft_tokens(ids + out_ids, room, nmin=LOOKUP_MIN if medusa else 1) if spec else []
+        parents = list(range(len(drafts)))
+        if not drafts and medusa:  # the draft heads' guesses after the token just chosen
+            drafts, parents = med_tree(medusa, room) if tree else ([g[0] for g in medusa][:room], None)
+            parents = parents if parents is not None else list(range(len(drafts)))
         got = {}
 
         def keep(lg):
-            got["n"], got["new"] = accept(drafts, lg)
-            return got["n"]
+            got["path"], got["new"] = accept_tree(drafts, parents, lg)
+            got["n"] = len(got["path"])
+            return got["path"] if tree else got["n"]
 
         t = time.perf_counter()
-        logits = npu.feed([out_ids[-1]] + drafts, range(len(drafts) + 1), keep)
+        if tree:
+            logits = npu.feed([out_ids[-1]] + drafts, range(len(drafts) + 1), keep, [-1] + parents)
+        else:
+            logits = npu.feed([out_ids[-1]] + drafts, range(len(drafts) + 1), keep)
         times.append(time.perf_counter() - t)
         new = got["new"]
+        if medusa is not None:
+            medusa = med_drafts(npu.head, npu.head_rows, got["path"][-1], 2)
         for j, tok in enumerate(new):  # stop at the first end token (drafts past it are dropped)
             out_ids.append(tok)
-            all_logits.append(logits[j])
+            all_logits.append(logits[got["path"][j]])  # the row whose choice it is
             if tok in STOP:
                 break
         drafted += len(drafts)
@@ -378,7 +453,7 @@ def generate(npu, ids, logits, max_new, spec):
     return out_ids, times, all_logits, drafted, kept
 
 
-def run(checkpoint, out, text, target, max_new, turbo, check, spec=False):
+def run(checkpoint, out, text, target, max_new, turbo, check, spec=False, medusa=False):
     ids = tokenizer_call(checkpoint, "encode", prompt(text, target))
     t = time.time()
     npu = Npu(out, turbo)
@@ -389,7 +464,8 @@ def run(checkpoint, out, text, target, max_new, turbo, check, spec=False):
         block = ids[at:at + R]
         logits = npu.feed(block, [len(block) - 1])[0]
     prefill = time.perf_counter() - t
-    out_ids, times, all_logits, drafted, kept = generate(npu, ids, logits, max_new, spec)
+    first = med_drafts(npu.head, npu.head_rows, 0, 2) if medusa else None  # the prompt's last row went in as head row 0
+    out_ids, times, all_logits, drafted, kept = generate(npu, ids, logits, max_new, spec, first)
     print("translation:", tokenizer_call(checkpoint, "decode", [t for t in out_ids if t not in STOP]), flush=True)
     passes = -(-len(ids) // R) + len(times)
     gen = len(out_ids) - 1  # the first token comes from the prompt's last pass
@@ -397,7 +473,7 @@ def run(checkpoint, out, text, target, max_new, turbo, check, spec=False):
           "launches %.0f ms per pass (mean over all %d passes), the rest host and LM head" % (
               len(ids), prefill, len(out_ids), len(times), 1e3 * sum(times) / max(gen, 1),
               1e3 * np.median(times) if times else 0, 1e3 * npu.layer_s.sum() / passes, passes), flush=True)
-    if spec:
+    if spec or medusa:
         print("speculative: %.2f tokens a pass, drafts kept %d of %d" % (gen / max(len(times), 1), kept, drafted), flush=True)
     del npu  # the reference needs the memory
     if check:
@@ -432,6 +508,7 @@ def main():
     r.add_argument("--turbo", action="store_true")
     r.add_argument("--check", action="store_true")
     r.add_argument("--spec", action="store_true", help="prompt-lookup speculative decoding (greedy's output)")
+    r.add_argument("--medusa", action="store_true", help="drafts from the head's draft heads (medusa_head.py)")
     hd = sub.add_parser("head")
     hd.add_argument("out")
     hd.add_argument("--rows", type=int, default=4)
@@ -444,7 +521,9 @@ def main():
     elif a.cmd == "head":
         compile_head(a.out, a.rows, a.turbo)
     else:
-        run(a.checkpoint, a.out, a.text, a.target, a.max_new, a.turbo, a.check, a.spec)
+        global MEDUSA
+        MEDUSA = a.medusa
+        run(a.checkpoint, a.out, a.text, a.target, a.max_new, a.turbo, a.check, a.spec, a.medusa)
 
 
 if __name__ == "__main__":
