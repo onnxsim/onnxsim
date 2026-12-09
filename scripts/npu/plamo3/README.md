@@ -101,6 +101,48 @@ goes over every axis (and `Split` without sizes needs `num_outputs`). The first 
 exactly right; OpenVINO's CPU gave the same wrong answer, which pointed at the graph. `to_opset21()` now converts both ops
 (and `ov_ir.py` reads ReduceMean's axes from either place).
 
+## Several texts at once (`../dpu-probes/plamo_batch.py`)
+
+A pass costs about the same whatever its rows hold, and decoding one text fills one row. `plamo_batch.py` fills the
+rest with other texts: every row has its own sequence, position and cache slot, and the mask gives each row the slots
+its own sequence wrote plus the earlier rows of that sequence in the block. Generating sequences get one row each;
+sequences still reading their prompt fill the rows left over. The prompt template's first tokens are fed once, and
+every sequence sees them. Each text's tokens are the ones it gets alone. The logits differ only by fp16 summation
+order: keys sit in other slots, and the same keys in reversed slot order move a logit by up to 0.11.
+
+It runs on either kind of build: our programs (`plamo_decode.py build`, 4 rows a pass, 1020 shared slots) or an
+export of this script with its head compiled for as many rows (`Npu.feed_rows`: the mask is a full input there):
+
+```sh
+python plamo3_npu.py export CHECKPOINT OUT --rows 32 --cache-len 1024 --int4 QDIR && python plamo3_npu.py compile OUT \
+  && python plamo3_npu.py head OUT --rows 32
+TOKENIZER_PYTHON=... python ../dpu-probes/plamo_batch.py CHECKPOINT OUT - --text-file F --active 32 [--sentences]
+```
+
+F has one text a line; `--sentences` translates each line's sentences apart and joins them again. A sequence is
+admitted when its prompt, plus as many generated tokens, fits the free slots; if a pass finds too few slots, the last
+sequence admitted starts over later.
+
+32 Japanese sentences into English (863 prompt and 492 generated tokens; int4 GPTQ layers and head; best of two
+runs; every batched run gives every text the tokens it gets alone):
+
+| build | rows a pass | texts at a time | passes | seconds | generated tokens/s | ms a pass |
+|---|---|---|---|---|---|---|
+| ours (`c-i4w`, the fastest single text) | 4 | 1 | 633 | 24.7 | 19.9 | 39.1 |
+| ours | 4 | 4 | 290 | 11.7 | 42.0 | 40.4 |
+| compiler's, 1024 slots | 16 | 16 | 84 | 5.6 | 87.4 | 67.0 |
+| compiler's, 1024 slots | 32 | 32 | 49 | 3.9 | 126.4 | 79.5 |
+| compiler's, 1024 slots | 64 | 64 | 38 | 4.8 | 103.0 | 126 |
+
+One compiler-made int4 layer (layer 0, median launch time) costs 2.6 ms at 16 rows with 255 slots, 3.1 ms with 1024
+slots and 4.2 ms with 2048. With 1024 slots it is 3.1 ms at 16 rows, 3.4 ms at 32 and 5.1 ms at 64. Our programs
+cannot take more rows: at 8 rows, gate|up (320 KB) has no room left on chip.
+
+The same 32 sentences as an 8-paragraph document: one paragraph at a time on our programs (`plamo_decode.py run`,
+444 generated tokens) takes 23.6 s. Sentence by sentence, 32 at a time on the 32-row build, it takes 3.9 s, six times
+faster, and the English is as good. In the one paragraph-mode slip, a photo "he took" (the source has no "he"), the
+sentence mode has "you've taken".
+
 ## What our own generator would need
 
 Linear layers here are decode-time matrix-vector products. The MLP blocks of `../dpu-probes/mlp_block.py` cover the matmul
