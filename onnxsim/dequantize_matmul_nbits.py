@@ -34,9 +34,14 @@ import numpy as np
 import onnx
 from onnx import TensorProto, helper, numpy_helper
 
+from onnxsim._onnx_compat import INT4, UINT4
+
 __all__ = ["fuse_dequantize_matmul_nbits", "pack_matmul_nbits", "unpack_matmul_nbits"]
 
-_INT4_TYPES = (TensorProto.INT4, TensorProto.UINT4)
+_INT4_TYPES = (
+    INT4,
+    UINT4,
+)  # onnxsim._onnx_compat's: an older onnx has no TensorProto.INT4
 _FLOAT_TYPES = (TensorProto.FLOAT, TensorProto.FLOAT16, TensorProto.BFLOAT16)
 
 
@@ -147,7 +152,7 @@ def fuse_dequantize_matmul_nbits(model: onnx.ModelProto) -> onnx.ModelProto:
         nb = -(-k // block)
         if sv.shape != (nb, n) or zv.shape != (nb, n):
             return None
-        if w.data_type == TensorProto.INT4:
+        if w.data_type == INT4:
             wv, zv = wv + 8, zv + 8
         return wv, zv, sv, block, t.input[0], (t.output[0], transposed)
 
@@ -223,12 +228,12 @@ def fuse_dequantize_matmul_nbits(model: onnx.ModelProto) -> onnx.ModelProto:
     if len(keep) != len(g.initializer):
         del g.initializer[:]
         g.initializer.extend(keep)
-    names = (
+    defined = (
         {t.name for t in g.initializer}
         | {o for n in g.node for o in n.output}
         | {i.name for i in g.input}
     )
-    vi = [v for v in g.value_info if v.name in names]
+    vi = [v for v in g.value_info if v.name in defined]
     del g.value_info[:]
     g.value_info.extend(vi)
     if not any(o.domain == "com.microsoft" for o in model.opset_import):
