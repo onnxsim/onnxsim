@@ -52,53 +52,19 @@ HQQ model's own emitted format untouched unless you explicitly call it,
 and is meant to be applied once, right before deployment, to any onnxsim
 INT4-quantized model that will be run under ONNX Runtime's default
 optimization settings.
+
+The rewrite itself runs in C++ (``onnxsim/ported_quark_misc.cpp``, registry
+pass ``workaround_ort_matmul_nbits_axis0_bug``), so it is reachable from every
+binding.
 """
 
 from __future__ import annotations
 
 from typing import Union
 
-import numpy as np
 import onnx
-import onnx.helper
-import onnx.numpy_helper
 
-from onnxsim.bias_correction import _all_names, _unique_name
-
-
-def _match_plain_weight_dequantize_linear(node: onnx.NodeProto):
-    """Returns the weight input's own name for a MatMul, or a Gemm with
-    ``transA=0``, ``alpha=1``, ``beta=1`` (if it has a bias) and
-    ``transB=0`` -- the "plain" (not already ``transB=1``-transposed)
-    layout that :func:`onnxsim.quantize_weight_only_int4` and friends
-    quantize with ``axis=0``. Returns ``None`` for anything else,
-    including an explicitly ``transB=1`` Gemm (that path uses ``axis=1``
-    already and isn't affected by the bug this module works around).
-    """
-    attrs = {a.name: a for a in node.attribute}
-    if node.op_type == "MatMul":
-        if len(node.input) != 2:
-            return None
-        return node.input[1]
-    if node.op_type == "Gemm":
-        num_inputs = len(node.input)
-        if num_inputs not in (2, 3):
-            return None
-        trans_a = attrs.get("transA")
-        if trans_a is not None and trans_a.i != 0:
-            return None
-        alpha = attrs.get("alpha")
-        if alpha is not None and alpha.f != 1.0:
-            return None
-        if num_inputs == 3:
-            beta = attrs.get("beta")
-            if beta is not None and beta.f != 1.0:
-                return None
-        trans_b = attrs.get("transB")
-        if trans_b is not None and trans_b.i:
-            return None  # already axis=1; not affected
-        return node.input[1]
-    return None
+from onnxsim.passes import run_model_pass
 
 
 def workaround_ort_matmul_nbits_axis0_bug(
@@ -128,67 +94,4 @@ def workaround_ort_matmul_nbits_axis0_bug(
     """
     if isinstance(model, str):
         model = onnx.load(model, load_external_data=False)
-
-    out = onnx.ModelProto()
-    out.CopyFrom(model)
-    graph = out.graph
-    initializer_map = {t.name: t for t in graph.initializer}
-    taken_names = _all_names(graph)
-    dq_by_output = {
-        n.output[0]: n for n in graph.node if n.op_type == "DequantizeLinear"
-    }
-
-    for node in list(graph.node):
-        w_name = _match_plain_weight_dequantize_linear(node)
-        if w_name is None:
-            continue
-        dq = dq_by_output.get(w_name)
-        if dq is None or len(dq.input) not in (2, 3):
-            continue
-        axis = next((a.i for a in dq.attribute if a.name == "axis"), None)
-        block_size = next((a.i for a in dq.attribute if a.name == "block_size"), None)
-        if axis != 0 or not block_size:
-            continue
-
-        transposed_inputs = []
-        for inp_name in dq.input:
-            t = initializer_map.get(inp_name)
-            if t is None:
-                break
-            arr = onnx.numpy_helper.to_array(t)
-            if arr.ndim != 2:
-                break
-            new_name = _unique_name(f"{inp_name}_axis1", taken_names)
-            graph.initializer.append(
-                onnx.numpy_helper.from_array(np.ascontiguousarray(arr.T), name=new_name)
-            )
-            transposed_inputs.append(new_name)
-        if len(transposed_inputs) != len(dq.input):
-            continue  # a required initializer was missing or not 2-D; skip
-
-        dq_out_nk = _unique_name(f"{w_name}_axis1_dq", taken_names)
-        new_dq = onnx.helper.make_node(
-            "DequantizeLinear",
-            transposed_inputs,
-            [dq_out_nk],
-            name=_unique_name(f"{w_name}_axis1_dq_node", taken_names),
-            axis=1,
-            block_size=block_size,
-        )
-        transposed_out = _unique_name(f"{w_name}_axis1_transposed", taken_names)
-        transpose_node = onnx.helper.make_node(
-            "Transpose",
-            [dq_out_nk],
-            [transposed_out],
-            name=_unique_name(f"{w_name}_axis1_transpose_node", taken_names),
-            perm=[1, 0],
-        )
-
-        node_idx = next(i for i, n in enumerate(graph.node) if n is node)
-        graph.node.insert(node_idx, new_dq)
-        graph.node.insert(node_idx + 1, transpose_node)
-        for i, inp in enumerate(node.input):
-            if inp == w_name:
-                node.input[i] = transposed_out
-
-    return out
+    return run_model_pass("workaround_ort_matmul_nbits_axis0_bug", model)[0]

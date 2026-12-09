@@ -1945,3 +1945,272 @@ mod tests {
         assert!(matches!(&err, Error::Simplify(m) if m.contains("panicked")));
     }
 }
+
+// ---------------------------------------------------------------------------
+// Generic passes
+//
+// Every model transform and analysis the C++ core registers (quantization,
+// pruning, legalization, ... -- see onnxsim/pass_registry.h) is reachable here
+// by name, so a feature added to the C++ core needs no new Rust code.
+
+/// Parse a model written in ONNX's textual IR syntax (the format of
+/// `onnx.parser.parse_model`) into serialized `ModelProto` bytes.
+///
+/// ```no_run
+/// # fn main() -> Result<(), Box<dyn std::error::Error + 'static>> {
+/// let model = onnxsim::parse_model_text(
+///     r#"<ir_version: 8, opset_import: ["" : 17]>
+///        g (float[2] x) => (float[2] y) { y = Relu(x) }"#,
+/// )?;
+/// # let _ = model;
+/// # Ok(())
+/// # }
+/// ```
+pub fn parse_model_text(text: &str) -> Result<Vec<u8>, Error> {
+    let c_text = CString::new(text)
+        .map_err(|_| Error::InvalidArgument("model text contains a NUL byte".to_string()))?;
+    let mut out_data: *mut c_void = ptr::null_mut();
+    let mut out_size: usize = 0;
+    let mut out_error: *mut c_char = ptr::null_mut();
+    let status = unsafe {
+        onnxsim_sys::onnxsim_parse_model_text(
+            c_text.as_ptr(),
+            &mut out_data,
+            &mut out_size,
+            &mut out_error,
+        )
+    };
+    if status == onnxsim_sys::ONNXSIM_OK {
+        let bytes = unsafe { std::slice::from_raw_parts(out_data as *const u8, out_size) }.to_vec();
+        unsafe { onnxsim_sys::onnxsim_free_buffer(out_data) };
+        Ok(bytes)
+    } else {
+        Err(take_error(out_error))
+    }
+}
+
+/// One calibration sample: the model's graph inputs, by name.
+pub type CalibrationBatch = Vec<(String, Tensor)>;
+
+/// What [`run_pass`] and friends return.
+#[derive(Debug, Clone)]
+pub struct PassOutput {
+    /// The resulting serialized `ModelProto`; `None` for analysis-only passes.
+    pub model: Option<Vec<u8>>,
+    /// Extra structured output as a JSON object, e.g. `{"changed":true}` or
+    /// `{"names":[...]}` for the `list_*` analyses. Always valid JSON.
+    pub info_json: String,
+}
+
+/// The catalogue of available passes as a JSON array: each element has
+/// `name`, `description`, `category`, `model_inputs`, `needs_calibration`,
+/// `needs_executor`, `returns_model` and an `options` schema (`name`, `type`,
+/// `required`, `default`, `doc`).
+pub fn list_passes() -> String {
+    let raw = unsafe { onnxsim_sys::onnxsim_list_passes() };
+    if raw.is_null() {
+        return "[]".to_string();
+    }
+    let text = unsafe { CStr::from_ptr(raw) }
+        .to_string_lossy()
+        .into_owned();
+    unsafe { onnxsim_sys::onnxsim_free_string(raw) };
+    text
+}
+
+/// Run the pass `name` on `models` (one serialized `ModelProto` per entry of
+/// the pass's `model_inputs`, in order) with `options_json` (a JSON object of
+/// the pass's options; `""` or `"{}"` takes every default).
+///
+/// ```no_run
+/// # fn main() -> Result<(), Box<dyn std::error::Error + 'static>> {
+/// let model = std::fs::read("model.onnx")?;
+/// let out = onnxsim::run_pass("prune_magnitude", &[&model], r#"{"sparsity": 0.5}"#)?;
+/// std::fs::write("model.pruned.onnx", out.model.unwrap())?;
+/// # Ok(())
+/// # }
+/// ```
+pub fn run_pass(name: &str, models: &[&[u8]], options_json: &str) -> Result<PassOutput, Error> {
+    run_pass_impl(name, models, options_json, &[], None)
+}
+
+/// [`run_pass`] for passes that need calibration data (`needs_calibration`):
+/// probe sub-models run through the built-in ONNX Runtime.
+pub fn run_pass_with_calibration(
+    name: &str,
+    models: &[&[u8]],
+    options_json: &str,
+    calibration: &[CalibrationBatch],
+) -> Result<PassOutput, Error> {
+    run_pass_impl(name, models, options_json, calibration, None)
+}
+
+/// [`run_pass_with_calibration`] with a custom executor for the probe
+/// sub-models, with the same contract as [`simplify_with_executor`]'s.
+pub fn run_pass_with_executor<F, E>(
+    name: &str,
+    models: &[&[u8]],
+    options_json: &str,
+    calibration: &[CalibrationBatch],
+    mut executor: F,
+) -> Result<PassOutput, Error>
+where
+    F: for<'b> FnMut(&'b [u8], &'b [TensorRef<'b>]) -> Result<Vec<Tensor>, E>,
+    E: Into<RewriterError>,
+{
+    let mut wrapped =
+        move |model: &[u8], inputs: &[TensorRef]| executor(model, inputs).map_err(Into::into);
+    let mut state = ExecutorState {
+        callback: &mut wrapped,
+        error: None,
+        panicked: false,
+    };
+    run_pass_impl(name, models, options_json, calibration, Some(&mut state))
+}
+
+/// The ONNX `TensorProto.DataType` value for a [`DataType`].
+fn onnx_elem_type(dtype: DataType) -> i32 {
+    use DataType::*;
+    match dtype {
+        Float32 => 1,
+        Uint8 => 2,
+        Int8 => 3,
+        Uint16 => 4,
+        Int16 => 5,
+        Int32 => 6,
+        Int64 => 7,
+        Bool => 9,
+        Float16 => 10,
+        Float64 => 11,
+        Uint32 => 12,
+        Uint64 => 13,
+        Bfloat16 => 16,
+    }
+}
+
+fn run_pass_impl(
+    name: &str,
+    models: &[&[u8]],
+    options_json: &str,
+    calibration: &[CalibrationBatch],
+    mut executor: Option<&mut ExecutorState>,
+) -> Result<PassOutput, Error> {
+    let c_name = CString::new(name)
+        .map_err(|_| Error::InvalidArgument("pass name contains a NUL byte".to_string()))?;
+    let c_options = CString::new(options_json)
+        .map_err(|_| Error::InvalidArgument("options JSON contains a NUL byte".to_string()))?;
+    let model_ptrs: Vec<*const c_void> =
+        models.iter().map(|m| m.as_ptr() as *const c_void).collect();
+    let model_sizes: Vec<usize> = models.iter().map(|m| m.len()).collect();
+
+    // Keep every name CString and tensor alive until the call returns.
+    let mut names: Vec<Vec<CString>> = Vec::with_capacity(calibration.len());
+    for batch in calibration {
+        let mut row = Vec::with_capacity(batch.len());
+        for (tensor_name, tensor) in batch {
+            let expected = tensor.num_elements().max(0) as usize * tensor.dtype.byte_size();
+            if tensor.data.len() != expected {
+                return Err(Error::InvalidArgument(format!(
+                    "calibration tensor '{tensor_name}' has {} bytes but dtype {:?} and shape \
+                     {:?} imply {expected}",
+                    tensor.data.len(),
+                    tensor.dtype,
+                    tensor.shape
+                )));
+            }
+            row.push(CString::new(tensor_name.as_str()).map_err(|_| {
+                Error::InvalidArgument(format!(
+                    "calibration tensor name contains a NUL byte: {tensor_name:?}"
+                ))
+            })?);
+        }
+        names.push(row);
+    }
+    let tensors: Vec<Vec<onnxsim_sys::OnnxsimNamedTensor>> = calibration
+        .iter()
+        .zip(&names)
+        .map(|(batch, row)| {
+            batch
+                .iter()
+                .zip(row)
+                .map(|((_, t), n)| onnxsim_sys::OnnxsimNamedTensor {
+                    name: n.as_ptr(),
+                    elem_type: onnx_elem_type(t.dtype),
+                    dims: t.shape.as_ptr(),
+                    num_dims: t.shape.len(),
+                    data: t.data.as_ptr() as *const c_void,
+                    data_size: t.data.len(),
+                })
+                .collect()
+        })
+        .collect();
+    let batches: Vec<onnxsim_sys::OnnxsimCalibrationBatch> = tensors
+        .iter()
+        .map(|row| onnxsim_sys::OnnxsimCalibrationBatch {
+            tensors: row.as_ptr(),
+            num_tensors: row.len(),
+        })
+        .collect();
+
+    let mut out_data: *mut c_void = ptr::null_mut();
+    let mut out_size: usize = 0;
+    let mut out_info: *mut c_char = ptr::null_mut();
+    let mut out_error: *mut c_char = ptr::null_mut();
+    let (execute_fn, execute_free_fn, user_data): (
+        Option<onnxsim_sys::OnnxsimExecuteFn>,
+        Option<onnxsim_sys::OnnxsimExecuteFreeFn>,
+        *mut c_void,
+    ) = match executor.as_deref_mut() {
+        Some(state) => (
+            Some(execute_trampoline),
+            Some(execute_free_trampoline),
+            state as *mut ExecutorState as *mut c_void,
+        ),
+        None => (None, None, ptr::null_mut()),
+    };
+
+    let status = unsafe {
+        onnxsim_sys::onnxsim_run_pass(
+            c_name.as_ptr(),
+            model_ptrs.as_ptr(),
+            model_sizes.as_ptr(),
+            models.len(),
+            c_options.as_ptr(),
+            batches.as_ptr(),
+            batches.len(),
+            execute_fn,
+            execute_free_fn,
+            user_data,
+            &mut out_data,
+            &mut out_size,
+            &mut out_info,
+            &mut out_error,
+        )
+    };
+
+    if status == onnxsim_sys::ONNXSIM_OK {
+        let model = if out_data.is_null() {
+            None
+        } else {
+            let bytes =
+                unsafe { std::slice::from_raw_parts(out_data as *const u8, out_size) }.to_vec();
+            unsafe { onnxsim_sys::onnxsim_free_buffer(out_data) };
+            Some(bytes)
+        };
+        let info_json = if out_info.is_null() {
+            "{}".to_string()
+        } else {
+            let text = unsafe { CStr::from_ptr(out_info) }
+                .to_string_lossy()
+                .into_owned();
+            unsafe { onnxsim_sys::onnxsim_free_string(out_info) };
+            text
+        };
+        Ok(PassOutput { model, info_json })
+    } else {
+        match executor {
+            Some(state) => Err(executor_error(state, out_error)),
+            None => Err(take_error(out_error)),
+        }
+    }
+}

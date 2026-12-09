@@ -324,6 +324,7 @@ from onnxsim.outlier_suppression import apply_outlier_suppression
 from onnxsim.outlier_suppression_plus import apply_outlier_suppression_plus
 from onnxsim.owq import apply_owq
 from onnxsim.paroquant import apply_paroquant
+from onnxsim.passes import PassResult, list_passes, run_pass
 from onnxsim.pb_llm import quantize_weight_only_pb_llm
 from onnxsim.ppq_integration import quantize_with_ppq
 from onnxsim.precision_estimator import (
@@ -445,6 +446,9 @@ from .version import version as __version__
 
 __all__ = [
     "simplify",
+    "run_pass",
+    "list_passes",
+    "PassResult",
     "quantize",
     "QuantizationConfig",
     "recommend_quantization",

@@ -24,6 +24,12 @@ permutations below put each side in precisely that layout -- which is also the
 einsum's own output order, so no output-side reshape or transpose is needed.
 An operand already in that order is used as-is and contributes no Transpose.
 
+The two-operand rewrite is implemented in C++ (``DecomposeEinsum`` in
+``onnxsim/ported_passes.cpp``) and registered as the ``decompose_einsum`` pass,
+so the C, Rust and WebAssembly bindings reach the same code through
+``run_pass``. The N-operand path below stays in Python because it needs
+``opt_einsum``'s contraction-path search.
+
 Three-or-more-operand einsums go through the same rewrite one pairwise step
 at a time: when the optional ``opt_einsum`` dependency (the ``einsum`` extra)
 is installed, its contraction path splits e.g. ``ij,jk,kl->il`` into binary
@@ -34,11 +40,12 @@ exactly as it was.
 
 from __future__ import annotations
 
-import copy
 from typing import Dict, List, Optional, Sequence, Set, Tuple
 
 import onnx
 from onnx import helper
+
+from onnxsim.passes import run_model_pass
 
 try:
     import opt_einsum
@@ -213,26 +220,6 @@ def _matmul_parts(
     )
 
 
-def _batch_matmul_perms(
-    term1: str, term2: str, out: str
-) -> Optional[Tuple[List[int], List[int]]]:
-    """Permutations that turn a two-operand einsum into one batched MatMul.
-
-    Returns ``(perm1, perm2)``, where ``perm1``/``perm2`` reorder the two
-    operands' axes into ``batch ++ [m, k]`` and ``batch ++ [k, n]``, or
-    ``None`` when the equation is not exactly of that shape.
-    """
-    parts = _matmul_parts(term1, term2, out)
-    if parts is None:
-        return None
-    m, n, batch_seq, perm1, perm2 = parts
-    # MatMul emits ``batch ++ [m, n]`` in exactly that order, so an einsum whose
-    # output interleaves those axes differently would need an output transpose.
-    if out != batch_seq + m + n:
-        return None
-    return perm1, perm2
-
-
 def _used_tensor_names(graph: onnx.GraphProto) -> Set[str]:
     names: Set[str] = set()
     for value in list(graph.input) + list(graph.output) + list(graph.value_info):
@@ -243,65 +230,6 @@ def _used_tensor_names(graph: onnx.GraphProto) -> Set[str]:
         names.update(n for n in node.input if n)
         names.update(n for n in node.output if n)
     return names
-
-
-def _rewrite_einsum(
-    node: onnx.NodeProto, used: Set[str], counter: List[int]
-) -> Optional[List[onnx.NodeProto]]:
-    """Nodes replacing ``node``, or ``None`` to leave it in place."""
-    equation = _equation(node)
-    if equation.count("->") != 1:
-        return None
-    lhs, out = equation.split("->", 1)
-    terms = lhs.split(",")
-    if len(terms) != 2:
-        return None
-    plan = _batch_matmul_perms(terms[0], terms[1], out)
-    if plan is not None:
-        perm1, perm2 = plan
-        out_perm = None
-    else:
-        parts = _matmul_parts(terms[0], terms[1], out)
-        if parts is None:
-            return None
-        m, n, batch_seq, perm1, perm2 = parts
-        mm_out = batch_seq + m + n
-        if mm_out == out:
-            out_perm = None
-        else:
-            out_perm = [mm_out.index(c) for c in out]
-
-    base = node.name or (node.output[0] if node.output else node.op_type)
-
-    def fresh(tag: str) -> str:
-        counter[0] += 1
-        name = f"{base}_{tag}_{counter[0]}"
-        while name in used:
-            counter[0] += 1
-            name = f"{base}_{tag}_{counter[0]}"
-        used.add(name)
-        return name
-
-    nodes: List[onnx.NodeProto] = []
-
-    def operand(source: str, perm: Sequence[int], tag: str) -> str:
-        if list(perm) == list(range(len(perm))):
-            return source
-        name = fresh(tag)
-        nodes.append(helper.make_node("Transpose", [source], [name], perm=list(perm)))
-        return name
-
-    a = operand(node.input[0], perm1, "einsum_a")
-    b = operand(node.input[1], perm2, "einsum_b")
-    if out_perm is None:
-        nodes.append(helper.make_node("MatMul", [a, b], list(node.output)))
-    else:
-        mm = fresh("einsum_mm")
-        nodes.append(helper.make_node("MatMul", [a, b], [mm]))
-        nodes.append(
-            helper.make_node("Transpose", [mm], list(node.output), perm=out_perm)
-        )
-    return nodes
 
 
 def _input_shapes(
@@ -355,33 +283,44 @@ def decompose_einsum(model: onnx.ModelProto) -> onnx.ModelProto:
 
     The input is never mutated: a model with no rewritable Einsum is returned
     unchanged (and by identity), and otherwise a rewritten copy is returned.
+    Two-operand einsums are rewritten by the C++ ``decompose_einsum`` pass;
+    any remaining N-operand einsum is then split along ``opt_einsum``'s
+    contraction path when that optional dependency is installed.
     """
-    graph = model.graph
     if not any(
-        n.op_type == "Einsum" and n.domain in ("", "ai.onnx") for n in graph.node
+        n.op_type == "Einsum" and n.domain in ("", "ai.onnx") for n in model.graph.node
     ):
         return model
 
-    out = copy.deepcopy(model)
-    used = _used_tensor_names(out.graph)
-    counter = [0]
-    new_nodes: List[onnx.NodeProto] = []
-    rewritten = False
-    for node in out.graph.node:
-        if node.op_type == "Einsum" and node.domain in ("", "ai.onnx"):
-            replacement = _rewrite_einsum(node, used, counter)
-            if replacement is None and len(node.input) > 2:
+    out, info = run_model_pass("decompose_einsum", model)  # a fresh copy
+    rewritten = bool(info["changed"])
+
+    if any(
+        n.op_type == "Einsum" and n.domain in ("", "ai.onnx") and len(n.input) > 2
+        for n in out.graph.node
+    ):
+        used = _used_tensor_names(out.graph)
+        counter = [0]
+        new_nodes: List[onnx.NodeProto] = []
+        chained = False
+        for node in out.graph.node:
+            if (
+                node.op_type == "Einsum"
+                and node.domain in ("", "ai.onnx")
+                and len(node.input) > 2
+            ):
                 replacement = _rewrite_chain(out.graph, node, used, counter)
-            if replacement is not None:
-                new_nodes.extend(replacement)
-                rewritten = True
-                continue
-        new_nodes.append(node)
-    if not rewritten:
-        return model
-    del out.graph.node[:]
-    out.graph.node.extend(new_nodes)
-    return out
+                if replacement is not None:
+                    new_nodes.extend(replacement)
+                    chained = True
+                    continue
+            new_nodes.append(node)
+        if chained:
+            del out.graph.node[:]
+            out.graph.node.extend(new_nodes)
+            rewritten = True
+
+    return out if rewritten else model
 
 
 def _rewrite_chain(

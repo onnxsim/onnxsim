@@ -98,6 +98,9 @@ jobs:
           python -m pip install pytest onnxruntime
           python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
           python -m pip install "${{ matrix.spec }}"
+          # amd-quark imports `six` (quark/onnx/optimizations/convert_transforms.py,
+          # reached by its convert_qdq_to_qop tool) without declaring it.
+          python -m pip install six
           python -m pip install wheelhouse/*.whl
       # Run from runner.temp, not the checkout: the repo root contains the
       # `onnxsim/` source dir (no compiled extension), which would shadow the

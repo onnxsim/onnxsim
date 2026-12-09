@@ -8,6 +8,7 @@
 #include "onnx/inliner/inliner.h"
 #include "onnxoptimizer/optimize.h"
 #include "onnxsim.h"
+#include "pass_registry.h"
 #include "precision_estimator.h"
 #include "qat_entry.h"
 #include "tensor_pool.h"
@@ -3113,6 +3114,56 @@ const ModelExecutor &CalibrationExecutor() {
 #endif
 }
 
+// ---------------------------------------------------------------------------
+// Generic pass registry (pass_registry.h): every registered pass, by name.
+//
+// `models_val` is a JS array of serialized ModelProto bytes (one per model
+// input the pass declares), `options_json` a JSON object of the pass's
+// options ("" = all defaults) and `calibration_batches_val` the same batch
+// layout ParseCalibrationBatches documents above (null/undefined = none).
+// Returns `{ model: Uint8Array|null, info: string }` -- `model` is null for
+// analysis-only passes, `info` the pass's JSON result -- or null on error
+// (reason on stderr). A pass that needs calibration or an executor runs
+// through CalibrationExecutor(), so in the ORT-web build it suspends on
+// Asyncify exactly like the calibration passes above.
+std::string onnxsim_list_passes() { return onnxsim::DescribePassesJson(); }
+
+em::val onnxsim_run_pass(const std::string &name, em::val models_val,
+                         const std::string &options_json,
+                         em::val calibration_batches_val) {
+  try {
+    std::vector<onnx::ModelProto> models;
+    if (!models_val.isUndefined() && !models_val.isNull()) {
+      const unsigned n = models_val["length"].as<unsigned>();
+      models.resize(n);
+      for (unsigned i = 0; i < n; ++i) {
+        const std::string bytes = models_val[i].as<std::string>();
+        if (!models[i].ParseFromArray(bytes.data(), bytes.size())) {
+          throw std::invalid_argument("model " + std::to_string(i) +
+                                      " is not a valid ModelProto");
+        }
+      }
+    }
+    const onnxsim::PassInfo *info = onnxsim::FindPass(name);
+    const bool use_executor =
+        info != nullptr && (info->needs_executor || info->needs_calibration);
+    onnxsim::CalibrationData calibration =
+        ParseCalibrationBatches(calibration_batches_val);
+    onnxsim::PassResult result =
+        onnxsim::RunPass(name, models, options_json,
+                calibration.empty() ? nullptr : &calibration,
+                use_executor ? &CalibrationExecutor() : nullptr);
+    em::val out = em::val::object();
+    out.set("model", result.model ? SerializeModel(*result.model)
+                                  : em::val::null());
+    out.set("info", result.info.Dump());
+    return out;
+  } catch (const std::exception &e) {
+    std::cerr << "run_pass(" << name << ") error: " << e.what() << std::endl;
+    return em::val::null();
+  }
+}
+
 em::val onnxsim_apply_structured_wanda_pruning(
     const std::string &data, em::val calibration_batches_val, double sparsity,
     double epsilon, const std::string &importance_norm,
@@ -4024,6 +4075,12 @@ EMSCRIPTEN_BINDINGS(module) {
            &onnxsim_apply_embedding_vocab_pruning);
   function("onnxsim_apply_embedding_vocab_magnitude_pruning",
            &onnxsim_apply_embedding_vocab_magnitude_pruning);
+
+  // Generic pass registry (see onnxsim_run_pass above). Qualified: the
+  // unqualified function(...) calls in this block only resolve through ADL on
+  // an em::val signature, and onnxsim_list_passes returns std::string.
+  em::function("onnxsim_list_passes", &onnxsim_list_passes);
+  em::function("onnxsim_run_pass", &onnxsim_run_pass);
 
   // Calibration-driven passes (see their own doc comments above): each takes
   // calibration batches -- [{ name: { dtype, dims, data } }, ...] with raw
