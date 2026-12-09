@@ -300,13 +300,21 @@ def test_half_rounding_matches_numpy_casts_including_nan_payloads():
     rng = np.random.default_rng(0)
     bits = rng.integers(0, 2**32, 20000, dtype=np.uint64).astype(np.uint32)
     x = bits.view(np.float32)
+    nan = np.isnan(x)
+    # numpy's own float16 casts are hardware conversions on some hosts (aarch64
+    # quiets signaling NaNs), so NaN results are pinned to numpy's portable
+    # npy_floatbits_to_halfbits rule instead: the payload's top 10 bits, kept
+    # non-zero.
+    payload = np.maximum((bits & 0x7FFFFF) >> 13, 1)
+    nan_bits = (bits & 0x80000000) | 0x7F800000 | (payload << 13)
+    with np.errstate(invalid="ignore"):
+        cast = x.astype(np.float16).astype(np.float32).view(np.uint32)
     np.testing.assert_array_equal(
-        qbf.fp16_round(x).view(np.uint32),
-        x.astype(np.float16).astype(np.float32).view(np.uint32),
+        qbf.fp16_round(x).view(np.uint32), np.where(nan, nan_bits, cast)
     )
     b64 = bits.astype(np.uint64)
     bf = ((b64 + 0x7FFF + ((b64 >> 16) & 1)) & 0xFFFF0000).astype(np.uint32)
-    expected = np.where(np.isnan(x), bits, bf)
+    expected = np.where(nan, bits, bf)
     np.testing.assert_array_equal(qbf.bf16_round(x).view(np.uint32), expected)
 
 

@@ -228,9 +228,11 @@ def _ref_spatial(float_model, modified_model, calib, name, grid, vf):
     return corr if after < before else None
 
 
+# Each case's held-out gate is decided by a clear margin (>= ~1e-4 relative),
+# so the accept/reject outcome does not depend on the host's float rounding.
 @pytest.mark.parametrize(
     "seed, grid, accepted",
-    [(3, 3, ["r", "y"]), (4, 2, ["r", "y"]), (0, 3, ["y"]), (0, 8, [])],
+    [(3, 3, ["r", "y"]), (7, 4, ["r"]), (0, 3, ["y"]), (0, 8, [])],
 )
 def test_correct_spatial_bias_is_bit_exact(seed, grid, accepted):
     global RNG
