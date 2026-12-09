@@ -323,7 +323,7 @@ class Npu:
         import zenpu
 
         self.meta = dict({"rows": 1}, **json.load(open(os.path.join(out, "meta.json"))))  # one-token exports had no rows
-        dev = zenpu.Device(turbo=turbo)
+        dev = self.dev = zenpu.Device(turbo=turbo)
 
         def load(name):
             with open(os.path.join(out, name + ".blob"), "rb") as f:
@@ -368,6 +368,71 @@ class Npu:
         logits = head_logits(self.head, self.head_rows, np.asarray(hidden, np.float32), logits_rows)
         self.pos += keep(logits) if keep else n  # rows past pos are masked out of every later pass
         return logits
+
+    # Several sequences in one pass (../dpu-probes/plamo_batch.py), the interface of plamo_decode.Ours.feed_rows():
+    # every row its own sequence, position and cache slot; the mask input, a row of its own for every row, shows each
+    # the slots its sequence wrote and the earlier rows of its sequence in the block. Do not mix with feed().
+
+    SHARED = -2  # a slot every sequence sees (a prompt prefix they all start with)
+
+    def pool(self):
+        return self.meta["cache_len"]
+
+    def feed_rows(self, rows, logits_rows):
+        C, R = self.meta["cache_len"], self.meta["rows"]
+        H, nkv, hd = self.meta["H"], self.meta["nkv"], self.meta["hd"]
+        n = len(rows)
+        if not hasattr(self, "slot_seq"):
+            self.slot_seq = np.full(C, -1, np.int64)
+            self.slot_pos = np.zeros(C, np.int64)
+        if not 0 < n <= R:
+            raise ValueError("%d rows: a pass holds %d" % (n, R))
+        seq = np.array([r[0] for r in rows], np.int64)
+        pos = np.array([r[1] for r in rows], np.int64)
+        slot = np.array([r[3] for r in rows], np.int64)
+        mask = np.full((R, C + R), -1e9, np.float32)
+        mine = (self.slot_seq[None] == seq[:, None]) | (self.slot_seq[None] == self.SHARED)
+        mask[:n, :C][mine & (self.slot_pos[None] < pos[:, None])] = 0
+        block = np.eye(R, dtype=bool)
+        block[:n, :n] |= (seq[:, None] == seq[None]) & (pos[None] < pos[:, None])
+        mask[:, C:][block] = 0
+        if not hasattr(self, "chain"):  # the pass as one submit: each layer's hidden_out copied on the device
+            import zenpu
+            self.chain = zenpu.Sequence(self.dev)
+            for i, g in enumerate(self.layers):
+                self.chain.execute(g)
+                if i + 1 < len(self.layers):
+                    self.chain.copy(self.layers[i + 1].view("hidden", (-1,)).view(np.uint8),
+                                    g.view("hidden_out", (-1,)).view(np.uint8))
+            self.chain.close()
+        hidden = self.layers[0].view("hidden", (R, H))
+        hidden[...] = 0
+        hidden[:n] = self.embed[np.asarray([r[2] for r in rows])]
+        position = np.zeros(R, np.int64)
+        position[:n] = pos
+        for g in self.layers:
+            g.view("position_ids", (R,))[...] = position
+            g.view("attn_mask", (R, C + R))[...] = mask
+        t = time.perf_counter()
+        self.chain.run()
+        self.layer_s[0] += time.perf_counter() - t
+        h2 = np.asarray(self.layers[-1].view("hidden_out", (R, H)), np.float32)
+        overlap = 0 < len(logits_rows) <= self.head_rows
+        if overlap:  # the head runs while the host writes the caches
+            thread = head_start(self.head, self.head_rows, h2, logits_rows)
+        for i, g in enumerate(self.layers):
+            self.k[i][:, slot] = g.view("k_new_%d" % i, (nkv, R, hd))[:, :n]
+            self.v[i][:, slot] = g.view("v_new_%d" % i, (nkv, R, hd))[:, :n]
+        if overlap:
+            logits = head_finish(self.head, self.head_rows, logits_rows, thread)
+        else:
+            logits = head_logits(self.head, self.head_rows, h2, logits_rows) if len(logits_rows) else []
+        self.slot_seq[slot] = seq
+        self.slot_pos[slot] = pos
+        return logits
+
+    def release(self, seq):
+        self.slot_seq[self.slot_seq == seq] = -1
 
 
 def reference_logits(checkpoint, ids, first=0, window=True):

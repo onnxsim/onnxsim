@@ -283,6 +283,92 @@ class Ours:
             vtc = self.part(i, "vtc", NKV * HD * keys.Cn, np.float16).reshape(NKV, HD * keys.Cn)
             vtc[:, keys.v_offsets(slots)] = v.transpose(0, 2, 1)
 
+    # Several sequences in one pass (plamo_batch.py). Each row of a pass belongs to a sequence and has its own
+    # position and cache slot; the mask, which differs by row, decides what a row sees: the earlier rows of its own
+    # sequence in the block, and the slots its sequence wrote before. The table bias opens every slot in use. A
+    # full-attention layer applies the mask to its first chunk only, so the sequences share that chunk's slots
+    # (pool(): 1020 at 4 rows, chunks of 1024) and the window never binds (a sequence holds fewer than 2048
+    # positions). Keys need not be in order, so a sequence's slots can be any free ones. Do not mix with feed().
+
+    SHARED = -2  # a slot every sequence sees (a prompt prefix they all start with)
+
+    def pool(self):
+        """Cache slots that feed_rows() can give out: those every kind of layer masks by row."""
+        return min(keys.chunk - self.S for keys, _, _ in self.kind.values())
+
+    def feed_rows(self, rows, logits_rows):
+        """One pass of up to `rows` (seq, position, token, slot) rows; the rows of one sequence consecutive, in
+        position order. Returns the logits after each of `logits_rows`. Each row's k and v go into its slot, which
+        then holds (seq, position): seq SHARED is seen by every row at a later position."""
+        S, n, Np = self.S, len(rows), self.pool()
+        if self.seq is None:
+            raise ValueError("feed_rows() needs the chained pass (no --no-chain)")
+        if not hasattr(self, "slot_seq"):
+            self.slot_seq = np.full(Np, -1, np.int64)
+            self.slot_pos = np.zeros(Np, np.int64)
+        if not 0 < n <= S:
+            raise ValueError("%d rows: a pass holds %d" % (n, S))
+        seq = np.array([r[0] for r in rows], np.int64)
+        pos = np.array([r[1] for r in rows], np.int64)
+        slot = np.array([r[3] for r in rows], np.int64)
+        if slot.max() >= Np:
+            raise ValueError("slot %d: there are %d" % (slot.max(), Np))
+        x = np.zeros((S, H), np.float16)
+        x[:n] = np.asarray(self.embed[np.asarray([r[2] for r in rows])], np.float32)
+        at = np.zeros((S, 1), np.float64)
+        at[:n, 0] = pos
+        tables = {}
+        for full, (inv, conc) in self.rope.items():
+            ang = np.concatenate([at * inv, at * inv], -1)
+            tables[full] = ((np.cos(ang) * conc).astype(np.float16), (np.sin(ang) * conc).astype(np.float16))
+        mine = (self.slot_seq[None] == seq[:, None]) | (self.slot_seq[None] == self.SHARED)
+        vis = mine & (self.slot_pos[None] < pos[:, None])  # [n, Np]
+        block = np.eye(S, dtype=bool)
+        block[:n, :n] |= (seq[:, None] == seq[None]) & (pos[None] < pos[:, None])
+        masks, biases = {}, {}
+        for full, (keys, _, _) in self.kind.items():
+            m = np.full((S, keys.chunk), KS.FP16_MASK, np.float16)
+            m[:, :S][block] = 0
+            m[:n, S:S + Np][vis] = 0
+            masks[full] = np.broadcast_to(m, (A.G, S, keys.chunk))
+            b = np.full(keys.Cn, -np.inf, np.float32)
+            b[:Np][self.slot_seq != -1] = 0
+            biases[full] = b
+        for i in range(len(self.layers)):
+            full = self.full(i)
+            keys = self.kind[full][0]
+            for name, arr in zip(("cos", "sin"), tables[full]):
+                self.part(i, name, arr.size, np.float16)[...] = arr.reshape(-1)
+            self.part(i, "tk", NKV * keys.L * 4, np.float32).reshape(NKV, keys.L, 4)[:, S:, 3] = biases[full]
+            self.part(i, "mask", A.G * S * keys.chunk, np.float16).reshape(A.G, S, keys.chunk)[...] = masks[full]
+        self.block_seen = None  # feed() rewrites the block's causality after this
+        self.part(0, "x", x.size, np.float16)[...] = x.reshape(-1)
+        t = time.perf_counter()
+        self.seq.run()
+        self.layer_s[0] += time.perf_counter() - t
+        h2 = self.y[-1][:S * H].reshape(S, H).astype(np.float32)
+        overlap = 0 < len(logits_rows) <= self.head_rows
+        if overlap:  # the head runs while the host writes the caches
+            head = P.head_start(self.head, self.head_rows, h2, logits_rows)
+        for i in range(len(self.layers)):
+            keys = self.kind[self.full(i)][0]
+            y = self.y[i]
+            k = y[S * H:S * H + NKV * S * HD].reshape(NKV, S, HD)
+            v = y[S * H + NKV * S * HD:S * H + 2 * NKV * S * HD].reshape(NKV, S, HD)
+            self.part(i, "kc", NKV * keys.Cn * HD, np.float16).reshape(NKV, keys.Cn, HD)[:, slot] = k[:, :n]
+            vtc = self.part(i, "vtc", NKV * HD * keys.Cn, np.float16).reshape(NKV, HD * keys.Cn)
+            vtc[:, keys.v_offsets(slot)] = v[:, :n].transpose(0, 2, 1)
+        if overlap:
+            logits = P.head_finish(self.head, self.head_rows, logits_rows, head)
+        else:
+            logits = P.head_logits(self.head, self.head_rows, h2, logits_rows) if len(logits_rows) else []
+        self.slot_seq[slot] = seq
+        self.slot_pos[slot] = pos
+        return logits
+
+    def release(self, seq):
+        """Free the slots of sequence `seq`: closed to every later pass."""
+        self.slot_seq[self.slot_seq == seq] = -1
 
 def main():
     ap = argparse.ArgumentParser()
