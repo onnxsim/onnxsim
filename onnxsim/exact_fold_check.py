@@ -18,6 +18,12 @@ initializer or pinned input of the original is compared with that value exactly,
 legitimately changes a weight (BN fusion, quantization) is reported as a mismatch. A name the
 original computes from a non-constant input, or from an operator the evaluator cannot run, is
 ``unanalysed``. ``input_ranges`` pins an input to a value when its lower and upper bounds are equal.
+
+The graph half -- matching names, the exact comparison with original initializers and
+pinned inputs, and extracting each folded tensor's constant subgraph -- runs in C++ (the
+``check_constant_fold`` pass of :func:`onnxsim.run_pass`,
+``onnxsim/ported_analysis_checks.cpp``). The float64 re-evaluation and the Freivalds check
+need the ONNX reference evaluator and stay here.
 """
 
 import dataclasses
@@ -27,24 +33,13 @@ import numpy as np
 import onnx
 from onnx import numpy_helper
 
+from onnxsim.passes import run_pass
+
 _UNIT_ROUNDOFF_FP32 = 2.0**-24
 _FREIVALDS_MIN_FLOPS = 1 << 22
 _FREIVALDS_TRIALS = 3
 _SEED = 0
 _TINY = float(np.finfo(np.float64).tiny)
-_NON_CONSTANT_OPS = frozenset(
-    {
-        "If",
-        "Loop",
-        "Scan",
-        "RandomUniform",
-        "RandomNormal",
-        "RandomUniformLike",
-        "RandomNormalLike",
-        "Multinomial",
-        "Bernoulli",
-    }
-)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -83,12 +78,14 @@ def check_constant_fold(
     The Freivalds check is probabilistic. Set ``freivalds_min_flops`` to ``0`` to use it for every
     constant MatMul or Gemm.
     """
-    checker = _Checker(original, input_ranges or {})
+    original = _with_pinned_inputs(original, input_ranges or {})
+    plan = run_pass("check_constant_fold", original, simplified).info["tensors"]
+    checker = _Checker(original)
     findings: List[FoldFinding] = []
     unanalysed: List[str] = []
-    for init in simplified.graph.initializer:
+    for init, entry in zip(simplified.graph.initializer, plan):
         try:
-            finding = checker.check(init, freivalds_min_flops, trials)
+            finding = checker.check(init, entry, freivalds_min_flops, trials)
         except Exception:  # an evaluator limitation or an unsupported op: stay sound
             finding = None
         if finding is None:
@@ -98,58 +95,62 @@ def check_constant_fold(
     return FoldCheckReport(findings, unanalysed)
 
 
+def _with_pinned_inputs(model: onnx.ModelProto, input_ranges: dict) -> onnx.ModelProto:
+    """``model`` with each pinned input (``lo == hi``) added as an initializer."""
+    names = {i.name for i in model.graph.initializer}
+    pinned = []
+    for name, (lo, hi) in input_ranges.items():
+        if lo is not None and hi is not None and np.array_equal(lo, hi):
+            if name not in names:
+                names.add(name)
+                pinned.append(numpy_helper.from_array(np.asarray(lo), name))
+    if not pinned:
+        return model
+    out = onnx.ModelProto()
+    out.CopyFrom(model)
+    out.graph.initializer.extend(pinned)
+    return out
+
+
+def _float(v) -> float:
+    return float(v)  # also parses the "inf" / "nan" strings the pass emits
+
+
 class _Checker:
-    def __init__(self, model: onnx.ModelProto, input_ranges: dict):
+    def __init__(self, model: onnx.ModelProto):
         self.model = model
-        self.original_initializers = {
+        self.values: Dict[str, np.ndarray] = {
             i.name: numpy_helper.to_array(i) for i in model.graph.initializer
         }
-        self.values: Dict[str, np.ndarray] = dict(self.original_initializers)
-        for name, (lo, hi) in input_ranges.items():
-            if lo is not None and hi is not None and np.array_equal(lo, hi):
-                self.values.setdefault(name, np.asarray(lo))
-        self.producer = {o: n for n in model.graph.node for o in n.output if o}
 
     def check(
-        self, init: onnx.TensorProto, min_flops: int, trials: int
+        self, init: onnx.TensorProto, entry: dict, min_flops: int, trials: int
     ) -> Optional[FoldFinding]:
         name = init.name
+        status = entry["status"]
+        if status == "finding":
+            return FoldFinding(
+                name,
+                "initializer",
+                _float(entry["max_abs"]),
+                _float(entry["max_rel"]),
+                0.0,
+                bool(entry["ok"]),
+            )
+        if status == "unanalysed":
+            return None
         sim = numpy_helper.to_array(init)
-        if name in self.values:
+        if status == "compare":
             return _compare(
                 name, "initializer", sim, self.values[name], 0.0, exact=True
             )
-        nodes = self._constant_nodes(name)
-        if nodes is None:
-            return None
-        producer = self.producer[name]
-        if producer.op_type in ("MatMul", "Gemm"):
-            finding = self._freivalds(name, producer, sim, min_flops, trials)
+        nodes = [self.model.graph.node[i] for i in entry["nodes"]]
+        freivalds = entry.get("freivalds")
+        if freivalds is not None:
+            finding = self._freivalds(name, freivalds, sim, min_flops, trials)
             if finding is not None:
                 return finding
         return self._evaluate(name, nodes, sim)
-
-    def _constant_nodes(self, target: str) -> Optional[List[onnx.NodeProto]]:
-        """Nodes computing ``target`` from initializers, pinned inputs and constants, in order."""
-        order: List[onnx.NodeProto] = []
-        emitted = set()
-        stack = [(target, False)]
-        while stack:
-            tensor, expanded = stack.pop()
-            if not tensor or tensor in self.values:
-                continue
-            node = self.producer.get(tensor)
-            if node is None or node.op_type in _NON_CONSTANT_OPS:
-                return None
-            if id(node) in emitted:
-                continue
-            if expanded:
-                emitted.add(id(node))
-                order.append(node)
-                continue
-            stack.append((tensor, True))
-            stack.extend((i, False) for i in node.input)
-        return order
 
     def _run(
         self, nodes: Sequence[onnx.NodeProto], outputs: List[str]
@@ -184,13 +185,12 @@ class _Checker:
         )
         return ReferenceEvaluator(model).run(outputs, {})
 
-    def _value(self, tensor: str) -> Optional[np.ndarray]:
+    def _value(self, tensor: str, nodes: Optional[List[int]]) -> Optional[np.ndarray]:
         if tensor in self.values:
             return _promote(self.values[tensor])
-        nodes = self._constant_nodes(tensor)
         if not nodes:
             return None
-        return self._run(nodes, [tensor])[0]
+        return self._run([self.model.graph.node[i] for i in nodes], [tensor])[0]
 
     def _evaluate(
         self, name: str, nodes: List[onnx.NodeProto], sim: np.ndarray
@@ -214,27 +214,16 @@ class _Checker:
     def _freivalds(
         self,
         name: str,
-        node: onnx.NodeProto,
+        plan: dict,
         sim: np.ndarray,
         min_flops: int,
         trials: int,
     ) -> Optional[FoldFinding]:
-        bias_name = None
-        if node.op_type == "Gemm":
-            attrs = {a.name: onnx.helper.get_attribute_value(a) for a in node.attribute}
-            if (
-                attrs.get("alpha", 1.0) != 1.0
-                or attrs.get("beta", 1.0) != 1.0
-                or attrs.get("transA", 0)
-                or attrs.get("transB", 0)
-            ):
-                return None
-            if len(node.input) > 2 and node.input[2]:
-                bias_name = node.input[2]
-        a = self._value(node.input[0])
-        b = self._value(node.input[1])
-        bias = self._value(bias_name) if bias_name else None
-        if a is None or b is None or (bias_name and bias is None):
+        operands = plan["operands"]
+        values = [self._value(t, n) for t, n in zip(operands, plan["operand_nodes"])]
+        a, b = values[0], values[1]
+        bias = values[2] if len(values) > 2 else None
+        if a is None or b is None or (len(values) > 2 and bias is None):
             return None
         if a.ndim < 2 or b.ndim < 2:
             return None
