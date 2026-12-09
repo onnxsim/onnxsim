@@ -23,7 +23,9 @@ plamo3_gptq.py CHECKPOINT QDIR --group 0 --text README.md ... --device cuda   # 
 plamo3_gptq.py CHECKPOINT QDIR --group 0 --ids IDS.npy --device cuda --layers 24-23 --head  # the LM head only, ~12 s
 ```
 
-With `QDIR/head.npz` present, `export` writes the LM head as int4 too (133 MB instead of 265 MB).
+With `QDIR/head.npz` present, `export` writes the LM head as int4 too (133 MB instead of 265 MB). An int4 and an int8
+export of the same shape combine into one build with some layers and the head in int8 (`plamo3_mix.py`, "int4 and int8
+layers mixed" below): the int8 head alone halves int4's loss at about int4's speed.
 
 `plamo3_npu.py head OUT --rows 4` compiles that head for 4 rows a run (`head_r4.blob`, as `[1, 4, 2560]`: a leading 4
 fails to run). `run` (and `../dpu-probes/plamo_decode.py run`) picks it up, and `--spec` then fills a generated token's
@@ -201,6 +203,46 @@ int4 147-153, int8 103-108.)
   int8.
 - **The prompts lacked `<|plamo:bos|>`:** the checkpoint's tokenizer does not add it, although its config asks to.
   The model card's format and llama.cpp start with it, and now ours do (`BOS`): +0.1-0.6 chrF++, up to +1.2 BLEU.
+
+## int4 and int8 layers mixed (`plamo3_mix.py`)
+
+Each layer is its own blob, so a build can take some layers (and the LM head) from an int8 export and the rest from an
+int4 GPTQ export of the same shape: `plamo3_mix.py mix OUT INT4_DIR INT8_DIR --head int8 --int8 5,10,...` links them.
+
+**Which layers.** `plamo3_mix.py score` feeds 100 FLORES sentences each way with their reference translations
+(teacher-forced, 32 rows a pass) and measures KL divergence from the all-int8 build over its 64 most likely tokens.
+All int4 is 0.220 (ja→en) + 0.181 (en→ja). Switching one part to int8 removes:
+
+| part | KL removed | part | KL removed | part | KL removed |
+|---|---|---|---|---|---|
+| LM head | 0.037 | 2 | 0.026 | 1 | 0.018 |
+| 5 | 0.030 | 4 | 0.026 | 13 | 0.015 |
+| 10 | 0.029 | 19 | 0.024 | 15 | 0.014 |
+| 8 | 0.028 | 16 | 0.024 | 7 | 0.014 |
+| 3 | 0.027 | 9 | 0.023 | 0, 22, 21 | 0.009-0.011 |
+| 18 | 0.026 | 6, 20, 11, 14, 17 | 0.018-0.020 | 12 | 0.007 |
+
+Layer 23 in int8 alone is worse (-0.022): its int4 error partly cancels the int4 head's. No layer dominates, so the
+loss is spread over all of them; the gains add up roughly (head + 12 layers: KL 0.064 + 0.065).
+
+**Mixes, ranked by that table** (FLORES-200 devtest, 200 sentences each way, 32 at a time; one run each, so speeds
+vary by about 5 % and chrF++ by about 0.3):
+
+| build | int8 MB a pass | tokens/s ja→en, en→ja | ja→en chrF++ | BLEU | en→ja chrF++ | BLEU | top-1 = all int8 (teacher-forced) |
+|---|---|---|---|---|---|---|---|
+| all int4 | 0 of 1412 | 137, 153 | 57.34 | 28.64 | 34.04 | 36.31 | 91.0 %, 89.9 % |
+| int8 head | 277 of 1550 | 143, 139 | 57.82 | 29.36 | 34.22 | 36.84 | 91.5 %, 90.6 % |
+| head + 5, 10, 8, 3 | 683 of 1745 | 118, 115 | 58.02 | 29.50 | 34.30 | 36.94 | 92.7 %, 91.5 % |
+| head + 8 layers (+ 18, 2, 4, 19) | 1090 of 1940 | 122, 119 | 58.12 | 30.04 | 34.60 | 37.39 | 93.6 %, 92.4 % |
+| head + 12 layers (+ 16, 9, 6, 20) | 1496 of 2134 | 111, 112 | 57.95 | 30.04 | 34.52 | 37.28 | 94.6 %, 93.8 % |
+| all int8 | 2717 of 2717 | 103-108 | 58.23 | 30.54 | 34.29 | 36.77 | 100 % |
+| float32 reference | | | 58.43 | 30.82 | 34.39 | 36.81 | |
+
+- **The int8 head is nearly free:** about the speed of all int4 and half its loss (+0.5 chrF++, +0.7 BLEU ja→en).
+- **Head + 8 layers** scores within the noise of all int8 (and of float32) for about 15 % more speed than int8 and
+  about 20 % less than int4. Speed follows the bytes a pass reads (int4 layer 53 MB, int8 102 MB, head 140 / 277 MB).
+- Teacher-forced agreement keeps rising with more int8 layers while FLORES flattens after 8: past there the
+  differences are within one run's noise.
 
 ## What our own generator would need
 
