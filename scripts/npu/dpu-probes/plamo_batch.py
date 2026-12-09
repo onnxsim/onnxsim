@@ -16,8 +16,10 @@ head) or an export of ../plamo3/plamo3_npu.py with its head_rR.blob (the compile
 unused).
 """
 import argparse
+import json
 import os
 import re
+import subprocess
 import sys
 import time
 from collections import deque
@@ -42,9 +44,10 @@ class Seq:
         return [(len(self.ids) + len(self.out) - 1, self.out[-1])] if room else []
 
 
-def translate(npu, prompts, max_new, active, shared=0):
+def translate(npu, prompts, max_new, active, shared=0, keep_logits=False):
     """Greedy translations of the token-id lists `prompts`, up to `active` at a time; `shared` first tokens common to
-    all of them, fed once. Returns (outputs, the logits of each output token, passes, seconds)."""
+    all of them, fed once. Returns (outputs, the logits of each output token (with `keep_logits`; a row is 107520
+    floats), passes, seconds)."""
     S, pool = npu.meta["rows"], npu.pool()
     free = deque(range(pool))
     t0 = time.perf_counter()
@@ -90,7 +93,8 @@ def translate(npu, prompts, max_new, active, shared=0):
         for j, lg in zip(want, logits):
             s = owner[j][0]
             s.out.append(int(np.argmax(lg)))
-            s.logits.append(lg)
+            if keep_logits:
+                s.logits.append(lg)
             if s.out[-1] in P.STOP or len(s.out) >= max_new:
                 s.done = True
         for s in [s for s in live if s.done]:
@@ -104,6 +108,22 @@ def translate(npu, prompts, max_new, active, shared=0):
     if restarts:
         print("%d restarts (too few free slots)" % restarts, flush=True)
     return [seqs[i].out for i in range(len(prompts))], [seqs[i].logits for i in range(len(prompts))], passes, seconds
+
+
+def tokenize(checkpoint, what, items):
+    """P.tokenizer_call() on a list in one process: encode strings to ids, or decode id lists."""
+    code = ("import importlib.util, json, os, sys\n"
+            "c = sys.argv[1]\n"
+            "spec = importlib.util.spec_from_file_location('tp', os.path.join(c, 'tokenization_plamo.py'))\n"
+            "tp = importlib.util.module_from_spec(spec); spec.loader.exec_module(tp)\n"
+            "t = tp.Plamo3Tokenizer(vocab_file=os.path.join(c, 'tokenizer.jsonl'))\n"
+            "p = json.loads(sys.stdin.read())\n"
+            "print(json.dumps([t(x, add_special_tokens=True)['input_ids'] for x in p] if sys.argv[2] == 'encode' else "
+            "[t.decode(x, skip_special_tokens=True) for x in p]))\n")
+    python = os.environ.get("TOKENIZER_PYTHON", sys.executable)
+    r = subprocess.run([python, "-c", code, checkpoint, what], input=json.dumps(items), capture_output=True, text=True,
+                       check=True)
+    return json.loads(r.stdout.strip().splitlines()[-1])
 
 
 def report(name, outs, passes, seconds, prompts):
@@ -126,6 +146,7 @@ def main():
     ap.add_argument("--no-shared", action="store_true", help="feed the template's head with every text")
     ap.add_argument("--turbo", action="store_true")
     ap.add_argument("--sentences", action="store_true", help="translate each line's sentences apart, then join them")
+    ap.add_argument("--output", help="write the translations there, one a line of F")
     a = ap.parse_args()
     lines = [t.strip() for t in open(a.text_file, encoding="utf-8") if t.strip()]
     if a.sentences:  # after 。！？ or . ! ? and a space
@@ -133,7 +154,7 @@ def main():
     else:
         parts = [[t] for t in lines]
     texts = [x.strip() for p in parts for x in p]
-    prompts = [P.tokenizer_call(a.checkpoint, "encode", P.prompt(t, a.target)) for t in texts]
+    prompts = [[P.BOS] + ids for ids in tokenize(a.checkpoint, "encode", [P.prompt(t, a.target) for t in texts])]
     shared = 0
     if not a.no_shared:  # the template's head, the same in every prompt
         while all(len(p) > shared + 1 and p[shared] == prompts[0][shared] for p in prompts):
@@ -147,16 +168,20 @@ def main():
                                                                             npu.pool()), flush=True)
     runs = {}
     for active in [a.active] + a.compare:
-        outs, logits, passes, seconds = translate(npu, prompts, a.max_new, active, shared)
+        outs, logits, passes, seconds = translate(npu, prompts, a.max_new, active, shared, bool(a.compare))
         report("%d at a time" % active, outs, passes, seconds, prompts)
         runs[active] = (outs, logits)
     outs = runs[a.active][0]
-    done = [P.tokenizer_call(a.checkpoint, "decode", [t for t in o if t not in P.STOP]).strip() for o in outs]
-    at = 0
+    done = [t.strip() for t in tokenize(a.checkpoint, "decode", [[t for t in o if t not in P.STOP] for o in outs])]
+    at, joined = 0, []
     for i, p in enumerate(parts):
         glue = "" if a.target.lower() in ("ja", "japanese", "zh", "chinese") else " "
-        print("[%d] %s" % (i, glue.join(done[at:at + len(p)])), flush=True)
+        joined.append(glue.join(done[at:at + len(p)]).replace("\n", " "))
+        print("[%d] %s" % (i, joined[-1]), flush=True)
         at += len(p)
+    if a.output:
+        with open(a.output, "w", encoding="utf-8") as f:
+            f.write("\n".join(joined) + "\n")
     for active in a.compare:
         other, ol = runs[active]
         same = sum(x == y for x, y in zip(outs, other))
