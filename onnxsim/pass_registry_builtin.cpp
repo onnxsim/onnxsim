@@ -19,6 +19,8 @@
 #include "onnxsim.h"
 #include "pass_registry.h"
 #include "ported_passes.h"
+#include "ported_quark_tools.h"
+#include "ported_quark_fusions.h"
 #include "ported_quark_misc.h"
 #include "ported_qdq_graph.h"
 
@@ -3871,6 +3873,8 @@ void RegisterEntryPointPasses() {
 void RegisterBuiltinPasses() {
   RegisterEntryPointPasses();
   RegisterPortedPasses();
+  RegisterQuarkToolsPasses();
+  RegisterQuarkFusionsPasses();
   RegisterQuarkMiscPasses();
   RegisterQdqGraphPasses();
 }
