@@ -30,6 +30,19 @@ fails to run). `run` (and `../dpu-probes/plamo_decode.py run`) picks it up, and 
 pass with prompt-lookup drafts; the output is greedy decoding's, token for token (`../dpu-probes/RESEARCH.md`,
 "Speculative passes").
 
+`--medusa` takes the drafts from three Medusa draft heads run inside the LM head's graph (0.2 ms a pass): on the GPL text
+40.6 -> 27.6 ms per token (1.47 tokens a pass), 26.1 with `--spec` too; the output is still greedy decoding's. The heads
+are trained against the int4 build on a CUDA GPU and built into the head blob:
+
+```sh
+python medusa_train.py --gptq QDIR gen gen.jsonl --wiki-ja .. --wiki-en .. --web-ja .. --web-en ..  # ~45 min, RTX 5050
+python medusa_train.py --gptq QDIR feats gen.jsonl feats.pt
+python medusa_train.py --gptq QDIR train feats.pt heads.npz
+python medusa_head.py OUT heads.npz          # OUT/head_med_k3_r4.blob, which run --medusa loads
+```
+
+(`../dpu-probes/RESEARCH.md`, "draft heads in the LM head").
+
 `plamo3_onnx.py`, `plamo3_reference.py`, `llm_reference.py` and `plamo3_gptq.py` live here; they were in `scripts/axera`
 until that directory moved to nfcxx without them.
 
