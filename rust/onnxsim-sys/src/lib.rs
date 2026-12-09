@@ -194,6 +194,28 @@ pub type OnnxsimExecuteFreeFn = unsafe extern "C" fn(
     num_outputs: usize,
 );
 
+/// A named tensor for calibration data (mirrors `OnnxsimNamedTensor`): raw
+/// little-endian element bytes of ONNX element type `elem_type`
+/// (`TensorProto.DataType`). All pointers are borrowed for the call.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct OnnxsimNamedTensor {
+    pub name: *const c_char,
+    pub elem_type: i32,
+    pub dims: *const i64,
+    pub num_dims: usize,
+    pub data: *const c_void,
+    pub data_size: usize,
+}
+
+/// One calibration sample (mirrors `OnnxsimCalibrationBatch`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct OnnxsimCalibrationBatch {
+    pub tensors: *const OnnxsimNamedTensor,
+    pub num_tensors: usize,
+}
+
 extern "C" {
     /// Simplify a serialized ONNX `ModelProto`.
     ///
@@ -449,6 +471,48 @@ extern "C" {
         in_path: *const c_char,
         out_data: *mut *mut c_void,
         out_size: *mut usize,
+        out_error: *mut *mut c_char,
+    ) -> c_int;
+
+    /// Parse ONNX's textual IR syntax into a serialized `ModelProto` (see
+    /// `onnxsim_c_api.h`). Free `out_data` with [`onnxsim_free_buffer`] and
+    /// `out_error` with [`onnxsim_free_string`].
+    ///
+    /// # Safety
+    /// `text` must be a valid NUL-terminated string; out-pointers may be null.
+    pub fn onnxsim_parse_model_text(
+        text: *const c_char,
+        out_data: *mut *mut c_void,
+        out_size: *mut usize,
+        out_error: *mut *mut c_char,
+    ) -> c_int;
+
+    /// The pass catalogue as a JSON array (see `onnxsim_c_api.h`). Free with
+    /// [`onnxsim_free_string`]. Null on allocation failure.
+    pub fn onnxsim_list_passes() -> *mut c_char;
+
+    /// Run a registered pass by name (see `onnxsim_c_api.h`).
+    ///
+    /// # Safety
+    /// `pass_name` (and `options_json` when non-null) must be valid
+    /// NUL-terminated strings; `model_data`/`model_sizes` must point to
+    /// `num_models` valid buffers; `calibration` must point to
+    /// `num_calibration_batches` valid batches whose tensors outlive the call.
+    /// Out-pointers may be null.
+    pub fn onnxsim_run_pass(
+        pass_name: *const c_char,
+        model_data: *const *const c_void,
+        model_sizes: *const usize,
+        num_models: usize,
+        options_json: *const c_char,
+        calibration: *const OnnxsimCalibrationBatch,
+        num_calibration_batches: usize,
+        execute_fn: Option<OnnxsimExecuteFn>,
+        execute_free_fn: Option<OnnxsimExecuteFreeFn>,
+        execute_user_data: *mut c_void,
+        out_data: *mut *mut c_void,
+        out_size: *mut usize,
+        out_info_json: *mut *mut c_char,
         out_error: *mut *mut c_char,
     ) -> c_int;
 

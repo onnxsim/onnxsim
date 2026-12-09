@@ -32,24 +32,10 @@ from __future__ import annotations
 
 import numpy as np
 import onnx
-from onnx import TensorProto, helper, numpy_helper
 
-from onnxsim._onnx_compat import INT4, UINT4
+from onnxsim.passes import run_model_pass
 
 __all__ = ["fuse_dequantize_matmul_nbits", "pack_matmul_nbits", "unpack_matmul_nbits"]
-
-_INT4_TYPES = (
-    INT4,
-    UINT4,
-)  # onnxsim._onnx_compat's: an older onnx has no TensorProto.INT4
-_FLOAT_TYPES = (TensorProto.FLOAT, TensorProto.FLOAT16, TensorProto.BFLOAT16)
-
-
-def _attr(node: onnx.NodeProto, name: str, default):
-    for a in node.attribute:
-        if a.name == name:
-            return helper.get_attribute_value(a)
-    return default
 
 
 def pack_matmul_nbits(
@@ -96,146 +82,9 @@ def unpack_matmul_nbits(
 
 def fuse_dequantize_matmul_nbits(model: onnx.ModelProto) -> onnx.ModelProto:
     """A copy of ``model`` with each matched int4 ``DequantizeLinear`` + ``MatMul`` replaced by ``MatMulNBits`` (see the
-    module docstring for what matches and what is emitted)."""
-    model = onnx.ModelProto.FromString(model.SerializeToString())
-    g = model.graph
-    inits = {t.name: t for t in g.initializer}
-    producer = {o: n for n in g.node for o in n.output}
+    module docstring for what matches and what is emitted).
 
-    def const(name: str) -> onnx.TensorProto | None:
-        return inits.get(name)
-
-    def weight(name: str):
-        """(W [K, N] and zp [nb, N] as unsigned 4-bit values, scales [nb, N], block, W's name, key) for a matched weight."""
-        t = producer.get(name)
-        transposed = False
-        if (
-            t is not None
-            and t.op_type == "Transpose"
-            and list(_attr(t, "perm", [])) == [1, 0]
-        ):
-            transposed, t = True, producer.get(t.input[0])
-        if (
-            t is None
-            or t.op_type != "DequantizeLinear"
-            or t.domain not in ("", "ai.onnx")
-        ):
-            return None
-        w, s = const(t.input[0]), const(t.input[1])
-        z = const(t.input[2]) if len(t.input) > 2 and t.input[2] else None
-        if w is None or s is None or (len(t.input) > 2 and t.input[2] and z is None):
-            return None
-        if (
-            w.data_type not in _INT4_TYPES
-            or s.data_type not in _FLOAT_TYPES
-            or len(w.dims) != 2
-            or len(s.dims) != 2
-        ):
-            return None
-        if z is not None and z.data_type != w.data_type:
-            return None
-        block = int(_attr(t, "block_size", 0))
-        axis = int(_attr(t, "axis", 1))
-        axis = axis + 2 if axis < 0 else axis
-        if block < 16 or block & (block - 1) or axis != (1 if transposed else 0):
-            return None
-        wv = numpy_helper.to_array(w).astype(np.int32)
-        sv = numpy_helper.to_array(s)
-        zv = (
-            numpy_helper.to_array(z).astype(np.int32)
-            if z is not None
-            else np.zeros(sv.shape, np.int32)
-        )
-        if transposed:  # [N, K] blocked along K -> [K, N] blocked along rows
-            wv, sv, zv = wv.T, sv.T, zv.T
-        k, n = wv.shape
-        nb = -(-k // block)
-        if sv.shape != (nb, n) or zv.shape != (nb, n):
-            return None
-        if w.data_type == INT4:
-            wv, zv = wv + 8, zv + 8
-        return wv, zv, sv, block, t.input[0], (t.output[0], transposed)
-
-    packed: dict = {}
-    used_ms = False
-    new_nodes: list[onnx.NodeProto] = []
-    for node in g.node:
-        m = (
-            weight(node.input[1])
-            if node.op_type == "MatMul" and node.domain in ("", "ai.onnx")
-            else None
-        )
-        if m is None:
-            new_nodes.append(node)
-            continue
-        wv, zv, sv, block, wname, key = m
-        k, n = wv.shape
-        if key not in packed:
-            base = f"{wname}_nbits"
-            q, zpp = pack_matmul_nbits(
-                wv.T.astype(np.uint8), zv.T.astype(np.uint8), block
-            )
-            names = [f"{base}", f"{base}_scales"]
-            g.initializer.append(numpy_helper.from_array(q, names[0]))
-            sc = numpy_helper.from_array(
-                np.ascontiguousarray(sv.T).reshape(-1), names[1]
-            )
-            g.initializer.append(sc)
-            if (zv != 8).any():
-                names.append(f"{base}_zp")
-                g.initializer.append(numpy_helper.from_array(zpp, names[2]))
-            packed[key] = names
-        new_nodes.append(
-            helper.make_node(
-                "MatMulNBits",
-                [node.input[0], *packed[key]],
-                list(node.output),
-                name=node.name or None,
-                domain="com.microsoft",
-                K=k,
-                N=n,
-                bits=4,
-                block_size=block,
-            )
-        )
-        used_ms = True
-    if not used_ms:
-        return model
-    del g.node[:]
-    g.node.extend(new_nodes)
-
-    # drop the DequantizeLinear / Transpose nodes and the initializers nothing reads any more
-    while True:
-        read = {i for n in g.node for i in n.input} | {o.name for o in g.output}
-        for n in g.node:
-            for a in n.attribute:
-                if a.type == onnx.AttributeProto.GRAPH:
-                    read |= {i for sn in a.g.node for i in sn.input}
-                elif a.type == onnx.AttributeProto.GRAPHS:
-                    read |= {i for sg in a.graphs for sn in sg.node for i in sn.input}
-        dead = [
-            n
-            for n in g.node
-            if n.op_type in ("DequantizeLinear", "Transpose")
-            and not any(o in read for o in n.output)
-        ]
-        if not dead:
-            break
-        for n in dead:
-            g.node.remove(n)
-    read = {i for n in g.node for i in n.input} | {o.name for o in g.output}
-    keep = [t for t in g.initializer if t.name in read]
-    if len(keep) != len(g.initializer):
-        del g.initializer[:]
-        g.initializer.extend(keep)
-    defined = (
-        {t.name for t in g.initializer}
-        | {o for n in g.node for o in n.output}
-        | {i.name for i in g.input}
-    )
-    vi = [v for v in g.value_info if v.name in defined]
-    del g.value_info[:]
-    g.value_info.extend(vi)
-    if not any(o.domain == "com.microsoft" for o in model.opset_import):
-        model.opset_import.append(helper.make_opsetid("com.microsoft", 1))
-    return model
+    Implemented in C++ (``FuseDequantizeMatMulNBits`` in ``onnxsim/ported_passes.cpp``) and registered as the
+    ``fuse_dequantize_matmul_nbits`` pass, so the C, Rust and WebAssembly bindings reach the same code through
+    ``run_pass``. :func:`pack_matmul_nbits` / :func:`unpack_matmul_nbits` above document (and test) the layout it emits."""
+    return run_model_pass("fuse_dequantize_matmul_nbits", model)[0]

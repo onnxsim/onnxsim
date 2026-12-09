@@ -84,3 +84,21 @@ describes, so a test's structure is visible at a glance instead of buried in pos
 
 See `tests/test_python_api.py`, `tests/test_fusion_patterns.py`, `tests/test_pruning.py`,
 and the other already-migrated `tests/test_*.py` files for the established pattern.
+
+## The pass registry is how a C++ feature reaches every binding
+
+`onnxsim/pass_registry.{h,cpp}` is a name-addressed catalogue of C++ passes. Each pass
+declares its model inputs, whether it needs calibration data or an executor, and a typed
+option schema with defaults. Every binding goes through the same `RunPass(name, models,
+options_json, calibration, executor)`, so registering a pass once makes it available to
+Python (`onnxsim.run_pass`/`list_passes`), the C API (`onnxsim_run_pass`/
+`onnxsim_list_passes`), Rust (`onnxsim::run_pass*`) and WASM/npm (`runPass`/`listPasses`)
+with no per-binding code. Options cross FFI boundaries as one JSON object
+(`json_lite.h`); unknown options and type mismatches are errors.
+
+- Existing entry points are registered in `pass_registry_builtin.cpp` (names and
+  defaults mirror the Python bindings).
+- C++ ports of formerly Python-only transforms live in `ported_passes.{h,cpp}`; the Python
+  modules they came from now delegate to them.
+- Registration is lazy (`std::call_once`), not static initializers: a static library
+  would drop unreferenced registration objects.

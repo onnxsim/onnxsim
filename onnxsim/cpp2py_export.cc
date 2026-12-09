@@ -36,6 +36,7 @@
 #include "onnx/proto_utils.h"
 #include "onnxoptimizer/optimize.h"
 #include "onnxsim.h"
+#include "pass_registry.h"
 #include "precision_estimator.h"
 #include "tensor_pool.h"
 #include "tensor_pool_bridge.h"
@@ -358,6 +359,46 @@ NB_MODULE(onnxsim_cpp2py_export, m) {
   // resolve "latest" against the same registry ConvertOpsetVersion itself
   // uses, rather than guessing from the (possibly differently-versioned)
   // pip-installed `onnx` package.
+  // The generic pass registry (pass_registry.h): every registered C++ model
+  // transform/analysis by name, with options as one JSON object -- the same
+  // entry point the C ABI (onnxsim_run_pass), Rust and WebAssembly bindings
+  // use. onnxsim/passes.py wraps these as onnxsim.run_pass /
+  // onnxsim.list_passes.
+  m.def("_list_passes", []() { return onnxsim::DescribePassesJson(); });
+  m.def(
+      "_run_pass",
+      [](const std::string& name, const std::vector<py::bytes>& models_bytes,
+         const std::string& options_json,
+         std::optional<
+             std::vector<std::unordered_map<std::string, onnx::TensorProto>>>
+             calibration_data,
+         std::shared_ptr<PyModelExecutor> executor)
+          -> std::tuple<std::optional<py::bytes>, std::string> {
+        InitEnv();
+        std::vector<onnx::ModelProto> models(models_bytes.size());
+        for (size_t i = 0; i < models_bytes.size(); ++i) {
+          if (!ParseProtoFromBytes(&models[i], models_bytes[i].c_str(),
+                                   models_bytes[i].size())) {
+            throw std::invalid_argument("failed to parse ONNX ModelProto #" +
+                                        std::to_string(i));
+          }
+        }
+        onnxsim::PassResult result = onnxsim::RunPass(
+            name, models, options_json,
+            calibration_data.has_value() ? &*calibration_data : nullptr,
+            executor.get());
+        std::optional<py::bytes> out;
+        if (result.model.has_value()) {
+          std::string bytes;
+          result.model->SerializeToString(&bytes);
+          out = py::bytes(bytes.data(), bytes.size());
+        }
+        return {std::move(out), result.info.Dump()};
+      },
+      "name"_a, "models"_a, "options_json"_a = "",
+      "calibration_data"_a.none() = py::none(),
+      "executor"_a.none() = py::none());
+
   m.def("max_default_domain_opset_version", []() {
     return onnx::OpSchemaRegistry::DomainToVersionRange::Instance()
         .Map()

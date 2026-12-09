@@ -11,6 +11,7 @@
 #define ONNXSIM_C_API_H_
 
 #include <stddef.h>
+#include <stdint.h>
 
 #include "dlpack/dlpack.h"
 
@@ -393,6 +394,86 @@ ONNXSIM_C_API OnnxsimStatus onnxsim_gradient_model(
     const void* model_data, size_t model_size, const char* loss,
     const char* const* wrt, size_t num_wrt, const char* prefix, void** out_data,
     size_t* out_size, char** out_error);
+
+/*
+ * ---------------------------------------------------------------------------
+ * Generic pass interface.
+ *
+ * Every model transform and analysis onnxsim's C++ core implements --
+ * quantization (GPTQ, AWQ, SmoothQuant, GGUF formats, ...), pruning (Wanda,
+ * SparseGPT, ...), legalization rewrites and more -- is registered in one
+ * name-addressed registry (onnxsim/pass_registry.h). These two functions reach
+ * all of them, so a feature added to the C++ core is available from C, Rust
+ * and any other FFI consumer with no new C symbol.
+ */
+
+/*
+ * A named tensor for calibration data: raw little-endian element bytes of the
+ * given ONNX element type (TensorProto.DataType, e.g. 1 = FLOAT, 7 = INT64).
+ * `data_size` must equal the element count implied by `dims` times the
+ * element size. All pointers are borrowed for the duration of the call.
+ */
+typedef struct OnnxsimNamedTensor {
+  const char* name;
+  int32_t elem_type;
+  const int64_t* dims;
+  size_t num_dims;
+  const void* data;
+  size_t data_size;
+} OnnxsimNamedTensor;
+
+/* One calibration sample: the model's graph inputs, by name. */
+typedef struct OnnxsimCalibrationBatch {
+  const OnnxsimNamedTensor* tensors;
+  size_t num_tensors;
+} OnnxsimCalibrationBatch;
+
+/*
+ * Return the catalogue of available passes as a newly allocated JSON array;
+ * release it with onnxsim_free_string. Each element is an object:
+ *   {"name", "description", "category", "model_inputs": [names...],
+ *    "needs_calibration", "needs_executor", "returns_model",
+ *    "options": [{"name", "type", "required", "default", "doc"}, ...]}
+ * Option "type" is one of bool, int, uint, float, string, string_list,
+ * int_list, float_list, string_pair_list, range_map. Returns NULL on
+ * allocation failure.
+ */
+ONNXSIM_C_API char* onnxsim_list_passes(void);
+
+/*
+ * Run the pass named `pass_name` (see onnxsim_list_passes).
+ *
+ * `model_data[i]`/`model_sizes[i]`, i in [0, num_models), are serialized ONNX
+ * ModelProtos, one per entry of the pass's "model_inputs" in that order (most
+ * passes take one model; calibration-guided weight-adjustment passes such as
+ * apply_gptq take the float model and its quantized counterpart).
+ *
+ * `options_json` is a JSON object of the pass's options (NULL or "" means
+ * "{}"); omitted options take their documented defaults, unknown names and
+ * type mismatches are errors.
+ *
+ * `calibration`/`num_calibration_batches` supply calibration samples for passes
+ * whose "needs_calibration" is true (NULL/0 otherwise).
+ *
+ * `execute_fn` (may be NULL) is the executor calibration passes run probe
+ * sub-models through -- the same callback contract as
+ * onnxsim_simplify_with_executor. NULL uses the built-in ONNX Runtime.
+ *
+ * On ONNXSIM_OK: when the pass returns a model, *out_data/*out_size receive the
+ * serialized result (release with onnxsim_free_buffer); for analysis-only
+ * passes they are set to NULL/0. *out_info_json receives a JSON object of any
+ * extra structured output (e.g. {"names": [...]} for list_* analyses, or
+ * {"changed": true}); release it with onnxsim_free_string. On ONNXSIM_ERROR,
+ * *out_error receives a message (release with onnxsim_free_string). Any out_*
+ * pointer may be NULL if the caller does not want that value.
+ */
+ONNXSIM_C_API OnnxsimStatus onnxsim_run_pass(
+    const char* pass_name, const void* const* model_data,
+    const size_t* model_sizes, size_t num_models, const char* options_json,
+    const OnnxsimCalibrationBatch* calibration, size_t num_calibration_batches,
+    OnnxsimExecuteFn execute_fn, OnnxsimExecuteFreeFn execute_free_fn,
+    void* execute_user_data, void** out_data, size_t* out_size,
+    char** out_info_json, char** out_error);
 
 /* Free a buffer returned via an out_data parameter. NULL is ignored. */
 ONNXSIM_C_API void onnxsim_free_buffer(void* data);

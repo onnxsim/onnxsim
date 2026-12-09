@@ -1322,3 +1322,55 @@ export default {
   applyGptvq,
   applySmoothQuant,
 };
+
+// ---------------------------------------------------------------------------
+// Generic pass registry: every pass onnxsim's C++ core registers (the same
+// catalogue the Python `onnxsim.run_pass`, the C API `onnxsim_run_pass` and
+// the Rust `run_pass` expose), addressed by name with a JSON-able options
+// object. `listPasses()` returns the catalogue -- name, description,
+// category, model inputs, whether it needs calibration data, and each
+// option's type and default.
+
+/** The pass catalogue: an array of `{ name, description, options, ... }`. */
+export async function listPasses() {
+  const runtime = await getRuntime();
+  return JSON.parse(runtime.onnxsim_list_passes());
+}
+
+/**
+ * Run a registered pass by name.
+ *
+ * @param {string} name - pass name (see `listPasses()`).
+ * @param {Uint8Array|ArrayBuffer|Array<Uint8Array|ArrayBuffer>} models - the
+ *   model (or, for multi-model passes, the models) as serialized bytes.
+ * @param {object} [options] - the pass's options; unknown keys throw.
+ * @param {object} [extra]
+ * @param {*} [extra.calibration] - calibration batches, same forms as the
+ *   calibration-driven passes above.
+ * @returns {Promise<{model: Uint8Array|null, info: object}>} `model` is null
+ *   for analysis-only passes; `info` is the pass's JSON result.
+ */
+export async function runPass(name, models, options = {}, { calibration } = {}) {
+  const list = Array.isArray(models) ? models : [models];
+  const bytes = list.map((m) => toBytes(m));
+  const runtime = await getRuntime();
+  if (typeof runtime.onnxsim_run_pass !== "function") {
+    throw new Error("onnxsim: this build has no export 'onnxsim_run_pass' (rebuild the wasm module?)");
+  }
+  let result = runtime.onnxsim_run_pass(
+    name,
+    bytes,
+    JSON.stringify(options ?? {}),
+    normalizeCalibrationBatches(calibration),
+  );
+  if (result && typeof result.then === "function") {
+    result = await result;
+  }
+  if (!result) {
+    throw new Error(`onnxsim: pass '${name}' failed (see stderr output for details)`);
+  }
+  return {
+    model: result.model ? new Uint8Array(result.model) : null,
+    info: JSON.parse(result.info),
+  };
+}

@@ -23,6 +23,7 @@
 #include "onnx/proto_utils.h"
 #include "onnxoptimizer/optimize.h"
 #include "onnxsim.h"
+#include "pass_registry.h"
 #include "tensor_pool.h"
 #include "tensor_pool_bridge.h"
 #include "tensor_pool_gguf_bridge.h"
@@ -317,9 +318,140 @@ std::vector<onnxsim::FunctionRewriteRule> BuildRewriteRules(
   return rules;
 }
 
+// Calibration batches in the C ABI's flat layout -> the TensorProto maps the
+// C++ passes take. Throws std::invalid_argument on malformed input.
+onnxsim::CalibrationData BuildCalibration(
+    const OnnxsimCalibrationBatch* batches, size_t num_batches) {
+  onnxsim::CalibrationData out;
+  if (num_batches == 0) return out;
+  if (batches == nullptr) {
+    throw std::invalid_argument("calibration batch array is NULL");
+  }
+  out.reserve(num_batches);
+  for (size_t b = 0; b < num_batches; ++b) {
+    const auto& batch = batches[b];
+    if (batch.num_tensors != 0 && batch.tensors == nullptr) {
+      throw std::invalid_argument("calibration batch " + std::to_string(b) +
+                                  " has a NULL tensor array");
+    }
+    std::unordered_map<std::string, onnx::TensorProto> row;
+    for (size_t i = 0; i < batch.num_tensors; ++i) {
+      const OnnxsimNamedTensor& t = batch.tensors[i];
+      if (t.name == nullptr) {
+        throw std::invalid_argument("calibration tensor with a NULL name");
+      }
+      const std::string name = t.name;
+      if (t.num_dims != 0 && t.dims == nullptr) {
+        throw std::invalid_argument("calibration tensor '" + name +
+                                    "' has NULL dims");
+      }
+      if (t.data_size != 0 && t.data == nullptr) {
+        throw std::invalid_argument("calibration tensor '" + name +
+                                    "' has NULL data");
+      }
+      onnx::TensorProto proto;
+      proto.set_name(name);
+      proto.set_data_type(t.elem_type);
+      for (size_t d = 0; d < t.num_dims; ++d) proto.add_dims(t.dims[d]);
+      proto.set_raw_data(static_cast<const char*>(t.data), t.data_size);
+      if (!row.emplace(name, std::move(proto)).second) {
+        throw std::invalid_argument("calibration batch " + std::to_string(b) +
+                                    " names tensor '" + name + "' twice");
+      }
+    }
+    out.push_back(std::move(row));
+  }
+  return out;
+}
+
 }  // namespace
 
 extern "C" {
+
+char* onnxsim_list_passes(void) {
+  try {
+    return DupCString(onnxsim::DescribePassesJson());
+  } catch (...) {
+    return nullptr;
+  }
+}
+
+OnnxsimStatus onnxsim_run_pass(
+    const char* pass_name, const void* const* model_data,
+    const size_t* model_sizes, size_t num_models, const char* options_json,
+    const OnnxsimCalibrationBatch* calibration, size_t num_calibration_batches,
+    OnnxsimExecuteFn execute_fn, OnnxsimExecuteFreeFn execute_free_fn,
+    void* execute_user_data, void** out_data, size_t* out_size,
+    char** out_info_json, char** out_error) {
+  if (out_data != nullptr) *out_data = nullptr;
+  if (out_size != nullptr) *out_size = 0;
+  if (out_info_json != nullptr) *out_info_json = nullptr;
+  if (out_error != nullptr) *out_error = nullptr;
+  if (pass_name == nullptr ||
+      (num_models != 0 && (model_data == nullptr || model_sizes == nullptr))) {
+    SetError(out_error, "onnxsim_run_pass: required argument is NULL");
+    return ONNXSIM_ERROR;
+  }
+  try {
+    InitEnv();
+    std::vector<onnx::ModelProto> models(num_models);
+    for (size_t i = 0; i < num_models; ++i) {
+      if (model_data[i] == nullptr ||
+          !ParseProtoFromBytes(&models[i],
+                               static_cast<const char*>(model_data[i]),
+                               model_sizes[i])) {
+        SetError(out_error, "failed to parse ONNX ModelProto #" +
+                                std::to_string(i) + " from input bytes");
+        return ONNXSIM_ERROR;
+      }
+    }
+    const onnxsim::CalibrationData cal =
+        BuildCalibration(calibration, num_calibration_batches);
+    std::optional<CApiModelExecutor> host_executor;
+    const ModelExecutor* executor = nullptr;
+    const onnxsim::PassInfo* info = onnxsim::FindPass(pass_name);
+    if (execute_fn != nullptr) {
+      host_executor.emplace(execute_fn, execute_free_fn, execute_user_data);
+      executor = &host_executor.value();
+    } else if (info != nullptr && info->needs_executor) {
+      executor = GetBuiltinModelExecutor().get();
+    }
+    onnxsim::PassResult result = onnxsim::RunPass(
+        pass_name, models, options_json != nullptr ? options_json : "",
+        num_calibration_batches != 0 ? &cal : nullptr, executor);
+    if (result.model.has_value() && out_data != nullptr &&
+        out_size != nullptr) {
+      std::string bytes;
+      if (!result.model->SerializeToString(&bytes)) {
+        SetError(out_error, "failed to serialize the resulting ModelProto");
+        return ONNXSIM_ERROR;
+      }
+      if (!CopyToBuffer(bytes, out_data, out_size)) {
+        SetError(out_error, "out of memory while copying the resulting model");
+        return ONNXSIM_ERROR;
+      }
+    }
+    if (out_info_json != nullptr) {
+      *out_info_json = DupCString(result.info.Dump());
+      if (*out_info_json == nullptr) {
+        if (out_data != nullptr && *out_data != nullptr) {
+          std::free(*out_data);
+          *out_data = nullptr;
+          if (out_size != nullptr) *out_size = 0;
+        }
+        SetError(out_error, "out of memory while copying the pass info");
+        return ONNXSIM_ERROR;
+      }
+    }
+    return ONNXSIM_OK;
+  } catch (const std::exception& e) {
+    SetError(out_error, e.what());
+    return ONNXSIM_ERROR;
+  } catch (...) {
+    SetError(out_error, "unknown error while running the pass");
+    return ONNXSIM_ERROR;
+  }
+}
 
 OnnxsimStatus onnxsim_simplify(
     const void* model_data, size_t model_size,

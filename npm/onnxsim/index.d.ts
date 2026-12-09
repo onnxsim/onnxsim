@@ -482,3 +482,37 @@ declare const _default: {
   applySmoothQuant: typeof applySmoothQuant;
 };
 export default _default;
+
+/** One option of a registered pass, as `listPasses()` describes it. */
+export interface PassOptionInfo {
+  name: string;
+  type: string;
+  /** JSON default; absent when the option is required. */
+  default?: unknown;
+  required?: boolean;
+  doc?: string;
+}
+
+/** One entry of the pass catalogue. */
+export interface PassDescription {
+  name: string;
+  description: string;
+  category: string;
+  model_inputs: string[];
+  needs_calibration: boolean;
+  needs_executor: boolean;
+  returns_model: boolean;
+  options: PassOptionInfo[];
+  [key: string]: unknown;
+}
+
+/** The catalogue of every pass the C++ core registers. */
+export function listPasses(): Promise<PassDescription[]>;
+
+/** Run a registered pass by name with a JSON-able options object. */
+export function runPass(
+  name: string,
+  models: OnnxModelBytes | OnnxModelBytes[],
+  options?: Record<string, unknown>,
+  extra?: { calibration?: CalibrationData },
+): Promise<{ model: Uint8Array | null; info: Record<string, unknown> }>;
