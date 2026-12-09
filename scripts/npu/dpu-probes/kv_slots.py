@@ -92,15 +92,16 @@ class Slots:
         row (the window as its first row sees it)."""
         return np.where(self.visible(p), 0.0, -np.inf).astype(np.float32)
 
-    def row_mask(self, p):
+    def row_mask(self, p, depth=None):
         """The mask's cache columns for the pass at p (fp16 [S, Cn]): rows that see fewer slots than the first row (in a
-        sliding window, row r loses the r oldest) are closed there; None for a full-attention layer."""
+        sliding window, row r at position p + depth[r] loses the depth[r] oldest; depth[r] = r without a tree) are
+        closed there; None for a full-attention layer."""
         if self.window is None:
             return None
         first = self.visible(p)
         out = np.zeros((self.S, self.Cn), np.float16)
         for r in range(1, self.S):
-            out[r, first & ~self.visible(p, r)] = FP16_MASK
+            out[r, first & ~self.visible(p, r if depth is None else depth[r])] = FP16_MASK
         return out
 
     def mask(self, p):
