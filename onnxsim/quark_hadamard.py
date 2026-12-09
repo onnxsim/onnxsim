@@ -64,6 +64,7 @@ def _order(n: int) -> int:
 @lru_cache(maxsize=None)
 def _tabulated(k: int) -> np.ndarray:
     h = _hadamard(k, "factor")[0]
+    assert h is not None
     h.setflags(write=False)
     return h
 

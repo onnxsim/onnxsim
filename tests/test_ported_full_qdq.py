@@ -39,7 +39,9 @@ def _conv_relu_pool():
           y = MaxPool <kernel_shape=[2,2], strides=[2,2]> (r)
         }""",
         [
-            numpy_helper.from_array(rng.standard_normal((3, 2, 1, 1)).astype(np.float32), "W"),
+            numpy_helper.from_array(
+                rng.standard_normal((3, 2, 1, 1)).astype(np.float32), "W"
+            ),
             numpy_helper.from_array(rng.standard_normal(3).astype(np.float32), "B"),
         ],
     )
@@ -68,9 +70,7 @@ def test_list_full_qdq_activations():
 
 
 def test_quantize_full_qdq_pass_folds_relu_and_shares_pool_params():
-    res = onnxsim.run_pass(
-        "quantize_full_qdq", _conv_relu_pool(), ranges=RANGES
-    )
+    res = onnxsim.run_pass("quantize_full_qdq", _conv_relu_pool(), ranges=RANGES)
     m = res.model
     ops = [n.op_type for n in m.graph.node]
     assert "Relu" not in ops
@@ -134,7 +134,9 @@ def test_bad_options_raise():
 
 def test_wrapper_calibrates_missing_ranges():
     rng = np.random.default_rng(1)
-    data = [{"x": rng.standard_normal((1, 2, 4, 4)).astype(np.float32)} for _ in range(2)]
+    data = [
+        {"x": rng.standard_normal((1, 2, 4, 4)).astype(np.float32)} for _ in range(2)
+    ]
     q = quantize_full_qdq(_conv_relu_pool(), calibration_data=data)
     assert sum(n.op_type == "QuantizeLinear" for n in q.graph.node) == 3
 
@@ -159,9 +161,9 @@ def test_contrib_op_quantized_and_masked_from_shape_inference():
         extra_opsets=', "com.microsoft": 1',
     )
     # Python's onnx has no com.microsoft schemas: g1 is not known to be float
-    names = onnxsim.run_pass(
-        "list_full_qdq_activations", m, contrib_ops=["Gelu"]
-    ).info["names"]
+    names = onnxsim.run_pass("list_full_qdq_activations", m, contrib_ops=["Gelu"]).info[
+        "names"
+    ]
     assert names == ["x", "y"]
 
 
@@ -175,7 +177,12 @@ def test_quantized_io_pass_and_wrapper():
     assert list(info) == ["x", "y"]
     assert info["x"]["dtype"] == "uint8" and info["x"]["zero_point"] == 128
     assert info["x"]["layout"] == "nhwc"
-    assert [d.dim_value for d in m.graph.input[0].type.tensor_type.shape.dim] == [1, 4, 4, 2]
+    assert [d.dim_value for d in m.graph.input[0].type.tensor_type.shape.dim] == [
+        1,
+        4,
+        4,
+        2,
+    ]
     assert m.graph.output[0].type.tensor_type.elem_type == onnx.TensorProto.UINT8
 
 

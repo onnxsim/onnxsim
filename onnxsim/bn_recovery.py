@@ -88,7 +88,7 @@ unchanged) value.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import List, Optional, Sequence, Tuple, Union
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 import onnx
 
@@ -214,7 +214,7 @@ def insert_identity_bn(
     """
     if isinstance(model, str):
         model = onnx.load(model, load_external_data=False)
-    options = {"epsilon": float(epsilon)}
+    options: Dict[str, Any] = {"epsilon": float(epsilon)}
     if conv_output_names is not None:
         options["conv_output_names"] = list(conv_output_names)
     result = run_pass("insert_identity_bn", model, **options)

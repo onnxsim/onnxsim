@@ -50,7 +50,7 @@ calibrate and hands the ranges to the C++ pass.
 
 import json
 import warnings
-from typing import Dict, Iterable, List, Optional, Sequence, Tuple, Union
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
 import onnx
@@ -138,6 +138,8 @@ _DTYPES = {
     "int8": (TensorProto.INT8, np.int8, -128, 127),
     "int16": (TensorProto.INT16, np.int16, -32768, 32767),
 }
+
+
 # the code ranges ``reduce_range`` leaves weights (Quark's reduced-range table)
 def _pof2(scale: float) -> float:
     """The smallest power of two >= ``scale`` (never clips more than ``scale``).
@@ -255,12 +257,12 @@ def _pass_options(
     tensor_dtypes: Optional[Dict[str, str]] = None,
     tensor_symmetric: Optional[Dict[str, bool]] = None,
     fake_weight_attributes: Optional[Dict[str, Dict[str, object]]] = None,
-    **kwargs: object,
-) -> Dict[str, object]:
+    **kwargs: Any,
+) -> Dict[str, Any]:
     """:func:`quantize_full_qdq`'s keywords as the ``quantize_full_qdq`` /
     ``list_full_qdq_activations`` pass options (JSON-friendly: lists, string
     pairs, a JSON string for the fake-quant attribute overrides)."""
-    opts: Dict[str, object] = {}
+    opts: Dict[str, Any] = {}
     for k, v in kwargs.items():
         if k == "align_ops":
             v = list(v or ())
@@ -675,4 +677,3 @@ def sampling_coordinate_tensors(
             "sampling_coordinate_tensors", model, stop_op_types=list(stop_op_types)
         ).info["names"]
     )
-

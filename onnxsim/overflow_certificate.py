@@ -31,7 +31,7 @@ The checks run in C++ (the ``certify_no_overflow`` pass of :func:`onnxsim.run_pa
 """
 
 import dataclasses
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import onnx
 
@@ -129,10 +129,10 @@ def certify_no_overflow(
     """
     window = _window(bits, field_modulus)
     result = _interval.propagate(model, _feeds(model, input_ranges))
-    options = (
+    options: Dict[str, Any] = (
         {"bits": int(bits)}
         if bits is not None
-        else {"field_modulus": str(int(field_modulus))}
+        else {"field_modulus": str(int(field_modulus or 0))}
     )
     info = run_pass(
         "certify_no_overflow", model, _pack_intervals(result, model), **options

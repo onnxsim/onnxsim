@@ -121,16 +121,17 @@ def test_unknown_device_raises():
 
 def test_export_pass_and_wrapper_agree():
     model = _chain()
-    out, info = run_model_pass(
-        "export_partitioned_model", model, primary="webnn"
-    )
+    out, info = run_model_pass("export_partitioned_model", model, primary="webnn")
     result = export_partitioned_model(model, "webnn")
     assert out.SerializeToString() == result.model.SerializeToString()
     assert [f["name"] for f in info["functions"]] == [
         "webnn_partition_0",
         "cpu_partition_1",
     ]
-    assert [f.name for f in result.functions] == ["webnn_partition_0", "cpu_partition_1"]
+    assert [f.name for f in result.functions] == [
+        "webnn_partition_0",
+        "cpu_partition_1",
+    ]
     assert all(n.domain == EXPORT_DOMAIN for n in out.graph.node)
     onnx.checker.check_model(out, full_check=True)
 
@@ -138,7 +139,9 @@ def test_export_pass_and_wrapper_agree():
 def test_export_runs_like_the_original():
     model = _chain()
     feeds = {
-        "x": np.random.default_rng(0).standard_normal((1, 8, 16, 16)).astype(np.float32),
+        "x": np.random.default_rng(0)
+        .standard_normal((1, 8, 16, 16))
+        .astype(np.float32),
         "w": np.random.default_rng(1).standard_normal((8, 8, 3, 3)).astype(np.float32),
     }
     expected = ReferenceEvaluator(model).run(None, feeds)
@@ -191,7 +194,9 @@ def _const_value(model, name):
     probe.CopyFrom(model)
     probe.graph.output.append(onnx.ValueInfoProto(name=name))
     feeds = {
-        i.name: np.zeros([d.dim_value for d in i.type.tensor_type.shape.dim], np.float32)
+        i.name: np.zeros(
+            [d.dim_value for d in i.type.tensor_type.shape.dim], np.float32
+        )
         for i in model.graph.input
     }
     return ReferenceEvaluator(probe).run([name], feeds)[0]
@@ -213,7 +218,14 @@ def test_drop_by_drop_pass_matches_wrapper():
     )
     assert out.SerializeToString() == wrapped.SerializeToString()
     ops = [n.op_type for n in out.graph.node]
-    assert ops == ["Gather"] * 3 + ["Identity", "Add", "Add", "Reshape", "Transpose", "MatMul"]
+    assert ops == ["Gather"] * 3 + [
+        "Identity",
+        "Add",
+        "Add",
+        "Reshape",
+        "Transpose",
+        "MatMul",
+    ]
     assert out.graph.node[-1].input[1] == "W_dbd_transposed"
 
 
