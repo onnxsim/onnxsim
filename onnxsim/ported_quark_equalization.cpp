@@ -761,6 +761,215 @@ void PairStep(const onnx::NodeProto& head, const onnx::NodeProto& tail,
       std::make_shared<F32>(ScaleAxis(*w_t, tail_axis, Reciprocal(s)));
 }
 
+// ---------------------------------------------------------------------------
+// numpy's float32 np.power, bit for bit
+//
+// The depthwise-triple scale is np.power(m0 * m1 * m2, 1.0 / 3) in float32
+// (in the original and in Quark). numpy computes that with libm powf, except
+// on Linux x86-64 CPUs with AVX-512 (F/CD/BW/DQ/VL, numpy's AVX512_SKX /
+// X86_V4 dispatch target), where it calls Intel SVML's __svml_powf16
+// (numpy/_core/src/umath/svml/linux/avx512/svml_z0_pow_s_la.s), whose
+// results differ from powf by an ulp for ~20% of inputs. NumpyPowF32 makes
+// the same choice and emulates the SVML kernel in portable scalar code: the
+// AVX-512 instructions' explicit rounding modes are reproduced exactly from
+// error-free double transformations, and vrcp14ps (whose result the kernel
+// immediately rounds to 2^-5) is replaced by the 32 mantissa thresholds where
+// that rounded value steps (measured exhaustively on hardware). Checked
+// bit-exact against numpy on every positive float32 for y = float32(1/3).
+//
+// The kernel's lookup tables and constants below are taken from Intel SVML as
+// vendored by numpy 2.5.5, which carries this notice:
+//
+//   Copyright (C) 2023 Intel Corporation
+//   SPDX-License-Identifier: BSD-3-Clause
+//
+//   Redistribution and use in source and binary forms, with or without
+//   modification, are permitted provided that the following conditions are
+//   met:
+//   1. Redistributions of source code must retain the above copyright
+//      notice, this list of conditions and the following disclaimer.
+//   2. Redistributions in binary form must reproduce the above copyright
+//      notice, this list of conditions and the following disclaimer in the
+//      documentation and/or other materials provided with the distribution.
+//   3. Neither the name of the copyright holder nor the names of its
+//      contributors may be used to endorse or promote products derived from
+//      this software without specific prior written permission.
+//
+//   THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS
+//   IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO,
+//   THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR
+//   PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR
+//   CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL,
+//   EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO,
+//   PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR
+//   PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF
+//   LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING
+//   NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
+//   SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+enum class Rnd { kNear, kZero, kDown };
+
+float BitsToF(uint32_t b) {
+  float f;
+  std::memcpy(&f, &b, 4);
+  return f;
+}
+uint32_t FToBits(float f) {
+  uint32_t b;
+  std::memcpy(&b, &f, 4);
+  return b;
+}
+
+// The exact value hi + lo (|lo| <= ulp(hi) / 2, e.g. from TwoSum) rounded to
+// float in `mode`.
+float RoundToFloat(double hi, double lo, Rnd mode) {
+  const float f = static_cast<float>(hi);
+  if (!std::isfinite(f)) return f;
+  const double d = hi - static_cast<double>(f);  // exact
+  const double r = d + lo;                       // has the sign of exact - f
+  if (mode == Rnd::kNear) {
+    if (d != 0.0 && lo != 0.0) {  // hi on a midpoint: lo decides
+      const float g = std::nextafter(f, d > 0 ? INFINITY : -INFINITY);
+      const double half =
+          (static_cast<double>(g) - static_cast<double>(f)) / 2.0;
+      if (d == half && (lo > 0) == (d > 0)) return g;
+    }
+    return f;
+  }
+  if (r == 0.0) return f;
+  if (mode == Rnd::kDown) return r < 0 ? std::nextafter(f, -INFINITY) : f;
+  if ((f > 0 && r < 0) || (f < 0 && r > 0)) return std::nextafter(f, 0.0f);
+  return f;
+}
+
+void TwoSum(double a, double b, double* s, double* e) {
+  *s = a + b;
+  const double bb = *s - a;
+  *e = (a - (*s - bb)) + (b - bb);
+}
+
+// a * b + c with one rounding (a float product is exact in double).
+float FmaR(float a, float b, float c, Rnd m = Rnd::kNear) {
+  double s, e;
+  TwoSum(static_cast<double>(a) * static_cast<double>(b),
+         static_cast<double>(c), &s, &e);
+  return RoundToFloat(s, e, m);
+}
+float AddR(float a, float b, Rnd m = Rnd::kNear) {
+  double s, e;
+  TwoSum(static_cast<double>(a), static_cast<double>(b), &s, &e);
+  return RoundToFloat(s, e, m);
+}
+float MulR(float a, float b, Rnd m = Rnd::kNear) {
+  return RoundToFloat(static_cast<double>(a) * static_cast<double>(b), 0.0, m);
+}
+
+// mantissa thresholds where rndscale(rcp14(m), 2^-5) steps down by 1/32
+constexpr uint32_t kRcpSteps[32] = {
+    0x3f010300u, 0x3f031380u, 0x3f053500u, 0x3f076800u, 0x3f09ae80u,
+    0x3f0c0780u, 0x3f0e7900u, 0x3f10fe80u, 0x3f139b00u, 0x3f164f80u,
+    0x3f192000u, 0x3f1c0900u, 0x3f1f1280u, 0x3f223700u, 0x3f257f00u,
+    0x3f28e900u, 0x3f2c7780u, 0x3f302b80u, 0x3f340b80u, 0x3f381680u,
+    0x3f3c5280u, 0x3f40c100u, 0x3f456680u, 0x3f4a4500u, 0x3f4f6580u,
+    0x3f54c780u, 0x3f5a7480u, 0x3f607000u, 0x3f66c400u, 0x3f6d7300u,
+    0x3f748a80u, 0x3f7c1180u};
+constexpr uint32_t kLogTh[32] = {
+    0x0,        0xbd35d000, 0xbdb32000, 0xbe046400, 0xbe2e0000, 0xbe567c00,
+    0xbe7de000, 0xbe922000, 0xbea4d400, 0xbeb71200, 0xbec8de00, 0xbeda4000,
+    0xbeeb3a00, 0xbefbd400, 0xbf060800, 0xbf0dfa00, 0x3ed48000, 0x3ec54400,
+    0x3eb65800, 0x3ea7b800, 0x3e996000, 0x3e8b4e00, 0x3e7b0000, 0x3e5fe400,
+    0x3e454400, 0x3e2b2000, 0x3e116c00, 0x3df05800, 0x3dbeb000, 0x3d8dd800,
+    0x3d3ba000, 0x3cba2000};
+constexpr uint32_t kLogTl[32] = {
+    0x0,        0xb6d3758f, 0x3510536f, 0x369dcc96, 0xb651cfdf, 0x3687492c,
+    0xb635c813, 0xb5f561c1, 0x35f6865d, 0x36f19318, 0x35aedc1d, 0x36a0463c,
+    0xb69f0197, 0xb5ad1961, 0xb6201ac7, 0x36ee16a3, 0xb5d1cfdf, 0x36c055fe,
+    0x3676865d, 0xb589a627, 0xb48e4789, 0x33a6c7e3, 0xb69d5be7, 0xb642c000,
+    0x364055fe, 0xb68f5801, 0x36b70aad, 0x35d74798, 0x3492d9f7, 0x364a9801,
+    0xb6566c4d, 0xb48bcf06};
+constexpr uint32_t kExp2[16] = {0x3f800000, 0x3f85aac3, 0x3f8b95c2, 0x3f91c3d3,
+                                0x3f9837f0, 0x3f9ef532, 0x3fa5fed7, 0x3fad583f,
+                                0x3fb504f3, 0x3fbd08a4, 0x3fc5672a, 0x3fce248c,
+                                0x3fd744fd, 0x3fe0ccdf, 0x3feac0c7, 0x3ff5257d};
+
+// One lane of __svml_powf16 for x > 0 finite and finite y; nullopt where
+// SVML takes its scalar "rare" path.
+std::optional<float> SvmlPowfMain(float x, float y) {
+  if (!(x > 0) || !std::isfinite(x) || !std::isfinite(y)) return std::nullopt;
+  int ex;
+  const float m =
+      static_cast<float>(std::frexp(static_cast<double>(x), &ex));  // [0.5, 1)
+  float expon = static_cast<float>(ex - 1);                         // getexp
+  const uint32_t mb = FToBits(m);
+  int steps = 0;
+  while (steps < 32 && mb >= kRcpSteps[steps]) ++steps;
+  const float rcp = static_cast<float>(64 - steps) / 32.0f;
+  const float one = 1.0f;
+  const float R = FmaR(rcp, m, -one);
+  float p = FmaR(R, BitsToF(0x3e93c705), BitsToF(0xbeb8b3ed));
+  p = FmaR(R, p, BitsToF(0x3ef6384f));
+  if (rcp < 1.5f) expon = AddR(expon, one);
+  const uint32_t idx = (FToBits(rcp) >> 18) & 31;
+  const float th = BitsToF(kLogTh[idx]);
+  float tl = BitsToF(kLogTl[idx]);
+  const float th_e = AddR(expon, th);
+  p = FmaR(R, p, BitsToF(0xbf38aa3b));
+  const float poly_low = FmaR(R, p, BitsToF(0x32a570cc));
+  const float c1h = BitsToF(0x3fb8aa3b);
+  const float high1 = FmaR(R, c1h, th_e);
+  tl = FmaR(R, poly_low, tl);
+  const float rc1h_hi = AddR(high1, -th_e);
+  const float high = AddR(high1, tl);
+  const float rc1h_lo = FmaR(c1h, R, -rc1h_hi);
+  const float yh = MulR(y, high, Rnd::kZero);
+  const float tlh = AddR(high, -high1);
+  const float yh_lo = FmaR(y, high, -yh, Rnd::kZero);
+  float tll = AddR(tl, -tlh);
+  float zl = AddR(tll, rc1h_lo);
+  zl = FmaR(y, zl, yh_lo, Rnd::kZero);
+  const float z = AddR(yh, zl, Rnd::kZero);
+  const float zh_part = AddR(z, -yh);
+  const float shifted = AddR(z, BitsToF(0x494007f0), Rnd::kDown);
+  if (!(std::fabs(z) <= BitsToF(0x42fb0000))) return std::nullopt;  // rare path
+  // vreduceps(z, imm 0x41): z - floor(16 z) / 16, exact
+  const float red = RoundToFloat(
+      static_cast<double>(z) - std::floor(static_cast<double>(z) * 16.0) / 16.0,
+      0.0, Rnd::kDown);
+  const float zl2 = AddR(zl, -zh_part);
+  const uint32_t sb = FToBits(shifted);
+  const float the = BitsToF(kExp2[sb & 15]);
+  float r2 = AddR(red, zl2);
+  r2 = BitsToF(FToBits(r2) & 0xbfffffffu);
+  const float scale = BitsToF((sb << 19) & 0x7f800000u);
+  const float r_the = MulR(r2, the);
+  float q = FmaR(r2, BitsToF(0x3d6854cb), BitsToF(0x3e75f16c));
+  q = FmaR(r2, q, BitsToF(0x3f317222));
+  q = FmaR(r_the, q, the);
+  return MulR(scale, q);
+}
+
+bool NumpyUsesSvml() {
+#if defined(__linux__) && defined(__x86_64__) && \
+    (defined(__GNUC__) || defined(__clang__))
+  static const bool svml =
+      __builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512cd") &&
+      __builtin_cpu_supports("avx512bw") &&
+      __builtin_cpu_supports("avx512dq") && __builtin_cpu_supports("avx512vl");
+  return svml;
+#else
+  return false;
+#endif
+}
+
+// np.power(float32 x, float32 y) as numpy computes it on this host.
+float NumpyPowF32(float x, float y) {
+  if (NumpyUsesSvml()) {
+    if (const auto r = SvmlPowfMain(x, y)) return *r;
+  }
+  // libm powf (also SVML's scalar path for 0 / inf / NaN / negative x)
+  return std::pow(x, y);
+}
+
 // _triple_step: Conv -> depthwise Conv -> pointwise Conv cube-root balance.
 void TripleStep(const onnx::NodeProto& conv, const onnx::NodeProto& dw,
                 const onnx::NodeProto& pw, ArrMap* arr) {
@@ -800,9 +1009,7 @@ void TripleStep(const onnx::NodeProto& conv, const onnx::NodeProto& dw,
   };
   std::vector<float> s12(ch), s23(ch);
   for (size_t c = 0; c < ch; ++c) {
-    // np.power(float32, 1/3) runs numpy's vectorised float32 pow; std::pow
-    // can differ from it by one ulp.
-    const float cube = std::pow(m0[c] * m1[c] * m2[c], third);
+    const float cube = NumpyPowF32(m0[c] * m1[c] * m2[c], third);
     s12[c] = nan_to_one(m0[c] / cube);
     s23[c] = nan_to_one(cube / m2[c]);
   }

@@ -13,9 +13,9 @@
 // The arithmetic mirrors the numpy original's float32 order of operations
 // (including numpy's pairwise summation for the means that steer the bias
 // shrink factor and the adaptive stopping rule), so weights agree to the
-// last bit except where the original goes through numpy's vectorised
-// float32 `power` (the depthwise-triple cube root), which may differ by one
-// ulp.
+// last bit. That includes the depthwise-triple cube root, numpy's float32
+// `power`: the port reproduces numpy's choice between libm powf and Intel
+// SVML's AVX-512 kernel (see NumpyPowF32 in the .cpp).
 //
 // Every function takes the model by const reference and returns a new model;
 // `changed` (when non-null) reports whether any node or initializer was
