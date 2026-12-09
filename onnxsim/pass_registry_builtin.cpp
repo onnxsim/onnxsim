@@ -19,6 +19,7 @@
 #include "onnxsim.h"
 #include "pass_registry.h"
 #include "ported_passes.h"
+#include "ported_quark_qdq.h"
 #include "ported_analysis_checks.h"
 #include "ported_calib_correction.h"
 #include "ported_partition.h"
@@ -3877,6 +3878,7 @@ void RegisterEntryPointPasses() {
 void RegisterBuiltinPasses() {
   RegisterEntryPointPasses();
   RegisterPortedPasses();
+  RegisterQuarkQdqPasses();
   RegisterAnalysisChecksPasses();
   RegisterCalibCorrectionPasses();
   RegisterPartitionPasses();

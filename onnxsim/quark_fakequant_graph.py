@@ -45,11 +45,21 @@ output reads its input's) and its Q/DQ removal rules. The model pre-processing
 (BatchNormalization folding, ``ReduceMean`` -> ``GlobalAveragePool``, ...) is
 :meth:`ModelQuantizer._preprocess_block_flow`'s, before this module sees the graph;
 CLE is left to a ``CLEConfig``.
+
+:func:`apply_fake_quant_format` runs in C++ (``onnxsim/ported_quark_qdq.cpp``,
+registry pass ``apply_fake_quant_format``), so it is reachable from every binding;
+only the offline folding of constants (``fold_fn``, a numpy fake-quantizer) is done
+here, on the constants the pass lists. The helpers below (``_Plan``,
+``_refine_axes``, ``_make_node``, ``_make_half_pair``, ...) stay in Python for the
+modules that build on them (:mod:`onnxsim.full_qdq`,
+:mod:`onnxsim.quark_preset_graphs`).
 """
 
 from __future__ import annotations
 
+import json
 from typing import (
+    Any,
     Callable,
     Dict,
     Iterable,
@@ -65,7 +75,8 @@ import numpy as np
 import onnx
 from onnx import numpy_helper
 
-from onnxsim.quark_marking import opset_unquantized_ops, quark_sorted, skipped_nodes
+from onnxsim.passes import run_model_pass
+from onnxsim.quark_marking import opset_unquantized_ops, skipped_nodes
 
 COP_DOMAIN = "com.amd.quark"
 DQ_SUFFIX = "_DequantizeLinear_Output"
@@ -540,155 +551,57 @@ def apply_fake_quant_format(
             node_spec(const_dtype)  # validates the block format
         if fold_weights or not activations:
             raise ValueError("const_dtype nodes cannot be combined with folding")
-    m = onnx.ModelProto()
-    m.CopyFrom(model)
     fold = fold_weights or not activations
     if fold and fold_fn is None:
         raise ValueError("fold_fn is required to fold constants offline")
-    g = m.graph
-    excluded = set(exclude)
-    work = onnx.ModelProto()
-    work.CopyFrom(m)
-    if excluded:
-        keep = [
-            n
-            for n in work.graph.node
-            if n.name not in excluded and (not n.output or n.output[0] not in excluded)
-        ]
-        del work.graph.node[:]
-        work.graph.node.extend(keep)
-
-    plan = _Plan(m)
-    extra = HALF_EXTRA_OPS.get(dtype) if quantize_all_ops and not const_dtype else None
+    options: Dict[str, Any] = dict(
+        dtype=dtype,
+        activations=bool(activations),
+        fold_weights=bool(fold_weights),
+        exclude=[str(x) for x in exclude],
+        const_dtype=const_dtype,
+        quantize_all_ops=bool(quantize_all_ops),
+        attr_overrides=None
+        if attr_overrides is None
+        else json.dumps(_jsonable_attrs(attr_overrides)),
+        marking=marking is not None,
+        remove_after=None if remove_after is None else [str(x) for x in remove_after],
+    )
     if marking is not None:
-        quantized = plan.marked_tensors(
-            work,
-            marking.get("op_types"),  # type: ignore[arg-type]
-            bool(marking.get("force_no_input_check", True)),
+        op_types = marking.get("op_types")
+        options["marking_op_types"] = (
+            None if op_types is None else [str(x) for x in op_types]  # type: ignore
         )
-    else:
-        quantized = plan.quantized_tensors(work, extra)
-    if half:
-        # (structural rules of Quark's post-processing: they read the whole graph, the
-        # excluded nodes included)
-        fused = _fused_activation_inputs(m, plan.inits, remove_after)
-        quantized = [t for t in quantized if t not in fused]
-    axes = _refine_axes(m, set(quantized), plan.inits)
-    roots = plan.share_roots(work, quantized, marking) if marking is not None else {}
-    consts = [t for t in quantized if t in plan.inits]
-    acts = [t for t in quantized if t not in plan.inits]
-    if marking is not None and dtype == "bfloat16" and const_dtype is None:
-        # Quark's bfloat16 constants "avoid the NaN issue due to overflow": a tensor
-        # with a magnitude outside bfloat16's normal range is clipped into it (a zero
-        # stays zero)
-        for c in consts:
-            w = numpy_helper.to_array(plan.inits[c])
-            if (
-                w.dtype.kind == "f"
-                and w.size
-                and (
-                    np.max(np.abs(w)) > 3.38953139e38
-                    or np.min(np.abs(w)) < 1.17549435e-38
-                )
-            ):
-                clipped = (
-                    np.sign(w) * np.clip(np.abs(w), 1.17549435e-38, 3.38953139e38)
-                ).astype(w.dtype)
-                plan.inits[c].CopyFrom(numpy_helper.from_array(clipped, c))
-
-    def fake_quant(t: str, src: str, dst: str) -> List[onnx.NodeProto]:
-        """The node(s) quantizing tensor ``t``: ``src`` -> ``dst``."""
-        root = roots.get(t, t)
-        tensor_dtype = (
-            const_dtype if const_dtype is not None and root in plan.inits else dtype
+        options["force_no_input_check"] = bool(
+            marking.get("force_no_input_check", True)
         )
-        if tensor_dtype in HALF_DTYPES:
-            nodes, extra = _make_half_pair(tensor_dtype, src, dst, t, roots.get(t))
-            if t in plan.inits and plan.elem.get(t) == onnx.TensorProto.FLOAT16:
-                for initializer in extra:
-                    if initializer.data_type == onnx.TensorProto.FLOAT:
-                        initializer.CopyFrom(
-                            numpy_helper.from_array(
-                                numpy_helper.to_array(initializer).astype(np.float16),
-                                initializer.name,
-                            )
-                        )
-            g.initializer.extend(extra)
-            return nodes
-        return [
-            _make_node(
-                tensor_dtype,
-                src,
-                dst,
-                # Quark creates a sharing functional node without axis refinement.
-                1 if t in roots and root in plan.inits else axes[t],
-                t + "_DequantizeLinear",
-                attr_overrides,
+    m, info = run_model_pass("apply_fake_quant_format", model, **options)
+    if info["fold"]:
+        assert fold_fn is not None
+        # (the last initializer of a name, as the original's {name: tensor} map)
+        by_name = {t.name: t for t in m.graph.initializer}
+        for name, axis in info["fold"]:
+            t = by_name[name]
+            arr = numpy_helper.to_array(t)
+            t.CopyFrom(
+                numpy_helper.from_array(fold_fn(arr, axis).astype(np.float32), name)
             )
-        ]
+    return m
 
-    in_rename: Dict[str, str] = {}  # tensor -> what its consumers read instead
-    out_rename: Dict[str, str] = {}  # graph output -> what its producer writes
-    const_nodes: List[onnx.NodeProto] = []
-    for c in consts:
-        if fold:
-            assert fold_fn is not None
-            arr = numpy_helper.to_array(plan.inits[c])
-            plan.inits[c].CopyFrom(
-                numpy_helper.from_array(fold_fn(arr, axes[c]).astype(np.float32), c)
-            )
-        else:
-            in_rename[c] = c + DQ_SUFFIX
-            const_nodes += fake_quant(c, c, in_rename[c])
 
-    graph_outputs = {o.name for o in g.output}
-    act_nodes: Dict[str, List[onnx.NodeProto]] = {}  # tensor -> its node(s)
-    if activations:
-        for t in acts:
-            if t in graph_outputs:
-                out_rename[t] = t + Q_INPUT_SUFFIX
-                act_nodes[t] = fake_quant(t, out_rename[t], t)
-            else:
-                in_rename[t] = t + DQ_SUFFIX
-                act_nodes[t] = fake_quant(t, t, in_rename[t])
-
-    # -- rewire (every consumer reads the dequantized tensor; a graph output's
-    # producer writes the pre-quantization name) ---------------------------------
-    nodes = list(g.node)
-    produced: Set[str] = {o for n in nodes for o in n.output}
-    originals: Dict[int, List[str]] = {}
-    for n in nodes:
-        originals[id(n)] = list(n.output)
-        for i, x in enumerate(n.input):
-            if x in in_rename:
-                n.input[i] = in_rename[x]
-        for i, o in enumerate(n.output):
-            if o in out_rename:
-                n.output[i] = out_rename[o]
-
-    # -- order: constants' nodes and graph-input nodes first, every other
-    # activation's node(s) right after its producer ------------------------------
-    ordered: List[onnx.NodeProto] = list(const_nodes)
-    for t in acts:
-        if t in act_nodes and t not in produced:  # a graph input
-            ordered += act_nodes[t]
-    for n in nodes:
-        ordered.append(n)
-        for o in originals[id(n)]:
-            if o in act_nodes:
-                ordered += act_nodes[o]
-    del g.node[:]
-    g.node.extend(ordered)
-    if (const_nodes or act_nodes) and not any(
-        o.domain == COP_DOMAIN for o in m.opset_import
-    ):
-        m.opset_import.append(onnx.helper.make_opsetid(COP_DOMAIN, 1))
-    if marking is not None:
-        # (Quark's quantizers end with ``clean_initializers``: a constant nothing
-        # reads any more -- one the pre-processing left behind -- is dropped)
-        drop_unused_initializers(m)
-    # (Quark's quantizers end with its own topological sort)
-    return quark_sorted(m)
+def _jsonable_attrs(value: Any) -> Any:
+    """``attr_overrides`` as JSON: numpy scalars, tuples and bytes unwrapped."""
+    if isinstance(value, Mapping):
+        return {str(k): _jsonable_attrs(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_jsonable_attrs(v) for v in value]
+    if isinstance(value, np.ndarray):
+        return _jsonable_attrs(value.tolist())
+    if isinstance(value, np.generic):
+        return value.item()
+    if isinstance(value, bytes):
+        return value.decode("utf-8")
+    return value
 
 
 __all__ = [
