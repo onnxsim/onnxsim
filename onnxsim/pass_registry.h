@@ -120,6 +120,9 @@ class PassArgs {
       const std::string& name) const;
   std::unordered_map<std::string, std::pair<float, float>> GetRangeMap(
       const std::string& name) const;
+  // Same, keeping the JSON numbers' full double precision.
+  std::unordered_map<std::string, std::pair<double, double>> GetRangeMapF64(
+      const std::string& name) const;
 
   std::optional<int64_t> GetOptionalInt(const std::string& name) const;
   std::optional<double> GetOptionalFloat(const std::string& name) const;

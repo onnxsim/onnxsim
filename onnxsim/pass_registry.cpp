@@ -246,6 +246,16 @@ std::unordered_map<std::string, std::pair<float, float>> PassArgs::GetRangeMap(
   return out;
 }
 
+std::unordered_map<std::string, std::pair<double, double>>
+PassArgs::GetRangeMapF64(const std::string& name) const {
+  std::unordered_map<std::string, std::pair<double, double>> out;
+  for (const auto& kv : Get(name).AsObject(name)) {
+    const auto& r = kv.second.AsArray(name);
+    out[kv.first] = {r.at(0).AsDouble(name), r.at(1).AsDouble(name)};
+  }
+  return out;
+}
+
 std::optional<int64_t> PassArgs::GetOptionalInt(const std::string& name) const {
   if (!Has(name)) return std::nullopt;
   return GetInt(name);

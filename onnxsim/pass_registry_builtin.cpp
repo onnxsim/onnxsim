@@ -19,6 +19,8 @@
 #include "onnxsim.h"
 #include "pass_registry.h"
 #include "ported_passes.h"
+#include "ported_quark_misc.h"
+#include "ported_qdq_graph.h"
 
 namespace onnxsim {
 
@@ -3869,6 +3871,8 @@ void RegisterEntryPointPasses() {
 void RegisterBuiltinPasses() {
   RegisterEntryPointPasses();
   RegisterPortedPasses();
+  RegisterQuarkMiscPasses();
+  RegisterQdqGraphPasses();
 }
 
 }  // namespace onnxsim
