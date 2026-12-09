@@ -250,9 +250,15 @@ def test_fp16_to_fp32_widens_exactly_including_specials():
     out = qt.convert_fp16_to_fp32(model)
     got = _inits(out)["w"]
     assert got.dtype == np.float32
-    np.testing.assert_array_equal(
-        got.view(np.uint32), w.astype(np.float32).view(np.uint32)
+    # Exact float32 bit patterns, spelled out rather than taken from numpy's
+    # astype: numpy widens the signaling NaN 0x7C01 in software on x86
+    # (payload kept, still signaling) but with the CPU's conversion on ARM64,
+    # which sets the quiet bit. The C++ port widens bit-exactly everywhere.
+    expected = np.array(
+        [0x3F800000, 0x7F800000, 0xFF800000, 0x7F802000, 0x33800000, 0x80000000],
+        np.uint32,
     )
+    np.testing.assert_array_equal(got.view(np.uint32), expected)
     assert out.graph.input[0].type.tensor_type.elem_type == onnx.TensorProto.FLOAT
 
 
