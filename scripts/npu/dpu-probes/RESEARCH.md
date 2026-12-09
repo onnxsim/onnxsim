@@ -1885,3 +1885,55 @@ paragraph 1.00 for all. Jacobi drafts (each row past the first rejected draft gu
 
 Not levers here: the NPU reports one tile (`NPU_MAX_TILES` 1 from OpenVINO's NPU plugin, Core 3 304), and it runs at
 its 1850-1900 MHz maximum through a decode (`npu_current_frequency_mhz`).
+
+### What a pass uses of the NPU, and draft heads in the LM head (`medusa_head.py`, `medusa_train.py`, `run --medusa`)
+
+**Utilization.** One int4 MatMul [1, M, 2560] x [2560, 10240] (the compiler's blob, `peak.py`-style sweep, medians):
+
+| rows M | ms | G multiply-adds a second | |
+|---|---|---|---|
+| 1 | 0.571 | 46 | weight-bound |
+| 4 | 0.564 | 186 | |
+| 16 | 0.554 | 757 | |
+| 64 | 1.017 | 1650 | |
+| 2048 | 18.97 | 2830 | still rising |
+
+Up to 16 rows cost one row's time; the fp16 peak is at least 2.8 T multiply-adds a second. A 4-row decode pass does about
+350 G (12 % of that), counting only the tokens a pass keeps about 4 %. The weights stream from DDR at about 36 GB/s during
+the layers (1.17 GB of int4 in 32.3 ms), at least what all the host's cores read together (numpy, 1 to 4 threads: 16.5,
+32.3, 30.3, 33.6 GB/s). The DPU's weight intake binds first (a build loading only the weights' records is no faster, above),
+DDR right after it: more weight bytes a second is not to be had, more tokens per weight read is.
+
+**Draft heads.** Medusa heads: head k maps the final norm's output h to y = h + silu(W_k h + b_k) and the LM head reads
+y as a guess of the token k + 1 after the one h picks. `medusa_head.py` puts three of them (W int4 per column, 20 M
+weights) into the int4 head's graph: hn of the R rows, the three heads' rows after them, one MatMul by the LM head's
+weights for all 16 rows. 3.92 ms a run against the 4-row head's 3.73; every row's argmax the numpy reference's (relative
+error 0.0003-0.0008). The next pass's drafts are the heads' guesses after the last kept row, read off the head's output.
+
+Training (`medusa_train.py`, on an RTX 5050): the checkpoint on the GPU with the NPU build's int4 GPTQ matrices and LM
+head dequantized into it, so that its greedy choices are the NPU's (it gives the NPU's ja->en translation word for word);
+24000 paragraphs of Wikipedia and FineWeb (ja->en, en->ja) translated greedily (23040 kept, 703 K tokens, ~45 min);
+its final-norm outputs at every generated position; the heads trained with the LM head frozen (cross entropy on the
+generated tokens, 3 epochs, 6 min). Held-out tokens a pass of 4 rows: 1.60 as a chain (heads' top-1 0.44, 0.18, 0.10).
+The first try, trained on the bf16 model's Wikipedia translations, gave 1.29-1.36 on the device.
+
+**A tree in the block** (`plamo_decode.Ours.feed(parents=...)`). The third head's guess rarely stays (3-10 %); the first
+head's second best is right about as often as its best is wrong times 0.2. The 3 draft rows become [a1, a2 after a1, b1
+beside a1]: row r sits at position pos + its depth (cos and sin are the host's), sees only its ancestors in the block
+(the mask's block columns, rewritten when the tree changes) and, in a window layer, its depth's oldest slots
+(`Slots.row_mask(p, depth)`); when b1 stays, its k and v are copied into the slot of position pos + 1 after the pass
+(`move_rows`). Offline 1.68 tokens a pass against the chain's 1.60. `--no-tree` keeps chains.
+
+**Device** (windowed int4 build `c-i4w`; ms per generated token, two runs each where given; every translation the same
+as greedy decoding's):
+
+| text | greedy | `--spec` | `--medusa`, chain | `--medusa`, tree | `--spec --medusa` (tree) |
+|---|---|---|---|---|---|
+| the Japanese paragraph -> en, 50 tokens | 39.4 | | 29.4, 29.2 (1.36 a pass) | 30.2, 29.0 (1.40) | |
+| a news paragraph -> ja, 37 tokens | 38.6 | | 27.7, 27.5 (1.44) | 24.8, 24.2 (1.64) | |
+| the first 3000 characters of the GPL v3 -> ja, 300 tokens | 40.6 | 34.3 (1.15) | | 27.6 (1.47) | 26.1 (1.55) |
+
+`--check` with the tree: 49 of 50 and 35 of 37 the reference's greedy choices, logit error median 0.1746 / 0.1802, as
+greedy decoding (0.1745 / 0.1804). With `--spec` as well, a lookup match shorter than 2 tokens no longer drafts
+(`PLAMO_LOOKUP_MIN`; 1: 31.1 ms and 1.40 a pass on the GPL text, 2: 188 passes, 3: 193, 4: 194): one or two tokens of
+context guess worse than the heads.
