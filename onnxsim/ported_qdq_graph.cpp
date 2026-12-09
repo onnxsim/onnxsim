@@ -24,6 +24,7 @@
 #include "onnx/defs/schema.h"
 #include "onnx/shape_inference/implementation.h"
 #include "pass_registry.h"
+#include "raw_data_le.h"
 
 namespace onnxsim {
 
@@ -184,7 +185,7 @@ std::vector<float> ReadFloats(const onnx::TensorProto& t) {
       throw std::invalid_argument("initializer '" + t.name() +
                                   "' raw_data size mismatch");
     }
-    if (n > 0) std::memcpy(out.data(), t.raw_data().data(), out.size() * 4);
+    out = DecodeLE<float>(t.raw_data());
   } else {
     if (t.float_data_size() != n) {
       throw std::invalid_argument("initializer '" + t.name() +
@@ -204,9 +205,7 @@ onnx::TensorProto MakeTensor(const std::string& name,
   for (int64_t d : dims) t.add_dims(d);
   t.set_data_type(elem_type);
   t.set_name(name);
-  std::string raw(values.size() * sizeof(T), '\0');
-  if (!values.empty()) std::memcpy(raw.data(), values.data(), raw.size());
-  t.set_raw_data(std::move(raw));
+  t.set_raw_data(EncodeLE<T>(values));
   return t;
 }
 
