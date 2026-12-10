@@ -109,7 +109,7 @@ constexpr uint32_t kMaxProfileDetailBytes = 512;
 constexpr uint32_t kMaxProfileEvents = 256;
 constexpr uint32_t kMaxArtifactIdBytes = 256;
 constexpr uint32_t kMaxManifestBytes = 64 * 1024;
-constexpr uint32_t kMaxTensors = 32;
+constexpr uint32_t kMaxTensors = 256;  // a whole decoder in one program: PLaMo 3 is 24 layers x 2 caches + inputs
 constexpr uint32_t kMaxRank = 8;
 constexpr uint64_t kMaxTensorBytes = 256ull * 1024ull * 1024ull;
 // 2 GB: a whole decoder's artifact (PLaMo 3's 24 layers + head, int4, ~1.4 GB) loads as one program
