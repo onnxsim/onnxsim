@@ -20,18 +20,21 @@ Baselines built by :mod:`onnxsim.quark_fakequant_graph` already use Quark's
 names. Graph shapes outside what the probes covered may still rename
 differently; a key that does not match is then treated as a stale cache, which
 is the safe direction.
+
+The renaming and the digest run in C++ (the ``quark_amp_named_nodes`` and
+``quark_amp_cache_key`` passes of ``onnxsim/ported_quark_calib.cpp``; the key
+is the same SHA-256 over the same UTF-8 text); the ``QLayerConfig.to_dict``
+rendering of ``quark_compat`` objects stays here.
 """
 
 from __future__ import annotations
 
-import hashlib
 import json
-import re
 from typing import Any, Dict, Iterable, List, Sequence, Tuple
 
 import onnx
 
-_DQ_NAME = re.compile(r"^(?P<base>.*)/qdq\d+/")
+from onnxsim.passes import run_pass
 
 #: onnxsim dtype -> the ``data_type`` Quark's ``QTensorConfig.to_dict`` shows
 _DATA_TYPE = {
@@ -123,15 +126,21 @@ def cache_key(
 ) -> str:
     """Quark's ``compute_cache_key`` over ``(name, op_type, inputs, outputs)``
     node tuples."""
-    parts: List[str] = [
-        f"{name}|{op}|{','.join(ins)}|{','.join(outs)}"
-        for name, op, ins, outs in sorted(nodes, key=lambda n: (n[0], n[1]))
-    ]
-    parts.append("target_op_type:" + ",".join(sorted(target_op_types)))
-    parts.append("target_layer_config:" + config_repr)
-    parts.append("include_layers:" + ",".join(sorted(include_layers)))
-    parts.append("exclude_layers:" + ",".join(sorted(exclude_layers)))
-    return hashlib.sha256("\n".join(parts).encode()).hexdigest()
+    nodes_json = json.dumps(
+        [[name, op, list(ins), list(outs)] for name, op, ins, outs in nodes]
+    )
+    return run_pass(
+        "quark_amp_cache_key",
+        nodes_json=nodes_json,
+        target_op_types=list(target_op_types),
+        target_config_repr=config_repr,
+        include_layers=list(include_layers),
+        exclude_layers=list(exclude_layers),
+    ).info["key"]
+
+
+def _nodes(info: Dict[str, Any]) -> List[Tuple[str, str, List[str], List[str]]]:
+    return [(n, op, list(ins), list(outs)) for n, op, ins, outs in info["nodes"]]
 
 
 def quark_named_nodes(
@@ -140,98 +149,7 @@ def quark_named_nodes(
     """``(name, op_type, inputs, outputs)`` of every node of ``model`` with
     Quark's quantizer naming (see the module docstring). A model that is
     already Quark-named (float / block baselines) comes back unchanged."""
-    g = model.graph
-    nodes = list(g.node)
-    inits = {t.name: t for t in g.initializer}
-    graph_outs = {o.name for o in g.output}
-    cons: Dict[str, List[onnx.NodeProto]] = {}
-    for n in nodes:
-        for x in n.input:
-            cons.setdefault(x, []).append(n)
-
-    tensor: Dict[str, str] = {}  # old tensor name -> Quark's
-    node_name: Dict[int, str] = {}
-    init_name: Dict[str, str] = {}  # scale / zero point initializer -> Quark's
-
-    def qdq_nodes():
-        for n in nodes:
-            if n.op_type == "QuantizeLinear" and n.input[0] not in inits:
-                dq = next(
-                    (
-                        c
-                        for c in cons.get(n.output[0], [])
-                        if c.op_type == "DequantizeLinear"
-                    ),
-                    None,
-                )
-                if dq is not None:
-                    yield n, dq
-
-    # activation pairs -- the tensor ``A`` is the Q's data input without onnxsim's
-    # ``/f`` suffix; the pair is named after it
-    for q, dq in qdq_nodes():
-        data = q.input[0]
-        a = (
-            data[:-2]
-            if data.endswith("/f") and data not in {i.name for i in g.input}
-            else data
-        )
-        is_out = a in graph_outs
-        if data != a or is_out:
-            tensor[data] = a + "_QuantizeLinear_Input" if is_out else a
-        q_out = a + "_QuantizeLinear_Output"
-        tensor[q.output[0]] = q_out
-        tensor[dq.output[0]] = a if is_out else a + "_DequantizeLinear_Output"
-        node_name[id(q)] = a + "_QuantizeLinear"
-        node_name[id(dq)] = a + "_DequantizeLinear"
-        # the pair's parameters belong to its tensor unless an earlier pair
-        # already owns them (pass-through ops share them)
-        for idx, suffix in ((1, "_scale"), (2, "_zero_point")):
-            if len(q.input) > idx:
-                init_name.setdefault(q.input[idx], a + suffix)
-                init_name.setdefault(dq.input[idx], init_name[q.input[idx]])
-    # folded constants: a DequantizeLinear over initializer codes
-    for n in nodes:
-        if n.op_type != "DequantizeLinear" or n.input[0] not in inits:
-            continue
-        m = _DQ_NAME.match(n.output[0])
-        base = m.group("base") if m else n.output[0]
-        zp = inits.get(n.input[2]) if len(n.input) > 2 else None
-        is_bias = zp is not None and zp.data_type == onnx.TensorProto.INT32
-        node_name[id(n)] = base + "_DequantizeLinear"
-        if is_bias:
-            tensor[n.output[0]] = base
-            tensor[n.input[0]] = base + "_quantized"
-            if len(n.input) > 1:
-                tensor[n.input[1]] = base + "_quantized_scale"
-            if len(n.input) > 2:
-                tensor[n.input[2]] = base + "_quantized_zero_point"
-        else:
-            tensor[n.output[0]] = base + "_DequantizeLinear_Output"
-            tensor[n.input[0]] = base + "_quantized"
-            if len(n.input) > 1:
-                tensor[n.input[1]] = base + "_scale"
-            if len(n.input) > 2:
-                tensor[n.input[2]] = base + "_zero_point"
-    for old, new in init_name.items():
-        tensor[old] = new
-
-    def plain(name: str) -> str:
-        # nodes onnxsim inserts after a float tensor ``t/f`` (the NPU CNN
-        # rewrites: ``t_Mul`` and its ``t_Scale``) are named after ``t`` in Quark
-        return name.replace("/f_", "_")
-
-    out = []
-    for n in nodes:
-        out.append(
-            (
-                node_name.get(id(n)) or plain(n.name),
-                n.op_type,
-                [tensor[x] if x in tensor else plain(x) for x in n.input],
-                [tensor[o] if o in tensor else plain(o) for o in n.output],
-            )
-        )
-    return out
+    return _nodes(run_pass("quark_amp_named_nodes", model).info)
 
 
 def quark_cache_key(
@@ -243,13 +161,14 @@ def quark_cache_key(
 ) -> str:
     """Quark's cache key of ``model`` (an onnxsim baseline) for a
     ``target_layer_config`` of ``quark_compat`` objects."""
-    return cache_key(
-        quark_named_nodes(model),
-        target_op_types,
-        target_config_repr(target),
-        include_layers,
-        exclude_layers,
-    )
+    return run_pass(
+        "quark_amp_named_nodes",
+        model,
+        target_config_repr=target_config_repr(target),
+        target_op_types=list(target_op_types),
+        include_layers=list(include_layers),
+        exclude_layers=list(exclude_layers),
+    ).info["key"]
 
 
 __all__: Any = [
