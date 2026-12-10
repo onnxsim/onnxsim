@@ -247,6 +247,52 @@ onnx::ModelProto QdqToMsDomain(const onnx::ModelProto& model, bool* changed) {
 // ---------------------------------------------------------------------------
 // _match_nodes
 
+// Rewrite ECMAScript identity escapes of punctuation (\. \/ \( ...) into
+// equivalent forms that do not go through the standard library's identity-
+// escape check: outside a character class `\.` becomes `[.]`, inside one the
+// escape is dropped (`[\.]` -> `[.]`). libc++ as shipped with llvm-mingw
+// (the Windows wheel's toolchain) rejects `\.` with error_escape although
+// it is valid ECMAScript; libstdc++ and Apple's libc++ accept it. Escapes
+// whose meaning a bracket would change (\\ \[ \] \^ \-) and every
+// letter/digit escape (\d \w \b \1 ...) are passed through unchanged.
+static std::string NormalizeIdentityEscapes(const std::string& p) {
+  static const std::string kPunct = ".*+?(){}|/$,:;=!@#%&~'\"<>`_";
+  std::string out;
+  out.reserve(p.size() + 8);
+  bool in_class = false;
+  for (size_t i = 0; i < p.size(); ++i) {
+    const char c = p[i];
+    if (c == '\\' && i + 1 < p.size()) {
+      const char e = p[i + 1];
+      if (kPunct.find(e) != std::string::npos) {
+        if (in_class) {
+          out += e;
+        } else {
+          out += '[';
+          out += e;
+          out += ']';
+        }
+      } else {
+        out += c;
+        out += e;
+      }
+      ++i;
+      continue;
+    }
+    if (!in_class && c == '[') {
+      in_class = true;
+      out += c;
+      // a leading ^ and a leading ] belong to the class
+      if (i + 1 < p.size() && p[i + 1] == '^') out += p[++i];
+      if (i + 1 < p.size() && p[i + 1] == ']') out += p[++i];
+      continue;
+    }
+    if (in_class && c == ']') in_class = false;
+    out += c;
+  }
+  return out;
+}
+
 std::vector<std::string> MatchQuarkNodes(
     const onnx::ModelProto& model, const std::vector<std::string>& patterns) {
   std::vector<std::string> out;
@@ -261,7 +307,7 @@ std::vector<std::string> MatchQuarkNodes(
     }
     std::regex re;
     try {
-      re = std::regex(p, std::regex::ECMAScript);
+      re = std::regex(NormalizeIdentityEscapes(p), std::regex::ECMAScript);
     } catch (const std::regex_error& e) {
       throw std::invalid_argument("invalid pattern " + PyRepr(p) + ": " +
                                   e.what());
