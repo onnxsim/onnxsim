@@ -22,6 +22,7 @@
 #include "ported_calib_correction.h"
 #include "ported_fp_error.h"
 #include "ported_full_qdq.h"
+#include "ported_fusion.h"
 #include "ported_gguf_reconstruct.h"
 #include "ported_graph_grad.h"
 #include "ported_graph_misc.h"
@@ -3892,6 +3893,7 @@ void RegisterEntryPointPasses() {
 void RegisterBuiltinPasses() {
   RegisterEntryPointPasses();
   RegisterPortedPasses();
+  RegisterFusionPasses();
   RegisterGraphMiscPasses();
   RegisterQwenDrivePlanningPasses();
   RegisterZonotopePasses();

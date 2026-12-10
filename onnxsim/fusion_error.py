@@ -26,15 +26,18 @@ Assumptions, all inherited from :mod:`onnxsim.fp_error`:
 * the two graphs have identical input and output names and shapes.
 
 The bound is sound, not tight: intervals and zonotopes widen with depth.
+
+The analysis is the ``fusion_error_bound`` C++ pass of the pass registry
+(``onnxsim/ported_fusion.cpp``), composed of the ``fp_error``, ``zonotope`` and
+``interval`` ports.
 """
 
 from typing import Dict, Optional, Tuple
 
-import numpy as np
 import onnx
 
 from . import fp_error as _fp_error
-from . import interval as _interval
+from .passes import run_pass
 
 
 def fusion_error_bound(
@@ -48,51 +51,33 @@ def fusion_error_bound(
     Returns ``{"outputs": {name: {...}}, "worst_absolute": float, "worst_ulps": float,
     "notes": [...]}``. Each output entry has ``absolute``, ``ulps``, ``real_difference``,
     ``roundoff_original`` and ``roundoff_fused``. ``inf`` means the analysis could not bound it.
+
+    Runs the ``fusion_error_bound`` C++ pass (``onnxsim.run_pass``); ``input_ranges``
+    travel to it as ``onnxsim.range.*`` annotations on both models.
     """
-    if precision not in _fp_error.PRECISIONS:
-        raise ValueError(
-            f"unknown precision {precision!r}; expected one of {sorted(_fp_error.PRECISIONS)}"
-        )
-    orig_outputs = [o.name for o in original.graph.output]
-    fused_outputs = [o.name for o in fused.graph.output]
-    if orig_outputs != fused_outputs:
-        raise ValueError(f"graph outputs differ: {orig_outputs} vs {fused_outputs}")
-
-    tol = _fp_error.tolerance_for(original, fused, input_ranges, precision)
-    magnitudes = _interval.propagate(original, input_ranges).intervals
-    u = _fp_error.PRECISIONS[precision].u
-
+    res = run_pass(
+        "fusion_error_bound",
+        _fp_error._with_ranges(original, input_ranges),
+        _fp_error._with_ranges(fused, input_ranges),
+        precision=precision,
+    )
+    info = res.info  # non-finite numbers arrive as "inf" / "nan", which float() reads
     outputs: Dict[str, dict] = {}
-    for name in orig_outputs:
-        absolute = tol.atol[name]
-        mag = _magnitude(magnitudes.get(name))
+    for name in info["output_order"]:
+        entry = info["outputs"][name]
         outputs[name] = {
-            "absolute": absolute,
-            "ulps": _ulps(absolute, u, mag),
-            "real_difference": tol.real_difference[name],
-            "roundoff_original": tol.roundoff_orig[name],
-            "roundoff_fused": tol.roundoff_simplified[name],
+            key: float(entry[key])
+            for key in (
+                "absolute",
+                "ulps",
+                "real_difference",
+                "roundoff_original",
+                "roundoff_fused",
+            )
         }
     return {
         "outputs": outputs,
-        "worst_absolute": tol.worst,
-        "worst_ulps": max((o["ulps"] for o in outputs.values()), default=0.0),
-        "notes": list(tol.notes),
+        "worst_absolute": float(info["worst_absolute"]),
+        "worst_ulps": float(info["worst_ulps"]),
+        "notes": list(info["notes"]),
     }
-
-
-def _magnitude(iv) -> float:
-    if iv is None:
-        return float("inf")
-    lo, hi = iv
-    if np.size(lo) == 0:
-        return 0.0
-    return float(np.max(np.maximum(np.abs(lo), np.abs(hi))))
-
-
-def _ulps(absolute: float, u: float, magnitude: float) -> float:
-    if absolute == 0.0:
-        return 0.0
-    if not np.isfinite(absolute) or not np.isfinite(magnitude) or magnitude == 0.0:
-        return float("inf")
-    return absolute / (u * magnitude)
