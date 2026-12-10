@@ -36,6 +36,7 @@
 #include "ported_quark_qdq.h"
 #include "ported_quark_rotation.h"
 #include "ported_quark_tools.h"
+#include "ported_qwen_drive_planning.h"
 #include "ported_range_opt.h"
 #include "ported_reconstruct.h"
 #include "ported_shape_cost.h"
@@ -3890,6 +3891,7 @@ void RegisterEntryPointPasses() {
 void RegisterBuiltinPasses() {
   RegisterEntryPointPasses();
   RegisterPortedPasses();
+  RegisterQwenDrivePlanningPasses();
   RegisterZonotopePasses();
   RegisterRangeOptPasses();
   RegisterShapeCostPasses();
