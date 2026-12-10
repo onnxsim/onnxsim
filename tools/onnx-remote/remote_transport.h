@@ -101,7 +101,8 @@ constexpr uint32_t kMaxManifestBytes = 64 * 1024;
 constexpr uint32_t kMaxTensors = 32;
 constexpr uint32_t kMaxRank = 8;
 constexpr uint64_t kMaxTensorBytes = 256ull * 1024ull * 1024ull;
-constexpr uint64_t kMaxMessageBytes = 512ull * 1024ull * 1024ull;
+// 2 GB: a whole decoder's artifact (PLaMo 3's 24 layers + head, int4, ~1.4 GB) loads as one program
+constexpr uint64_t kMaxMessageBytes = 2048ull * 1024ull * 1024ull;
 constexpr uint64_t kMaxArtifactBytes = kMaxMessageBytes;
 
 int listen_tcp(uint16_t port, int backlog = 16);

@@ -16,6 +16,16 @@
 // An artifact is TGHX<arch>\0 (TGHXV65\0, TGHXV69\0, ...: the DSP arch the skel is built for; the container and the tg_graph ABI
 // are the same), u32 file count, then per file u32 name length, name, u64 size, bytes: tg_graph.so (the skel), blob.bin (weights)
 // and program.txt (the I/O contract; see tinygrad's examples/openpilot/dsp_graph_v65.py and examples/dsp_graph_onnx.py).
+//
+// FastRPC per-call overhead (each tg_graph_run): with the Arm CPUs free to enter deep idle while a program runs, the DSP's
+// reply waits for a CPU to wake up (~1.3-1.7 ms exit latency on the Radxa Dragon Q8B). --rpc-latency asks libcdsprpc for a
+// latency QoS on every program handle (DSPRPC_CONTROL_LATENCY; no root needed): pm (the default) = PM QoS while RPCs are
+// active, adaptive = the driver predicts the completion, poll[:US] = the CPU polls for the reply, off. On the Q8B (PLaMo 3, four
+// ~22 ms programs a pass) pm and adaptive took the overhead from 11.3 to 9.7 ms a pass; poll is refused (512) after the first
+// handle and gained nothing. Pinning the worker and the IPCC interrupt to one CPU with deep idle off (root:
+// nfcxx tools/hexagon-llm/common/board_low_latency.sh) takes it to 3.0 ms; with pm on top, 2.8.
+// --rpcmem passes the input and output buffers as rpcmem (ION / dmabuf) buffers kept per program, which FastRPC maps instead of
+// copying. Off by default: on the Q8B it saved nothing measurable for PLaMo 3's ~100 KB in / few KB out a call.
 #include "remote_transport.h"
 
 #include <algorithm>
@@ -56,7 +66,36 @@ struct Program {
   std::vector<std::pair<int, int>> states;  // (output index, input ONNX index)
   bool ran = false;  // a run has completed: the state on the DSP is valid
   remote_handle64 handle = 0;
+  // rpcmem input / output buffers kept across runs (grown on demand)
+  uint8_t* in_buf = nullptr; size_t in_cap = 0;
+  uint8_t* out_buf = nullptr; size_t out_cap = 0;
+  ~Program();
 };
+
+// rpcmem (libcdsprpc): ION / dmabuf buffers FastRPC passes to the DSP by mapping, not by copy
+extern "C" {
+void* rpcmem_alloc(int heapid, uint32_t flags, int size) __attribute__((weak));
+void rpcmem_free(void* po) __attribute__((weak));
+}
+int kRpcmemHeapSystem = 25;   // RPCMEM_HEAP_ID_SYSTEM
+uint32_t kRpcmemCached = 1;   // RPCMEM_DEFAULT_FLAGS
+bool g_rpcmem = false;
+// DSPRPC_CONTROL_LATENCY mode (enum remote_rpc_latency_flags) and latency (us; for RPC_POLL_QOS the polling time, max 10000)
+uint32_t g_rpc_qos = RPC_PM_QOS, g_rpc_latency_us = 100;
+
+uint8_t* rpc_buffer(uint8_t*& buf, size_t& cap, size_t need) {
+  if (need <= cap && buf) return buf;
+  if (buf) { rpcmem_free(buf); buf = nullptr; cap = 0; }
+  const size_t n = std::max<size_t>((need + 4095) / 4096 * 4096, 4096);
+  if (g_rpcmem && rpcmem_alloc && n <= 0x7fffffff) buf = static_cast<uint8_t*>(rpcmem_alloc(kRpcmemHeapSystem, kRpcmemCached, static_cast<int>(n)));
+  if (buf) cap = n;
+  return buf;
+}
+
+Program::~Program() {
+  if (in_buf) rpcmem_free(in_buf);
+  if (out_buf) rpcmem_free(out_buf);
+}
 
 fs::path g_cache_dir = "/data/local/tmp/onnx-remote-hexagon";
 int g_threads_override = 0;
@@ -181,6 +220,12 @@ bool load(const std::string& id, const std::vector<uint8_t>& artifact, Response&
   auto attempt = [&]() -> int {
     int rc = tg_graph_open(uri.c_str(), &program->handle);
     if (rc) { response.error = "FastRPC open of " + so_name + " failed: " + std::to_string(rc); return rc; }
+    if (g_rpc_qos != RPC_DISABLE_QOS) {
+      remote_rpc_control_latency lat = {g_rpc_qos, g_rpc_latency_us};
+      const int qrc = remote_handle64_control(program->handle, DSPRPC_CONTROL_LATENCY, &lat, sizeof(lat));
+      if (qrc) std::cerr << "DSPRPC_CONTROL_LATENCY (" << g_rpc_qos << ", " << g_rpc_latency_us << " us) on " << so_name
+                         << " failed: " << qrc << '\n';
+    }
     for (size_t at = 0; at < bn || at == 0; at += kChunk) {
       const size_t n = std::min(kChunk, bn - at);
       rc = tg_graph_load(program->handle, static_cast<int>(at), static_cast<int>(bn), artifact.data() + boff + at, static_cast<int>(n));
@@ -315,13 +360,20 @@ Response execute(const Request& request) {
   for (size_t k = 0; k < p.states.size(); ++k)
     if (from_resident[static_cast<size_t>(p.states[k].second)]) omit[static_cast<size_t>(p.states[k].first)] = true;
   for (size_t k = 0; k < p.outputs.size(); ++k) if (!omit[k]) out_bytes += slot(p.outputs[k]);
-  std::vector<uint8_t> out(out_bytes);
+  std::vector<uint8_t> out_heap;
+  uint8_t* out = rpc_buffer(p.out_buf, p.out_cap, out_bytes);
+  if (!out) { out_heap.resize(out_bytes); out = out_heap.data(); }
+  const uint8_t* in = packed.data();
+  if (!packed.empty() && rpc_buffer(p.in_buf, p.in_cap, packed.size())) {
+    std::memcpy(p.in_buf, packed.data(), packed.size());
+    in = p.in_buf;
+  }
   const bool detailed = request.profiling == ProfilingLevel::Detailed;
   std::vector<uint64_t> times(detailed ? 1 + static_cast<size_t>(p.ncalls) : 1);
   const int threads = g_threads_override > 0 ? g_threads_override : p.threads;
   const uint64_t run0 = now_us();
-  int rc = tg_graph_run(p.handle, 0, p.ncalls, threads, flags, packed.data(), static_cast<int>(packed.size()), out.data(),
-                        static_cast<int>(out.size()), reinterpret_cast<uint64*>(times.data()), static_cast<int>(times.size()));
+  int rc = tg_graph_run(p.handle, 0, p.ncalls, threads, flags, in, static_cast<int>(packed.size()), out,
+                        static_cast<int>(out_bytes), reinterpret_cast<uint64*>(times.data()), static_cast<int>(times.size()));
   if (rc) { response.error = "tg_graph_run failed: " + std::to_string(rc); return response; }
   p.ran = true;
   profile(response, request, "hexagon_run", run0 - t0, now_us() - run0,
@@ -356,9 +408,9 @@ Response execute(const Request& request) {
       t.shape = {0};
     } else if (o.dtype == 1) {
       t.data.resize(o.elements);
-      std::memcpy(t.data.data(), out.data() + offsets[k], n);
+      std::memcpy(t.data.data(), out + offsets[k], n);
     } else {
-      t.raw_data.assign(out.data() + offsets[k], out.data() + offsets[k] + n);
+      t.raw_data.assign(out + offsets[k], out + offsets[k] + n);
     }
     response.outputs.push_back(std::move(t));
   }
@@ -375,8 +427,22 @@ int main(int argc, char** argv) {
     if (a == "--port" && i + 1 < argc) port = static_cast<uint16_t>(std::strtoul(argv[++i], nullptr, 10));
     else if (a == "--cache-dir" && i + 1 < argc) g_cache_dir = argv[++i];
     else if (a == "--threads" && i + 1 < argc) g_threads_override = std::atoi(argv[++i]);
-    else {
-      std::cout << "usage: onnx-remote-hexagon-worker [--port PORT] [--cache-dir DIR] [--threads N]\n";
+    else if (a == "--rpcmem") g_rpcmem = true;
+    else if (a == "--no-rpcmem") g_rpcmem = false;
+    else if (a == "--rpcmem-heap" && i + 1 < argc) kRpcmemHeapSystem = std::atoi(argv[++i]);
+    else if (a == "--rpcmem-flags" && i + 1 < argc) kRpcmemCached = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 0));
+    else if (a == "--rpc-latency" && i + 1 < argc) {
+      const std::string m = argv[++i];  // off | pm | adaptive | poll[:US]
+      if (m == "off") g_rpc_qos = RPC_DISABLE_QOS;
+      else if (m == "pm") g_rpc_qos = RPC_PM_QOS;
+      else if (m == "adaptive") g_rpc_qos = RPC_ADAPTIVE_QOS;
+      else if (m.rfind("poll", 0) == 0) {
+        g_rpc_qos = RPC_POLL_QOS;
+        g_rpc_latency_us = m.size() > 5 && m[4] == ':' ? static_cast<uint32_t>(std::strtoul(m.c_str() + 5, nullptr, 10)) : 10000;
+      } else { std::cerr << "--rpc-latency: off, pm, adaptive or poll[:US]\n"; return 2; }
+    } else {
+      std::cout << "usage: onnx-remote-hexagon-worker [--port PORT] [--cache-dir DIR] [--threads N] [--rpc-latency off|pm|adaptive|poll[:US]]"
+                   " [--rpcmem]\n";
       return a == "--help" ? 0 : 2;
     }
   }

@@ -1043,6 +1043,23 @@ detail starting with its program's id. A model split into layer-group programs t
 step instead of one per program. On the Xiaomi 12S over `adb forward`, PLaMo 3's six programs went from 0.14 s of transfer per
 step to 0.03 s (`scripts/android/tinygrad_hexagon_bridge/plamo3/README.md`).
 
+FastRPC latency: every `tg_graph_run` pays for the Arm CPUs waking from deep idle while the program ran. `--rpc-latency`
+(default `pm`; `adaptive`, `poll[:US]`, `off`) requests libcdsprpc's latency QoS (`DSPRPC_CONTROL_LATENCY`) on each program
+handle. Measured on a Radxa Dragon Q8B with PLaMo 3 (four chained programs, 86 ms of DSP time a pass; FastRPC overhead =
+the worker's `tg_graph_run` wall time minus the DSP's own, median of 30 passes, a reboot before each):
+
+| worker | FastRPC overhead a pass |
+|---|---:|
+| `--rpc-latency off` | 11.3 ms |
+| `--rpc-latency pm` / `adaptive` | 9.7 ms |
+| `--rpc-latency poll:5000` (refused after the first handle) | 10.6 ms |
+| `off` + the board pinned (nfcxx `tools/hexagon-llm/common/board_low_latency.sh`, root) | 3.0 ms |
+| `pm` + pinned | 2.8 ms |
+
+`--rpcmem` passes the input and output buffers as rpcmem (ION) buffers kept per program instead of heap copies; it measured
+the same (10.2 against 10.3 ms), so it is off by default. Messages (and so artifacts) may be up to 2 GB, so a whole decoder
+of ~1.4 GB loads as one program; the worker holds the message and the decoded artifact while it uploads the weights.
+
 ### v68+ cDSPs (`tghx-v69`: qfloat HVX, HMX)
 
 The same worker runs programs built for newer cDSPs. The artifact is the same container with the `tg_graph` ABI, and its
