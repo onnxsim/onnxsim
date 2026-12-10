@@ -296,13 +296,8 @@ def test_real_simplify_is_proved_equal_and_far_tighter_than_intervals(build):
 def test_pairing_is_what_makes_it_tight():
     orig = _conv_bn_relu(np.random.default_rng(22))
     simp = _simplify(orig)
-    space = Z._Space()
-    inputs = Z._input_zonotopes([orig, simp], BOX, space)
-    ev_a = Z._Evaluator(orig, space, 4096)
-    ev_b = Z._Evaluator(simp, space, 4096)  # independent fresh symbols: no pairing
-    za, zb = ev_a._as_z(ev_a.run(inputs)["y"]), ev_b._as_z(ev_b.run(inputs)["y"])
-    lo, hi = Z._add(za, zb, -1.0).bounds()
-    unpaired = float(max(np.abs(lo).max(), np.abs(hi).max()))
+    # independent fresh symbols in the second model: no pairing
+    unpaired = Z._bound_difference(orig, simp, BOX, 4096, pair=False).worst
     paired = Z.bound_difference(orig, simp, BOX).worst
     assert unpaired > 1.0 and paired < 1e-5 and unpaired / paired > 1e5
 

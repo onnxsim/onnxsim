@@ -140,7 +140,9 @@ def test_without_the_options_nothing_has_a_box_part():
     )
     res = Z.propagate(model, BOX)
     assert res.stats["max_box_elements"] == 0
-    assert all(v.r is None for v in res.tensors.values() if isinstance(v, Z.Zonotope))
+    assert not any(
+        v.box for v in res.tensors.values() if isinstance(v, Z.ZonotopeBounds)
+    )
     d = Z.bound_difference(model, model, BOX)
     assert (
         d.stats["orig"]["max_box_elements"]
