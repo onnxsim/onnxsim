@@ -5,7 +5,18 @@
 #include <string>
 #include <vector>
 
+// The wire protocol (framing in this header, ops and manifest in README.md "Worker contract"). A worker reports it as its
+// capabilities manifest's "protocol" (and "protocol_version"); onnxsim's executor, the gateways and discovery refuse any other.
+// Workers outside this repository (the Hexagon cDSP and AXCL workers live in nfcxx, tools/onnx-remote-workers) vendor this
+// header and remote_transport.cpp and are checked by python/worker_conformance.py.
+#define ONNX_REMOTE_PROTOCOL "onnx-remote-v5"
+#define ONNX_REMOTE_PROTOCOL_VERSION 5
+#define ONNX_REMOTE_PROTOCOL_VERSION_STR "5"
+
 namespace onnx_remote {
+
+constexpr const char* kProtocol = ONNX_REMOTE_PROTOCOL;
+constexpr uint32_t kProtocolVersion = ONNX_REMOTE_PROTOCOL_VERSION;
 
 struct Tensor {
   std::vector<int64_t> shape;

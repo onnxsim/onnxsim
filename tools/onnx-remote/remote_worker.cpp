@@ -73,7 +73,7 @@ static Response execute(const Request& r) {
   if (r.op == "capabilities") {
     out.artifact_id = "reference-worker";
     out.manifest =
-        "{\"schema_version\":1,\"protocol\":\"onnx-remote-v5\","
+        "{\"schema_version\":1,\"protocol\":\"" ONNX_REMOTE_PROTOCOL "\",\"protocol_version\":" ONNX_REMOTE_PROTOCOL_VERSION_STR ","
         "\"runner_id\":\"reference-worker\",\"ready\":true,"
         "\"supported_ops\":[\"identity\",\"relu\",\"add\",\"mul\","
         "\"sub\",\"div\",\"max\",\"min\",\"abs\",\"neg\",\"sqrt\","

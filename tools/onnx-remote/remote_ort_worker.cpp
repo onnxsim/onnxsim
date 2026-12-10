@@ -102,7 +102,7 @@ Response execute(const Request& request, SessionCache& cache) {
     response.ok = true;
     response.artifact_id = "ort-cpu-worker";
     response.manifest =
-        "{\"schema_version\":1,\"protocol\":\"onnx-remote-v5\","
+        "{\"schema_version\":1,\"protocol\":\"" ONNX_REMOTE_PROTOCOL "\",\"protocol_version\":" ONNX_REMOTE_PROTOCOL_VERSION_STR ","
         "\"runner_id\":\"ort-cpu-worker\",\"ready\":true,"
         "\"graph_execution\":true,"
         "\"supported_ops\":[\"subgraph\",\"onnx\"],"

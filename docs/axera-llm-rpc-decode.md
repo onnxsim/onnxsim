@@ -13,7 +13,7 @@ worker features that let it run over the onnx-remote RPC.
 | `scripts/axera/llm_reference.py` | numpy float32 reference of the same checkpoint, config-driven, with its own memory-mapped safetensors reader |
 | `scripts/axera/run_llm_rpc.py` | CLI: decode a prompt (text, chat template or token ids) against a running worker |
 | `tools/onnx-remote/python/onnx_remote_client.py` | numpy-only client for the onnx-remote v5 wire protocol |
-| `tools/onnx-remote/remote_axcl_worker.cpp` | the worker: model cache, `io_info`, `unload`, resident inputs (`run_resident`, `reset_state`) |
+| nfcxx `tools/onnx-remote-workers/axcl/remote_axcl_worker.cpp` (moved from `tools/onnx-remote`) | the worker: model cache, `io_info`, `unload`, resident inputs (`run_resident`, `reset_state`) |
 | `tests/test_axera_llm_layer_loop.py` | offline tests (no device, no real checkpoint) |
 
 ## Layer I/O
@@ -145,8 +145,8 @@ the runtime accepts. Also run: an fp16 hidden-state build in resident mode (iden
 tokens/s), the `--row-copy host` fallback (identical), and the older request forms against
 the same binary. One prompt per model; these are not steady-state throughput figures.
 
-How it works, end to end (the protocol is in the "AXCL worker" section of
-`tools/onnx-remote/README.md`):
+How it works, end to end (the protocol is in the "AXCL worker" section of nfcxx's
+`tools/onnx-remote-workers/axcl/README.md`):
 
 - **Protocol.** `run_resident` is `run` plus a text control in the request's
   `artifact` bytes. An input sent with no elements keeps its device buffer
@@ -295,8 +295,8 @@ the model from its file on every request; it now keeps models loaded
 (`--max-loaded N`, default 64, least recently used evicted first; `--no-cache`
 for the old behaviour) with their context, IO object and device buffers, and
 reloads one only when its file's modification time or size changes. `unload`
-drops a model explicitly. The details are in the "AXCL worker" section of
-`tools/onnx-remote/README.md`.
+drops a model explicitly. The details are in the "AXCL worker" section of nfcxx's
+`tools/onnx-remote-workers/axcl/README.md`.
 
 `io_info` returns, for a model path or artifact ID, the engine's input and
 output names, ONNX dtypes, shapes and byte sizes as JSON, in engine order.
