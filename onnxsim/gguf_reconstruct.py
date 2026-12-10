@@ -10,7 +10,8 @@ architectures:
   :func:`read_gguf_metadata` already reports: head counts, RoPE base,
   whether q/k/v projections carry a bias, whether the LM head is tied to
   the token embedding, and whether ``expert_count`` marks the checkpoint as
-  MoE. Built by :func:`_reconstruct_llama_family`.
+  MoE. Built by ``ReconstructLlamaFamily`` in
+  ``onnxsim/ported_gguf_reconstruct.cpp``.
 - ``gpt-oss`` (OpenAI's gpt-oss-20b/120b), a genuinely different
   architecture with no shared block shape with the family above: YaRN-
   scaled RoPE, alternating sliding-window/full attention layers with a
@@ -19,7 +20,8 @@ architectures:
   ``activation_type="swiglu"``/``swiglu_fusion=1`` reference decomposition
   (gate/up fused from llama.cpp's own separate ``ffn_gate_exps``/
   ``ffn_up_exps`` tensors at graph-build time). Built by
-  :func:`_reconstruct_gpt_oss`; see that function's and
+  ``ReconstructGptOss`` in ``onnxsim/ported_gguf_reconstruct.cpp``; see
+  that function's and
   :func:`_gpt_oss_attention_block`'s/:func:`_gpt_oss_moe_ffn`'s own
   docstrings for exactly which llama.cpp source (a real, offline
   ``src/models/openai-moe.cpp`` checkout) confirmed every detail.
@@ -57,6 +59,19 @@ unmodified) supplies the actual values, including its existing K-quant
 (Q2_K/Q3_K/Q4_K/Q5_K/Q6_K/Q8_0), legacy (Q4_0/Q4_1/Q5_0/Q5_1), and MXFP4
 decode.
 
+Implementation note: the graph builders and the weight hydration live in
+C++ (``onnxsim/ported_gguf_reconstruct.cpp``), registered as the
+``gguf_reconstruct`` pass, so the C API, Rust and WebAssembly bindings reach
+them too (WebAssembly passes the GGUF file's bytes as the single UINT8
+initializer of a container model instead of a path -- see that pass's
+description in :func:`onnxsim.list_passes`). :func:`reconstruct_gguf_graph`
+delegates to it; the C++ port emits byte-identical models to the Python
+builders it replaced. The Python building blocks below (``_Builder``,
+``_linear``, ``_rmsnorm``, ``_apply_rope``, the gpt-oss attention/MoE
+helpers, ...) stay here because other reconstruction modules
+(``hf_reconstruct``, ``qwen3_5_reconstruct``, ...) compose their own graphs
+from them; they mirror the C++ builders one for one.
+
 Scope note on shapes: the returned graph's ``batch_size``/``seq_len`` are
 concrete, caller-chosen static dimensions, not dynamic axes. Real llama.cpp
 inference builds a *different* concrete compute graph per call anyway (see
@@ -69,6 +84,7 @@ something this first slice claims to solve.
 from __future__ import annotations
 
 import math
+import os
 from typing import Dict, List, Optional, Tuple
 
 import numpy as np
@@ -76,7 +92,7 @@ import onnx
 import onnx.helper
 import onnx.numpy_helper
 
-from onnxsim.onnx_simplifier import import_gguf_weights, read_gguf_metadata
+from onnxsim.passes import run_model_pass
 
 # Opset 17: modern enough for everything this builder needs (Trilu has been
 # available since opset 14), while ReduceMean's reduction axes are still an
@@ -93,27 +109,6 @@ _OPSET = 17
 # with e.g. a cross-compiled wheel's smoke test) then refuse to load at all.
 _IR_VERSION = 8
 
-# Mirrors onnxsim/gguf_dtype.h's GgmlType enum and ToOnnx/IsKQuant/IsMxfp4
-# mapping -- duplicated here rather than exposed through a new C++ binding,
-# the same choice tests/test_import_gguf_weights.py already made for its own
-# small, stable GGML_TYPE_* constants. See gguf_dtype.h's file comment: GGML
-# never reassigns an existing type ID, so this mapping does not drift.
-_GGML_RAW_TO_ONNX = {
-    0: onnx.TensorProto.FLOAT,  # F32
-    1: onnx.TensorProto.FLOAT16,  # F16
-    24: onnx.TensorProto.INT8,  # I8
-    25: onnx.TensorProto.INT16,  # I16
-    26: onnx.TensorProto.INT32,  # I32
-    27: onnx.TensorProto.INT64,  # I64
-    28: onnx.TensorProto.DOUBLE,  # F64
-    30: onnx.TensorProto.BFLOAT16,  # BF16
-}
-# Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, Q8_0 (K-quant), Q4_0, Q4_1, Q5_0, Q5_1
-# (legacy), MXFP4 -- import_gguf_weights forces these to FLOAT regardless of
-# what the initializer previously declared (see tensor_pool_gguf_bridge.h's
-# HydrateTensorProtoFromGGUF), so that is what must be declared here too.
-_GGML_KQUANT_TYPES = {2, 3, 6, 7, 8, 10, 11, 12, 13, 14, 39}
-
 _ONNX_DTYPE_ITEMSIZE = {
     onnx.TensorProto.FLOAT: 4,
     onnx.TensorProto.FLOAT16: 2,
@@ -127,10 +122,10 @@ _ONNX_DTYPE_ITEMSIZE = {
 
 # general.architecture values this builder recognizes. "llama"/"qwen2"/
 # "mistral" share the same Llama-family block shape (RMSNorm/RoPE/GQA/
-# SwiGLU) and are built by _reconstruct_llama_family; "gpt-oss" is a
+# SwiGLU) and are built by the C++ ReconstructLlamaFamily; "gpt-oss" is a
 # distinct architecture (YaRN-scaled RoPE, alternating sliding-window/full
 # attention with attention sinks, and a swiglu_fusion=1 MoE FFN) built by
-# _reconstruct_gpt_oss -- see the module docstring and each function's own
+# the C++ ReconstructGptOss -- see the module docstring and each function's own
 # docstring.
 _SUPPORTED_ARCHITECTURES = ("llama", "qwen2", "mistral", "gpt-oss")
 
@@ -164,7 +159,7 @@ class _Builder:
     def placeholder_weight(self, name: str, shape: List[int], onnx_dtype: int) -> None:
         """A zero-filled initializer with `name`'s exact GGUF-reported shape
         and the ONNX dtype import_gguf_weights will actually write into it
-        (see _GGML_RAW_TO_ONNX/_GGML_KQUANT_TYPES) -- its *values* come from
+        (see gguf_dtype.h's ToOnnx/IsKQuant) -- its *values* come from
         import_gguf_weights right after the graph this builds is assembled,
         but its declared dims/data_type must already be correct: hydration
         overwrites raw_data only (see tensor_pool_gguf_bridge.h's
@@ -320,9 +315,9 @@ def _moe_ffn(
 
 # ---------------------------------------------------------------------------
 # gpt-oss attention block -- standalone, NOT wired into
-# _reconstruct_llama_family, _SUPPORTED_ARCHITECTURES, or
+# the C++ ReconstructLlamaFamily, _SUPPORTED_ARCHITECTURES, or
 # reconstruct_gguf_graph's dispatch. Produced independently of this module's
-# MoE/FFN half (see _moe_ffn/_reconstruct_llama_family's own FFN branch,
+# MoE/FFN half (see _moe_ffn/the C++ ReconstructLlamaFamily's own FFN branch,
 # which a sibling change handles for gpt-oss's Mixture-of-Experts FFN) so
 # the two can be reviewed/wired in separately.
 #
@@ -383,7 +378,7 @@ def _moe_ffn(
 #     layer for gpt-oss specifically (only the attention mask is) -- see
 #     _gpt_oss_attention_block's docstring for why, so a single cos/sin pair
 #     is computed once and reused across every layer, exactly like
-#     _reconstruct_llama_family already does for the plain-RoPE case.
+#     the C++ ReconstructLlamaFamily already does for the plain-RoPE case.
 # ---------------------------------------------------------------------------
 
 
@@ -551,8 +546,8 @@ def _gpt_oss_attention_block(
 ) -> str:
     """One gpt-oss transformer layer's attention sub-block: RMSNorm through
     the post-output-projection residual add. Structurally mirrors
-    ``_reconstruct_llama_family``'s plain-GQA attention block (lines
-    ~458-524 as of this writing), reusing the same helpers
+    the C++ ``ReconstructLlamaFamily``'s plain-GQA attention block, reusing
+    the same helpers
     (``_rmsnorm``/``_linear``/``_apply_rope``/``_unsqueeze``), but differs
     in three ways gpt-oss's own tensors/graph require:
 
@@ -587,7 +582,7 @@ def _gpt_oss_attention_block(
        ``{arch}.rope.freq_base_swa``) -- so the caller computes ONE
        ``cos_b``/``sin_b`` pair (via ``_gpt_oss_yarn_cos_sin``) and passes
        it in for every layer, exactly like
-       ``_reconstruct_llama_family`` already does for the plain case.
+       the C++ ``ReconstructLlamaFamily`` already does for the plain case.
 
     3. Softmax gets an extra per-Q-head "attention sink" term folded into
        its denominator. Per-head sink values live in GGUF tensor
@@ -659,7 +654,7 @@ def _gpt_oss_attention_block(
     k = _apply_rope(b, k, cos_b, sin_b, head_dim, f"{p}.k_rope")
 
     # Grouped-query attention via broadcasting -- identical scheme to
-    # _reconstruct_llama_family's (see that function's own comment).
+    # the C++ ReconstructLlamaFamily's (see that function's own comment).
     n_rep = n_head // n_head_kv
     q5 = reshape(q, [batch_size, n_head_kv, n_rep, seq_len, head_dim], f"{p}.q5")
     k5 = _unsqueeze(b, k, [2], f"{p}.k5")
@@ -893,7 +888,7 @@ def _gpt_oss_moe_ffn(
       against the real ``build_moe_ffn`` source read above, not copied
       from an unverified earlier claim.)
 
-    Not wired into :func:`_reconstruct_llama_family` or
+    Not wired into the C++ ``ReconstructLlamaFamily`` or
     ``_SUPPORTED_ARCHITECTURES`` -- this is a standalone building block
     only, for a caller to integrate once gpt-oss's attention block (sliding
     -window pattern, attention sinks, RoPE scaling) also has a home there.
@@ -945,568 +940,15 @@ def _gpt_oss_moe_ffn(
     )
 
 
-def _reconstruct_llama_family(
-    meta: dict, batch_size: int, seq_len: int
-) -> onnx.GraphProto:
-    kv = meta["kv"]
-    tensors = {t["name"]: t for t in meta["tensors"]}
-    arch = kv["general.architecture"]
-
-    def key(suffix: str):
-        return f"{arch}.{suffix}"
-
-    n_embd = int(kv[key("embedding_length")])
-    n_layer = int(kv[key("block_count")])
-    n_ff = int(kv[key("feed_forward_length")])
-    n_head = int(kv[key("attention.head_count")])
-    n_head_kv = int(kv.get(key("attention.head_count_kv"), n_head))
-    eps = float(
-        kv.get(
-            key("attention.layer_norm_rms_epsilon"),
-            kv.get(key("attention.layer_norm_epsilon"), 1e-5),
-        )
-    )
-    freq_base = float(kv.get(key("rope.freq_base"), 10000.0))
-
-    # Mixture-of-experts: llama.cpp doesn't give Mixtral-style checkpoints a
-    # distinct general.architecture value -- a Mixtral GGUF reports
-    # architecture "llama" like any dense Llama checkpoint, and is
-    # distinguished purely by expert_count > 0 (see llama.cpp's
-    # src/models/llama.cpp: `if (model.layers[il].ffn_gate_inp == nullptr)`
-    # selects the plain FFN branch, else the MoE one, both under the same
-    # architecture). expert_weights_scale/expert_used_count are llama.cpp's
-    # own hparim names for k and an optional post-softmax weight multiplier;
-    # only the case matching com.microsoft.MoE's own reference decomposition
-    # (plain softmax-over-all-experts routing, top-k, renormalized, no extra
-    # scale) is implemented -- see _moe_ffn's own comment for exactly how
-    # this was cross-checked against llama.cpp's build_moe_ffn source.
-    n_expert = int(kv.get(key("expert_count"), 0))
-    n_expert_used = int(kv.get(key("expert_used_count"), 0))
-    expert_weights_scale = float(kv.get(key("expert_weights_scale"), 0.0))
-    if n_expert > 0:
-        if n_expert_used <= 0 or n_expert_used > n_expert:
-            raise UnsupportedArchitectureError(
-                f"{key('expert_count')}={n_expert} but "
-                f"{key('expert_used_count')}={n_expert_used} is not a "
-                "positive number <= expert_count"
-            )
-        if expert_weights_scale not in (0.0, 1.0):
-            raise UnsupportedArchitectureError(
-                f"{key('expert_weights_scale')}={expert_weights_scale} is "
-                "not implemented (only the default of no extra scaling is)"
-            )
-
-    if n_embd % n_head != 0:
-        raise UnsupportedArchitectureError(
-            f"{key('embedding_length')}={n_embd} is not divisible by "
-            f"{key('attention.head_count')}={n_head}"
-        )
-    head_dim = n_embd // n_head
-    if n_head % n_head_kv != 0:
-        raise UnsupportedArchitectureError(
-            f"{key('attention.head_count')}={n_head} is not a multiple of "
-            f"{key('attention.head_count_kv')}={n_head_kv} (grouped-query "
-            "attention requires an integer head-repeat factor)"
-        )
-    n_rep = n_head // n_head_kv
-
-    rope_dims = kv.get(key("rope.dimension_count"))
-    if rope_dims is not None and int(rope_dims) != head_dim:
-        raise UnsupportedArchitectureError(
-            f"{key('rope.dimension_count')}={rope_dims} != head_dim={head_dim} "
-            "(partial rotary embeddings are not implemented)"
-        )
-
-    def require(name: str) -> dict:
-        info = tensors.get(name)
-        if info is None:
-            raise UnsupportedArchitectureError(
-                f"checkpoint is missing required tensor '{name}' for "
-                f"architecture '{arch}'"
-            )
-        return info
-
-    def optional(name: str) -> Optional[dict]:
-        return tensors.get(name)
-
-    b = _Builder()
-
-    def declare(name: str, expected_shape: List[int]) -> str:
-        info = require(name)
-        if info["shape"] != expected_shape:
-            raise UnsupportedArchitectureError(
-                f"tensor '{name}' has shape {info['shape']}, expected "
-                f"{expected_shape} for architecture '{arch}' with "
-                f"embedding_length={n_embd}, feed_forward_length={n_ff}, "
-                f"head_count={n_head}, head_count_kv={n_head_kv}"
-            )
-        ggml_type = info["ggml_type"]
-        if ggml_type in _GGML_KQUANT_TYPES:
-            onnx_dtype = onnx.TensorProto.FLOAT
-        elif ggml_type in _GGML_RAW_TO_ONNX:
-            onnx_dtype = _GGML_RAW_TO_ONNX[ggml_type]
-        else:
-            raise UnsupportedArchitectureError(
-                f"tensor '{name}' uses ggml_type {ggml_type}, which "
-                "import_gguf_weights cannot decode (only F32/F16/BF16/F64/"
-                "I8/I16/I32/I64, the Q2_K/Q3_K/Q4_K/Q5_K/Q6_K/Q8_0 K-quant "
-                "family, the Q4_0/Q4_1/Q5_0/Q5_1 legacy family, and MXFP4 are "
-                "supported)"
-            )
-        b.placeholder_weight(name, expected_shape, onnx_dtype)
-        return name
-
-    def declare_optional(name: str, expected_shape: List[int]) -> Optional[str]:
-        return declare(name, expected_shape) if optional(name) is not None else None
-
-    token_embd_info = require("token_embd.weight")
-    if len(token_embd_info["shape"]) != 2 or token_embd_info["shape"][1] != n_embd:
-        raise UnsupportedArchitectureError(
-            f"token_embd.weight shape {token_embd_info['shape']} does not "
-            f"match {key('embedding_length')}={n_embd}"
-        )
-    vocab_size = token_embd_info["shape"][0]
-    token_embd = declare("token_embd.weight", [vocab_size, n_embd])
-
-    input_ids = "input_ids"
-    position_ids = "position_ids"
-    graph_inputs = [
-        onnx.helper.make_tensor_value_info(
-            input_ids, onnx.TensorProto.INT64, [batch_size, seq_len]
-        ),
-        onnx.helper.make_tensor_value_info(
-            position_ids, onnx.TensorProto.INT64, [batch_size, seq_len]
-        ),
-    ]
-
-    x = b.op("Gather", [token_embd, input_ids], "embed", axis=0)
-
-    # RoPE cos/sin: identical across every layer (same position_ids, same
-    # freq_base/head_dim), so computed once here rather than per layer.
-    inv_freq = 1.0 / (
-        freq_base ** (np.arange(0, head_dim, 2, dtype=np.float64) / head_dim)
-    )
-    inv_freq_c = b.const(
-        inv_freq.reshape(1, 1, -1).astype(np.float32), prefix="inv_freq"
-    )
-    pos_f = b.op("Cast", [position_ids], "pos_f", to=onnx.TensorProto.FLOAT)
-    pos_unsq = _unsqueeze(b, pos_f, [-1], "pos_unsq")
-    freqs = b.op("Mul", [pos_unsq, inv_freq_c], "freqs")
-    emb = b.op("Concat", [freqs, freqs], "rope_emb", axis=-1)
-    cos = b.op("Cos", [emb], "rope_cos")
-    sin = b.op("Sin", [emb], "rope_sin")
-    # [B, S, D] -> [B, 1, S, D], broadcasting over both the H-head and the
-    # HKV-head cases uniformly (dim 1 has size 1 either way).
-    cos_b = _unsqueeze(b, cos, [1], "rope_cos_b")
-    sin_b = _unsqueeze(b, sin, [1], "rope_sin_b")
-
-    causal_mask = np.triu(np.full((seq_len, seq_len), -1e9, dtype=np.float32), k=1)
-    mask_c = b.const(causal_mask, prefix="causal_mask")
-    inv_sqrt_d = b.const(
-        np.array(1.0 / math.sqrt(head_dim), dtype=np.float32), prefix="inv_sqrt_d"
-    )
-
-    def reshape(t: str, dims: List[int], prefix: str) -> str:
-        return b.op("Reshape", [t, b.shape_const(dims)], prefix)
-
-    n_embd_gqa = n_head_kv * head_dim
-    for i in range(n_layer):
-        p = f"blk.{i}"
-        resid = x
-        h = _rmsnorm(
-            b, x, declare(f"{p}.attn_norm.weight", [n_embd]), eps, f"{p}.attn_norm"
-        )
-
-        q = _linear(
-            b,
-            h,
-            declare(f"{p}.attn_q.weight", [n_embd, n_embd]),
-            declare_optional(f"{p}.attn_q.bias", [n_embd]),
-            f"{p}.q_proj",
-        )
-        k = _linear(
-            b,
-            h,
-            declare(f"{p}.attn_k.weight", [n_embd_gqa, n_embd]),
-            declare_optional(f"{p}.attn_k.bias", [n_embd_gqa]),
-            f"{p}.k_proj",
-        )
-        v = _linear(
-            b,
-            h,
-            declare(f"{p}.attn_v.weight", [n_embd_gqa, n_embd]),
-            declare_optional(f"{p}.attn_v.bias", [n_embd_gqa]),
-            f"{p}.v_proj",
-        )
-
-        q = reshape(q, [batch_size, seq_len, n_head, head_dim], f"{p}.q_r")
-        q = b.op("Transpose", [q], f"{p}.q_t", perm=[0, 2, 1, 3])
-        k = reshape(k, [batch_size, seq_len, n_head_kv, head_dim], f"{p}.k_r")
-        k = b.op("Transpose", [k], f"{p}.k_t", perm=[0, 2, 1, 3])
-        v = reshape(v, [batch_size, seq_len, n_head_kv, head_dim], f"{p}.v_r")
-        v = b.op("Transpose", [v], f"{p}.v_t", perm=[0, 2, 1, 3])
-
-        q = _apply_rope(b, q, cos_b, sin_b, head_dim, f"{p}.q_rope")
-        k = _apply_rope(b, k, cos_b, sin_b, head_dim, f"{p}.k_rope")
-
-        # Grouped-query attention via broadcasting, not an explicit
-        # repeat/tile of k/v: split q's H heads into [HKV, REP] and give k/v
-        # a size-1 REP axis, so MatMul's own batch-dimension broadcasting
-        # does the repeat implicitly. See the module docstring's design note
-        # and this function's own comment on _linear for the same
-        # "let a later onnxsim.simplify() fold what it can" philosophy.
-        q5 = reshape(q, [batch_size, n_head_kv, n_rep, seq_len, head_dim], f"{p}.q5")
-        k5 = _unsqueeze(b, k, [2], f"{p}.k5")
-        v5 = _unsqueeze(b, v, [2], f"{p}.v5")
-
-        k5t = b.op("Transpose", [k5], f"{p}.k5t", perm=[0, 1, 2, 4, 3])
-        scores = b.op("MatMul", [q5, k5t], f"{p}.scores")
-        scores = b.op("Mul", [scores, inv_sqrt_d], f"{p}.scores_scaled")
-        scores = b.op("Add", [scores, mask_c], f"{p}.scores_masked")
-        attn = b.op("Softmax", [scores], f"{p}.softmax", axis=-1)
-        out5 = b.op("MatMul", [attn, v5], f"{p}.attn_out5")
-
-        out = reshape(out5, [batch_size, n_head, seq_len, head_dim], f"{p}.out_r")
-        out = b.op("Transpose", [out], f"{p}.out_t", perm=[0, 2, 1, 3])
-        out = reshape(out, [batch_size, seq_len, n_embd], f"{p}.out_flat")
-        out = _linear(
-            b,
-            out,
-            declare(f"{p}.attn_output.weight", [n_embd, n_embd]),
-            declare_optional(f"{p}.attn_output.bias", [n_embd]),
-            f"{p}.o_proj",
-        )
-        x = b.op("Add", [resid, out], f"{p}.attn_resid")
-
-        resid = x
-        h = _rmsnorm(
-            b, x, declare(f"{p}.ffn_norm.weight", [n_embd]), eps, f"{p}.ffn_norm"
-        )
-        if n_expert > 0:
-            ffn_out = _moe_ffn(b, h, p, n_embd, n_ff, n_expert, n_expert_used, declare)
-        else:
-            gate = _linear(
-                b,
-                h,
-                declare(f"{p}.ffn_gate.weight", [n_ff, n_embd]),
-                declare_optional(f"{p}.ffn_gate.bias", [n_ff]),
-                f"{p}.gate_proj",
-            )
-            up = _linear(
-                b,
-                h,
-                declare(f"{p}.ffn_up.weight", [n_ff, n_embd]),
-                declare_optional(f"{p}.ffn_up.bias", [n_ff]),
-                f"{p}.up_proj",
-            )
-            silu = b.op("Sigmoid", [gate], f"{p}.silu_sig")
-            silu = b.op("Mul", [gate, silu], f"{p}.silu")
-            act = b.op("Mul", [silu, up], f"{p}.act")
-            ffn_out = _linear(
-                b,
-                act,
-                declare(f"{p}.ffn_down.weight", [n_embd, n_ff]),
-                declare_optional(f"{p}.ffn_down.bias", [n_embd]),
-                f"{p}.down_proj",
-            )
-        x = b.op("Add", [resid, ffn_out], f"{p}.ffn_resid")
-
-    x = _rmsnorm(b, x, declare("output_norm.weight", [n_embd]), eps, "output_norm")
-
-    if optional("output.weight") is not None:
-        lm_head = declare("output.weight", [vocab_size, n_embd])
-    else:
-        # Tied embeddings: some Llama-family checkpoints (small models
-        # especially) have no separate LM head tensor at all and reuse
-        # token_embd.weight for both -- token_embd was already declared
-        # above, so there is nothing new to hydrate here.
-        lm_head = token_embd
-    logits = _linear(b, x, lm_head, None, "lm_head")
-
-    graph = onnx.helper.make_graph(
-        b.nodes,
-        f"gguf_{arch}",
-        graph_inputs,
-        [
-            onnx.helper.make_tensor_value_info(
-                logits, onnx.TensorProto.FLOAT, [batch_size, seq_len, vocab_size]
-            )
-        ],
-        initializer=b.initializers,
-    )
-    return graph
-
-
-def _reconstruct_gpt_oss(meta: dict, batch_size: int, seq_len: int) -> onnx.GraphProto:
-    """Builds gpt-oss-20b's real per-layer structure directly from a GGUF
-    checkpoint: RMSNorm -> ``_gpt_oss_attention_block`` (YaRN-scaled RoPE,
-    alternating sliding-window/full masking, attention sinks) -> RMSNorm ->
-    ``_gpt_oss_moe_ffn`` (a ``swiglu_fusion=1`` ``com.microsoft.MoE`` node
-    with fc1 fused at graph-build time from llama.cpp's own separate
-    ``ffn_gate_exps``/``ffn_up_exps`` tensors). A distinct architecture
-    family from :func:`_reconstruct_llama_family`'s (they share no block
-    shape beyond "decoder-only transformer"), verified directly against
-    ``llama.cpp/src/models/openai-moe.cpp``'s
-    ``llama_model_openai_moe::graph`` constructor -- see that file's
-    per-layer loop for the exact op sequence this reproduces.
-
-    One naming detail this integration step is specifically responsible
-    for getting right (neither ``_gpt_oss_attention_block`` nor
-    ``_gpt_oss_moe_ffn`` reads a norm tensor themselves): the tensor
-    normalizing FFN's input is GGUF-named ``blk.N.post_attention_norm.weight``
-    for this architecture (``LLM_TENSOR_ATTN_POST_NORM`` in
-    ``llama-arch.cpp``) -- NOT ``blk.N.ffn_norm.weight``, the name
-    ``_reconstruct_llama_family``'s architectures use for the
-    functionally-identical "norm right before the FFN" role. llama.cpp
-    itself has two different GGUF tensor names for that same role, and
-    gpt-oss uses the other one (openai-moe.cpp's graph ctor: the residual
-    add after attention happens BEFORE this norm, and the FFN's own
-    residual add happens after it -- i.e. this is a pre-FFN norm exactly
-    like ``ffn_norm`` elsewhere, just named differently in this file).
-
-    gpt-oss's expert-router details differ from
-    ``_reconstruct_llama_family``'s validated Mixtral case in ways specific
-    to this function: a required ``ffn_gate_inp.bias`` (Mixtral's router has
-    none), and expert intermediate size reported under a different GGUF key
-    (``expert_feed_forward_length``, not the dense ``feed_forward_length``
-    -- see ``LLM_KV_EXPERT_FEED_FORWARD_LENGTH`` in ``llama-arch.cpp``).
-    ``head_dim`` is likewise independent GGUF metadata
-    (``attention.key_length``/``.value_length``), not
-    ``embedding_length // head_count`` -- see
-    ``_gpt_oss_attention_block``'s own docstring, point 1.
-    """
-    kv = meta["kv"]
-    tensors = {t["name"]: t for t in meta["tensors"]}
-    arch = kv["general.architecture"]
-
-    def key(suffix: str):
-        return f"{arch}.{suffix}"
-
-    n_embd = int(kv[key("embedding_length")])
-    n_layer = int(kv[key("block_count")])
-    n_ff = int(kv[key("expert_feed_forward_length")])
-    n_head = int(kv[key("attention.head_count")])
-    n_head_kv = int(kv.get(key("attention.head_count_kv"), n_head))
-    eps = float(
-        kv.get(
-            key("attention.layer_norm_rms_epsilon"),
-            kv.get(key("attention.layer_norm_epsilon"), 1e-5),
-        )
-    )
-    freq_base = float(kv.get(key("rope.freq_base"), 10000.0))
-
-    if n_head % n_head_kv != 0:
-        raise UnsupportedArchitectureError(
-            f"{key('attention.head_count')}={n_head} is not a multiple of "
-            f"{key('attention.head_count_kv')}={n_head_kv} (grouped-query "
-            "attention requires an integer head-repeat factor)"
-        )
-
-    # gpt-oss's head_dim is independent GGUF metadata, NOT
-    # embedding_length // head_count (see _gpt_oss_attention_block's own
-    # docstring, point 1, for gpt-oss-20b's real numbers: head_dim=64 vs
-    # embedding_length/head_count=2880/64=45).
-    head_dim_kv = kv.get(key("attention.key_length"))
-    head_dim_v = kv.get(key("attention.value_length"))
-    if head_dim_kv is None and head_dim_v is None:
-        raise UnsupportedArchitectureError(
-            f"gpt-oss requires {key('attention.key_length')} or "
-            f"{key('attention.value_length')} in GGUF metadata"
-        )
-    if head_dim_kv is not None and head_dim_v is not None:
-        if int(head_dim_kv) != int(head_dim_v):
-            raise UnsupportedArchitectureError(
-                f"{key('attention.key_length')}={head_dim_kv} != "
-                f"{key('attention.value_length')}={head_dim_v} (distinct "
-                "key/value head dims are not implemented)"
-            )
-    head_dim = int(head_dim_kv if head_dim_kv is not None else head_dim_v)
-
-    n_expert = int(kv.get(key("expert_count"), 0))
-    n_expert_used = int(kv.get(key("expert_used_count"), 0))
-    if n_expert <= 0 or n_expert_used <= 0 or n_expert_used > n_expert:
-        raise UnsupportedArchitectureError(
-            f"gpt-oss requires {key('expert_count')} > 0 and a positive "
-            f"{key('expert_used_count')} <= expert_count (got "
-            f"expert_count={n_expert}, expert_used_count={n_expert_used})"
-        )
-    # _gpt_oss_moe_ffn has no expert_weights_scale parameter at all (it
-    # assumes the default of no extra scaling), so the same guard
-    # _reconstruct_llama_family applies for Mixtral applies here too --
-    # see that function's identical check for why.
-    expert_weights_scale = float(kv.get(key("expert_weights_scale"), 0.0))
-    if expert_weights_scale not in (0.0, 1.0):
-        raise UnsupportedArchitectureError(
-            f"{key('expert_weights_scale')}={expert_weights_scale} is not "
-            "implemented (only the default of no extra scaling is)"
-        )
-
-    # llama.cpp's own load_arch_hparams reads this key as REQUIRED (a plain
-    # 2-arg ml.get_key call, which throws if absent) -- mirrored here rather
-    # than defaulted.
-    if key("attention.sliding_window") not in kv:
-        raise UnsupportedArchitectureError(
-            f"gpt-oss requires {key('attention.sliding_window')} in GGUF metadata"
-        )
-    sliding_window = int(kv[key("attention.sliding_window")])
-    # Unlike sliding_window above, llama.cpp reads this one as optional
-    # with a hardcoded default of 2 (load_arch_hparams's local
-    # `uint32_t swa_period = 2`) -- no real gpt-oss GGUF sets this key at
-    # all (see _gpt_oss_is_sliding_layer's own docstring).
-    swa_period = int(kv.get(key("attention.sliding_window_pattern"), 2))
-
-    rope_scaling_type = kv.get(key("rope.scaling.type"))
-    if rope_scaling_type is not None and rope_scaling_type not in ("yarn", "none"):
-        raise UnsupportedArchitectureError(
-            f"{key('rope.scaling.type')}={rope_scaling_type!r} is not "
-            "implemented (only 'yarn' and 'none' are)"
-        )
-    # _gpt_oss_yarn_cos_sin's own docstring: this degenerates correctly to
-    # plain RoPE when yarn_factor<=1.0 (the "none"/absent-key case), so no
-    # separate code path is needed for a non-YaRN checkpoint.
-    yarn_factor = float(kv.get(key("rope.scaling.factor"), 1.0))
-    yarn_orig_ctx = float(kv.get(key("rope.scaling.original_context_length"), 4096.0))
-    yarn_beta_fast = float(kv.get(key("rope.scaling.yarn_beta_fast"), 32.0))
-    yarn_beta_slow = float(kv.get(key("rope.scaling.yarn_beta_slow"), 1.0))
-
-    def require(name: str) -> dict:
-        info = tensors.get(name)
-        if info is None:
-            raise UnsupportedArchitectureError(
-                f"checkpoint is missing required tensor '{name}' for "
-                f"architecture '{arch}'"
-            )
-        return info
-
-    def optional(name: str) -> Optional[dict]:
-        return tensors.get(name)
-
-    b = _Builder()
-
-    def declare(name: str, expected_shape: List[int]) -> str:
-        info = require(name)
-        if info["shape"] != expected_shape:
-            raise UnsupportedArchitectureError(
-                f"tensor '{name}' has shape {info['shape']}, expected "
-                f"{expected_shape} for architecture '{arch}' with "
-                f"embedding_length={n_embd}, "
-                f"expert_feed_forward_length={n_ff}, head_count={n_head}, "
-                f"head_count_kv={n_head_kv}"
-            )
-        ggml_type = info["ggml_type"]
-        if ggml_type in _GGML_KQUANT_TYPES:
-            onnx_dtype = onnx.TensorProto.FLOAT
-        elif ggml_type in _GGML_RAW_TO_ONNX:
-            onnx_dtype = _GGML_RAW_TO_ONNX[ggml_type]
-        else:
-            raise UnsupportedArchitectureError(
-                f"tensor '{name}' uses ggml_type {ggml_type}, which "
-                "import_gguf_weights cannot decode (only F32/F16/BF16/F64/"
-                "I8/I16/I32/I64, the Q2_K/Q3_K/Q4_K/Q5_K/Q6_K/Q8_0 K-quant "
-                "family, the Q4_0/Q4_1/Q5_0/Q5_1 legacy family, and MXFP4 are "
-                "supported)"
-            )
-        b.placeholder_weight(name, expected_shape, onnx_dtype)
-        return name
-
-    def declare_optional(name: str, expected_shape: List[int]) -> Optional[str]:
-        return declare(name, expected_shape) if optional(name) is not None else None
-
-    token_embd_info = require("token_embd.weight")
-    if len(token_embd_info["shape"]) != 2 or token_embd_info["shape"][1] != n_embd:
-        raise UnsupportedArchitectureError(
-            f"token_embd.weight shape {token_embd_info['shape']} does not "
-            f"match {key('embedding_length')}={n_embd}"
-        )
-    vocab_size = token_embd_info["shape"][0]
-    token_embd = declare("token_embd.weight", [vocab_size, n_embd])
-
-    input_ids = "input_ids"
-    position_ids = "position_ids"
-    graph_inputs = [
-        onnx.helper.make_tensor_value_info(
-            input_ids, onnx.TensorProto.INT64, [batch_size, seq_len]
-        ),
-        onnx.helper.make_tensor_value_info(
-            position_ids, onnx.TensorProto.INT64, [batch_size, seq_len]
-        ),
-    ]
-
-    x = b.op("Gather", [token_embd, input_ids], "embed", axis=0)
-
-    # YaRN cos/sin: identical across every layer (same position_ids, same
-    # freq_base/head_dim/YaRN params; the sliding-vs-full distinction is
-    # purely a masking difference -- see _gpt_oss_attention_block's own
-    # docstring, point 2, for why), so computed once here.
-    cos_b, sin_b = _gpt_oss_yarn_cos_sin(
-        b,
-        position_ids,
-        head_dim,
-        freq_base,
-        yarn_factor,
-        yarn_orig_ctx,
-        yarn_beta_fast,
-        yarn_beta_slow,
-        "rope",
-    )
-
-    for i in range(n_layer):
-        p = f"blk.{i}"
-        x = _gpt_oss_attention_block(
-            b,
-            x,
-            p,
-            i,
-            n_embd,
-            n_head,
-            n_head_kv,
-            head_dim,
-            cos_b,
-            sin_b,
-            sliding_window,
-            swa_period,
-            batch_size,
-            seq_len,
-            eps,
-            declare,
-            declare_optional,
-        )
-
-        resid = x
-        # Named "post_attention_norm" for this architecture, not "ffn_norm"
-        # -- see this function's own docstring.
-        h = _rmsnorm(
-            b,
-            x,
-            declare(f"{p}.post_attention_norm.weight", [n_embd]),
-            eps,
-            f"{p}.ffn_norm",
-        )
-        ffn_out = _gpt_oss_moe_ffn(
-            b, h, p, n_embd, n_ff, n_expert, n_expert_used, declare, declare_optional
-        )
-        x = b.op("Add", [resid, ffn_out], f"{p}.ffn_resid")
-
-    x = _rmsnorm(b, x, declare("output_norm.weight", [n_embd]), eps, "output_norm")
-
-    # Unlike _reconstruct_llama_family's tied-embeddings fallback,
-    # load_arch_tensors always creates a separate "output.weight" tensor
-    # for gpt-oss unconditionally -- no tied-embeddings case to handle.
-    lm_head = declare("output.weight", [vocab_size, n_embd])
-    logits = _linear(b, x, lm_head, None, "lm_head")
-
-    graph = onnx.helper.make_graph(
-        b.nodes,
-        f"gguf_{arch}",
-        graph_inputs,
-        [
-            onnx.helper.make_tensor_value_info(
-                logits, onnx.TensorProto.FLOAT, [batch_size, seq_len, vocab_size]
-            )
-        ],
-        initializer=b.initializers,
-    )
-    return graph
+# Python exception types the gguf_reconstruct pass reports by message prefix
+# (see ported_gguf_reconstruct.h) -- re-raised as the same type the Python
+# builders raised.
+_PASS_ERROR_TYPES = {
+    "UnsupportedArchitectureError": UnsupportedArchitectureError,
+    "KeyError": KeyError,
+    "ZeroDivisionError": ZeroDivisionError,
+    "OverflowError": OverflowError,
+}
 
 
 def reconstruct_gguf_graph(
@@ -1521,10 +963,11 @@ def reconstruct_gguf_graph(
     Unlike :func:`import_gguf_weights`, which only ever fills in an
     existing graph's initializer *values*, this constructs the graph
     itself from the checkpoint's own declared hyperparameters
-    (:func:`read_gguf_metadata`), then calls ``import_gguf_weights``
-    internally to hydrate it -- so it reuses that function's existing
+    (:func:`read_gguf_metadata`), then hydrates it the way
+    ``import_gguf_weights`` does -- so it reuses that function's existing
     K-quant (Q2_K/Q3_K/Q4_K/Q5_K/Q6_K/Q8_0), legacy (Q4_0/Q4_1/Q5_0/Q5_1), and
-    MXFP4 decode unchanged.
+    MXFP4 decode unchanged. Runs the C++ ``gguf_reconstruct`` pass (see the
+    module docstring's implementation note).
 
     :param gguf_path: path to the GGUF checkpoint
     :param batch_size: static batch dimension baked into the returned
@@ -1536,38 +979,30 @@ def reconstruct_gguf_graph(
             ``int64[batch_size, seq_len]``; output ``logits``,
             ``float32[batch_size, seq_len, vocab_size]``), and the names of
             any GGUF tensors present in the file but left un-hydrated
-            (always empty in practice: every tensor this graph references
-            is validated against the supported dtype set before the graph
-            is even built, and ``import_gguf_weights`` never touches a
-            tensor that is not present in ``model``'s initializers).
+            (always empty in practice for the tensors this graph
+            references: every one of them is validated against the
+            supported dtype set before the graph is even built; a tensor the
+            graph does not use is reported only when its quantization format
+            has no decoder at all).
     :raises UnsupportedArchitectureError: if ``general.architecture`` is not
             one this builder has a template for, a required tensor is
             missing, or a required tensor's quantization format has no
             decoder (see :func:`import_gguf_weights`'s own scope note).
     """
-    meta = read_gguf_metadata(gguf_path)
-    arch = meta["kv"].get("general.architecture")
-    if arch not in _SUPPORTED_ARCHITECTURES:
-        raise UnsupportedArchitectureError(
-            f"general.architecture={arch!r} has no graph template here -- "
-            f"supported: {', '.join(_SUPPORTED_ARCHITECTURES)}"
+    try:
+        model, info = run_model_pass(
+            "gguf_reconstruct",
+            onnx.ModelProto(),
+            gguf_path=os.fspath(gguf_path),
+            batch_size=int(batch_size),
+            seq_len=int(seq_len),
         )
-
-    if arch == "gpt-oss":
-        graph = _reconstruct_gpt_oss(meta, batch_size, seq_len)
-    else:
-        graph = _reconstruct_llama_family(meta, batch_size, seq_len)
-    model = onnx.helper.make_model(
-        graph,
-        opset_imports=[
-            onnx.helper.make_opsetid("", _OPSET),
-            # Only ever used when the checkpoint is a MoE architecture (see
-            # _moe_ffn) -- harmless to declare unconditionally otherwise, an
-            # unused opset_import is valid ONNX (checked directly).
-            onnx.helper.make_opsetid("com.microsoft", 1),
-        ],
-    )
-    model.ir_version = _IR_VERSION
-
-    model, skipped = import_gguf_weights(model, gguf_path)
-    return model, skipped
+    except (RuntimeError, ValueError) as e:
+        prefix, sep, rest = str(e).partition(": ")
+        error_type = _PASS_ERROR_TYPES.get(prefix) if sep else None
+        if error_type is None:
+            raise
+        if error_type is KeyError:
+            rest = rest[1:-1]  # the pass quotes the missing key like repr()
+        raise error_type(rest) from None
+    return model, list(info["skipped"])
