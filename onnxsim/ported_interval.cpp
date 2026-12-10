@@ -28,6 +28,7 @@
 
 #include "json_lite.h"
 #include "pass_registry.h"
+#include "range_bound_json.h"
 #include "raw_data_le.h"
 
 namespace onnxsim {
@@ -3455,56 +3456,13 @@ Array SortTake(const Array& a, int64_t ax, int64_t k, bool descending) {
   return Array::Double(os, std::move(out));
 }
 
-// Parse a JSON range bound (number, string such as "inf", null, or nested
-// lists) as np.asarray(v, dtype=np.float64) does.
-void FlattenJsonBound(const json::Value& v, std::vector<double>* out,
-                      std::vector<int64_t>* shape, size_t depth,
-                      std::vector<bool>* seen_depth) {
-  if (v.is_array()) {
-    const auto& items = v.AsArray();
-    if (seen_depth->size() <= depth) {
-      seen_depth->resize(depth + 1, false);
-    }
-    if (!(*seen_depth)[depth]) {
-      if (shape->size() != depth) {
-        throw std::invalid_argument("ragged range annotation");
-      }
-      shape->push_back(static_cast<int64_t>(items.size()));
-      (*seen_depth)[depth] = true;
-    } else if (shape->size() <= depth ||
-               (*shape)[depth] != static_cast<int64_t>(items.size())) {
-      throw std::invalid_argument("ragged range annotation");
-    }
-    for (const auto& it : items) {
-      FlattenJsonBound(it, out, shape, depth + 1, seen_depth);
-    }
-    return;
-  }
-  if (shape->size() > depth)
-    throw std::invalid_argument("ragged range annotation");
-  if (v.is_null()) {
-    out->push_back(kNaN);
-  } else if (v.is_string()) {
-    const std::string& s = v.AsString();
-    char* end = nullptr;
-    const double d = std::strtod(s.c_str(), &end);
-    if (end == s.c_str()) {
-      throw std::invalid_argument("malformed range annotation value " + s);
-    }
-    out->push_back(d);
-  } else if (v.is_bool()) {
-    out->push_back(v.AsBool() ? 1.0 : 0.0);
-  } else {
-    out->push_back(v.AsDouble());
-  }
-}
-
+// Parse a JSON range bound as np.asarray(v, dtype=np.float64) does
+// (range_bound_json.h; ragged lists are rejected).
 Array DecodeBound(const json::Value* v, double def) {
   if (v == nullptr || v->is_null()) return Array::Double({}, {def});
   std::vector<double> vals;
   std::vector<int64_t> shape;
-  std::vector<bool> seen;
-  FlattenJsonBound(*v, &vals, &shape, 0, &seen);
+  range_json::FlattenBound(*v, &vals, &shape);
   return Array::Double(shape, std::move(vals));
 }
 

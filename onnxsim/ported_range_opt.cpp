@@ -35,6 +35,7 @@
 #include <vector>
 
 #include "pass_registry.h"
+#include "range_bound_json.h"
 #include "raw_data_le.h"
 
 namespace onnxsim {
@@ -247,45 +248,11 @@ std::string DataTypeName(int64_t t) {
 // ---------------------------------------------------------------------------
 // Ranges (ranges.get_ranges / np.asarray(v, float64))
 
-void FlattenBound(const json::Value& v, std::vector<double>* out,
-                  std::vector<int64_t>* shape, size_t depth,
-                  std::vector<bool>* seen) {
-  if (v.is_array()) {
-    const auto& items = v.AsArray();
-    if (seen->size() <= depth) seen->resize(depth + 1, false);
-    if (!(*seen)[depth]) {
-      if (shape->size() != depth) Fail("ragged range");
-      shape->push_back(static_cast<int64_t>(items.size()));
-      (*seen)[depth] = true;
-    } else if (shape->size() <= depth ||
-               (*shape)[depth] != static_cast<int64_t>(items.size())) {
-      Fail("ragged range");
-    }
-    for (const auto& it : items) FlattenBound(it, out, shape, depth + 1, seen);
-    return;
-  }
-  if (shape->size() > depth) Fail("ragged range");
-  if (v.is_null()) {
-    out->push_back(kNaN);
-  } else if (v.is_string()) {
-    const std::string& s = v.AsString();
-    char* end = nullptr;
-    const double d = std::strtod(s.c_str(), &end);
-    if (end == s.c_str()) Fail("malformed range value " + s);
-    out->push_back(d);
-  } else if (v.is_bool()) {
-    out->push_back(v.AsBool() ? 1.0 : 0.0);
-  } else {
-    out->push_back(v.AsDouble());
-  }
-}
-
 Array DecodeBound(const json::Value* v, double def) {
   if (v == nullptr || v->is_null()) return Array::Double({}, {def});
   std::vector<double> vals;
   std::vector<int64_t> shape;
-  std::vector<bool> seen;
-  FlattenBound(*v, &vals, &shape, 0, &seen);
+  range_json::FlattenBound(*v, &vals, &shape);
   return Array::Double(shape, std::move(vals));
 }
 

@@ -215,3 +215,36 @@ def test_grad_health_cancellation_imprecise_in_fp16_only():
     assert [(f.tensor, f.kind) for f in rep16.findings] == [("G", "imprecise")]
     assert np.isfinite(rep16.findings[0].error)
     assert grad_health.check_gradient_health(m, box, precision="fp32").precise
+
+
+@pytest.mark.parametrize(
+    "pass_name",
+    ["ranges_get", "interval_propagate", "zonotope_propagate", "range_opt_analyze"],
+)
+@pytest.mark.parametrize(
+    "bad", ['{"min": [1, [2]]}', '{"max": [[1], 2]}', '{"min": "1abc"}']
+)
+def test_every_range_reader_rejects_the_same_malformed_bounds(pass_name, bad):
+    # All passes that read onnxsim.range.* annotations share one decoder
+    # (range_bound_json.h), so a ragged list or a non-numeric string is
+    # rejected everywhere, as np.asarray(v, dtype=np.float64) rejects it.
+    m = _model(_MUL)
+    onnx.helper.set_model_props(m, {"onnxsim.range.dY": bad})
+    with pytest.raises(ValueError, match="malformed range annotation"):
+        onnxsim.run_pass(pass_name, m)
+
+
+@pytest.mark.parametrize(
+    "pass_name",
+    ["ranges_get", "interval_propagate", "zonotope_propagate", "range_opt_analyze"],
+)
+def test_every_range_reader_accepts_rectangular_bounds(pass_name):
+    m = _model(_MUL)
+    onnx.helper.set_model_props(
+        m,
+        {
+            "onnxsim.range.dY": '{"min": [-1, " -2 ", false, 0], "max": [1, "2.5", true, 4]}',
+            "onnxsim.range.W": '{"min": -1, "max": 1}',
+        },
+    )
+    onnxsim.run_pass(pass_name, m)
