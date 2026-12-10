@@ -27,6 +27,7 @@
 #include "ported_graph_grad.h"
 #include "ported_graph_misc.h"
 #include "ported_interval.h"
+#include "ported_numeric_analysis.h"
 #include "ported_partition.h"
 #include "ported_passes.h"
 #include "ported_qdq_graph.h"
@@ -3894,6 +3895,7 @@ void RegisterEntryPointPasses() {
 void RegisterBuiltinPasses() {
   RegisterEntryPointPasses();
   RegisterPortedPasses();
+  RegisterNumericAnalysisPasses();
   RegisterQwenDrivePerceptionPasses();
   RegisterFusionPasses();
   RegisterGraphMiscPasses();

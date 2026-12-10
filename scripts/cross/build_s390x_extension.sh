@@ -282,7 +282,7 @@ cmake --build "${BUILD_DIR}" --target tensor_pool_bridge_test \
   ported_graph_grad_test ported_quark_compat_test ported_fp_error_test \
   ported_shape_cost_test ported_range_opt_test ported_zonotope_test \
   ported_qwen_drive_planning_test ported_graph_misc_test ported_fusion_test \
-  ported_qwen_drive_perception_test \
+  ported_qwen_drive_perception_test ported_numeric_analysis_test \
   -j "${JOBS}"
 
 SO="$(find "${BUILD_DIR}" -name 'onnxsim_cpp2py_export*.so' -print -quit)"
