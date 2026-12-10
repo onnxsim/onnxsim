@@ -20,6 +20,7 @@
 #include "pass_registry.h"
 #include "ported_analysis_checks.h"
 #include "ported_calib_correction.h"
+#include "ported_fp_error.h"
 #include "ported_full_qdq.h"
 #include "ported_gguf_reconstruct.h"
 #include "ported_graph_grad.h"
@@ -3886,6 +3887,7 @@ void RegisterEntryPointPasses() {
 void RegisterBuiltinPasses() {
   RegisterEntryPointPasses();
   RegisterPortedPasses();
+  RegisterFpErrorPasses();
   RegisterQuarkCompatPasses();
   RegisterGraphGradPasses();
   RegisterIntervalPasses();
