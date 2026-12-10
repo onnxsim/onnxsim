@@ -43,7 +43,12 @@ Paper Section 3.5 treats weights and activations differently:
 
 This module holds the numpy reference (:func:`rfs_gradient`, used by the
 tests and handy for checking a training loop elsewhere) and the ONNX emitter
-(:func:`emit_rfs_gradient`) that :mod:`onnxsim.qat`'s step graph uses.
+(:func:`emit_rfs_gradient`) that :mod:`onnxsim.qat`'s step graph uses. The
+emitter's node construction lives in C++ (``onnxsim/ported_graph_misc.cpp``,
+the ``rfs_gradient`` pass, which appends to a
+:class:`onnxsim.qat_graph.GraphBuilder` through the builder-fragment protocol
+of ``onnxsim/ported_graph_grad.h``); the numpy reference deliberately stays
+here, as an independent check on it.
 
 **Implementation note: no ``Cos`` node.** Step graphs only emit
 :data:`onnxsim.qat_graph.EP_FRIENDLY_OPS`, and ``Cos`` is not in that set.
@@ -144,9 +149,21 @@ def normalized_rfs_gradient(
     return g / g.mean()
 
 
-# Taylor coefficients of cos(u) in powers of u**2, highest first, for Horner's
-# rule: (-1)**k / (2k)! for k = 6 .. 0.
-_COS_COEFFS = tuple((-1.0) ** k / math.factorial(2 * k) for k in range(6, -1, -1))
+def _emit(
+    b: "qat_graph.GraphBuilder", x: str, x_q: str, amplitude: float, normalized: bool
+) -> str:
+    # Imported lazily: qat_graph is only needed when a graph is being built.
+    from onnxsim import qat_graph
+
+    info = qat_graph._run_builder_pass(
+        "rfs_gradient",
+        b,
+        x=x,
+        x_q=x_q,
+        amplitude=check_amplitude(amplitude),
+        normalized=normalized,
+    )
+    return str(info["output"])
 
 
 def emit_rfs_gradient(
@@ -161,16 +178,7 @@ def emit_rfs_gradient(
     differentiated, so none of these nodes belong in a list handed to
     :func:`onnxsim.graph_grad.build_backward`.
     """
-    c = math.sqrt(2.0) * math.pi * check_amplitude(amplitude)
-    d = b.clip(b.sub(x, x_q), -0.5, 0.5)
-    u = b.mul(d, b.shared_const(math.pi, "pi"))
-    u2 = b.mul(u, u)
-    acc = b.shared_const(_COS_COEFFS[0], "cos_c")
-    for coeff in _COS_COEFFS[1:]:
-        acc = b.add(b.mul(acc, u2), b.shared_const(coeff, "cos_c"))
-    c_cos = b.mul(acc, b.shared_const(c, "rfs_c"))
-    one = b.shared_const(1.0, "one")
-    return b.div(b.sub(one, c_cos), b.add(one, c_cos))
+    return _emit(b, x, x_q, amplitude, normalized=False)
 
 
 def emit_normalized_rfs_gradient(
@@ -179,5 +187,4 @@ def emit_normalized_rfs_gradient(
     """:func:`emit_rfs_gradient` divided by its mean over every element
     (Equation 10), for an activation quantizer. ``ReduceMean`` over all axes
     with ``keepdims=1`` broadcasts back against the tensor."""
-    g = emit_rfs_gradient(b, x, x_q, amplitude)
-    return b.div(g, b.op("ReduceMean", [g], "rfs_mean", keepdims=1))
+    return _emit(b, x, x_q, amplitude, normalized=True)

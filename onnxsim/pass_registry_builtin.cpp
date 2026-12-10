@@ -24,6 +24,7 @@
 #include "ported_full_qdq.h"
 #include "ported_gguf_reconstruct.h"
 #include "ported_graph_grad.h"
+#include "ported_graph_misc.h"
 #include "ported_interval.h"
 #include "ported_partition.h"
 #include "ported_passes.h"
@@ -3891,6 +3892,7 @@ void RegisterEntryPointPasses() {
 void RegisterBuiltinPasses() {
   RegisterEntryPointPasses();
   RegisterPortedPasses();
+  RegisterGraphMiscPasses();
   RegisterQwenDrivePlanningPasses();
   RegisterZonotopePasses();
   RegisterRangeOptPasses();

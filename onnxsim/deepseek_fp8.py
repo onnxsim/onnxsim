@@ -55,6 +55,14 @@ same as every other onnxsim weight-only pass); activation scales are
 computed at graph-run time via ``Reshape``/``Abs``/``ReduceMax``, since
 the activation is a runtime tensor, not a constant.
 
+**Implementation**: :func:`apply_deepseek_fp8`'s graph rewrite (weight
+round trip included) lives in C++ (``onnxsim/ported_graph_misc.cpp``,
+registered as the ``apply_deepseek_fp8_w8a8`` pass so every binding reaches
+it; the older ``apply_deepseek_fp8`` pass is its weight-only half). Its FP8
+rounding reproduces ml_dtypes' float64-to-FLOAT8E4M3FN cast bit for bit.
+:func:`quantize_dequantize_block_fp8` and ``_fp8_round_trip`` stay here as
+the numpy reference other modules build on.
+
 **Scope**: only ``MatMul`` and "vanilla" ``Gemm`` (via
 :func:`onnxsim.llm_int8._match_matmul_like`) with a constant 2-D float32
 weight are matched; ``Conv`` is left untouched (a scope decision several
@@ -64,16 +72,13 @@ support); an older-opset model is left unchanged.
 
 from __future__ import annotations
 
-from typing import Iterable, List, Optional, Union
+from typing import Iterable, Optional, Union
 
 import ml_dtypes
 import numpy as np
 import onnx
-import onnx.helper
-import onnx.numpy_helper
 
-from onnxsim.bias_correction import _all_names, _unique_name
-from onnxsim.llm_int8 import _match_matmul_like
+from onnxsim.passes import run_model_pass
 
 _FP8_MAX = 448.0  # FLOAT8E4M3FN's own largest finite magnitude
 
@@ -146,112 +151,11 @@ def apply_deepseek_fp8(
     """
     if isinstance(float_model, str):
         float_model = onnx.load(float_model, load_external_data=False)
-    skip_names = set(skip_names) if skip_names is not None else frozenset()
-
-    out = onnx.ModelProto()
-    out.CopyFrom(float_model)
-    graph = out.graph
-
-    opset_ge_19 = any(
-        o.domain in ("", "ai.onnx") and o.version >= 19 for o in out.opset_import
+    out, _ = run_model_pass(
+        "apply_deepseek_fp8_w8a8",
+        float_model,
+        weight_block_size=int(weight_block_size),
+        act_group_size=int(act_group_size),
+        skip_names=sorted(set(skip_names)) if skip_names is not None else [],
     )
-    if not opset_ge_19:
-        return out  # Cast's FLOAT8E4M3FN support needs opset >= 19
-
-    initializer_map = {t.name: t for t in graph.initializer}
-    candidates = []  # (node, x_name, w_name, weight_transposed)
-    for node in graph.node:
-        match = _match_matmul_like(node)
-        if match is None:
-            continue
-        x_name, w_name, _bias_name, weight_transposed = match
-        if w_name in skip_names:
-            continue
-        w_init = initializer_map.get(w_name)
-        if (
-            w_init is None
-            or w_init.data_type != onnx.TensorProto.FLOAT
-            or len(w_init.dims) != 2
-        ):
-            continue
-        candidates.append((node, x_name, w_init, weight_transposed))
-    if not candidates:
-        return out
-
-    taken_names = _all_names(graph)
-
-    fp8_dtype = onnx.TensorProto.FLOAT8E4M3FN
-
-    for node, x_name, w_init, weight_transposed in candidates:
-        w = onnx.numpy_helper.to_array(w_init).astype(np.float64)
-        w_nk = w if weight_transposed else w.T  # [N, K], output-channel first
-        w_quant_nk = quantize_dequantize_block_fp8(w_nk, weight_block_size)
-        w_quant = w_quant_nk if weight_transposed else w_quant_nk.T
-
-        new_w_name = _unique_name(f"{w_init.name}_deepseek_fp8", taken_names)
-        graph.initializer.append(
-            onnx.numpy_helper.from_array(w_quant.astype(np.float32), name=new_w_name)
-        )
-        node.input[1] = new_w_name
-
-        prefix = _unique_name(f"{node.output[0]}_deepseek_fp8", taken_names)
-        k = w_nk.shape[1]
-        num_groups = -(-k // act_group_size)
-
-        new_nodes: List[onnx.NodeProto] = []
-
-        def _op(op_type, inputs, tag, **attrs):
-            out_name = _unique_name(f"{prefix}_{tag}", taken_names)
-            n = onnx.helper.make_node(
-                op_type,
-                inputs,
-                [out_name],
-                name=_unique_name(f"{prefix}_{tag}_node", taken_names),
-                **attrs,
-            )
-            new_nodes.append(n)
-            return out_name
-
-        def _const(value: np.ndarray, tag: str) -> str:
-            name = _unique_name(f"{prefix}_{tag}", taken_names)
-            graph.initializer.append(onnx.numpy_helper.from_array(value, name=name))
-            return name
-
-        # Group the activation's last dimension into `num_groups` chunks of
-        # `act_group_size` (zero-padding the last, ragged group is not
-        # attempted here -- act_group_size is expected to divide K evenly,
-        # documented as a scope decision; a non-dividing K is left
-        # unquantized on the activation side, matching this repo's own
-        # "decline rather than guess" convention -- checked below).
-        if k % act_group_size != 0:
-            continue
-
-        shape_grouped = _const(
-            np.asarray([-1, num_groups, act_group_size], dtype=np.int64), "shape_grp"
-        )
-        shape_flat = _const(np.asarray([-1, k], dtype=np.int64), "shape_flat")
-        eps_name = _const(np.asarray(1e-12, dtype=np.float32), "eps")
-        fp8_max_name = _const(np.asarray(_FP8_MAX, dtype=np.float32), "fp8_max")
-        # ReduceMax's `axes` is an input (not an attribute) from opset 18
-        # onwards -- this pass requires opset >= 19 already (Cast's float8
-        # support), so always use the input form.
-        axes_name = _const(np.asarray([-1], dtype=np.int64), "axes")
-
-        grouped = _op("Reshape", [x_name, shape_grouped], "grouped")
-        abs_grouped = _op("Abs", [grouped], "abs")
-        max_grouped = _op("ReduceMax", [abs_grouped, axes_name], "max", keepdims=1)
-        safe_max = _op("Clip", [max_grouped, eps_name], "safe_max")
-        act_scale = _op("Div", [safe_max, fp8_max_name], "scale")
-        scaled = _op("Div", [grouped, act_scale], "scaled")
-        fp8 = _op("Cast", [scaled], "fp8", to=fp8_dtype)
-        dequant_fp8 = _op("Cast", [fp8], "dequant_fp8", to=onnx.TensorProto.FLOAT)
-        dequant_grouped = _op("Mul", [dequant_fp8, act_scale], "dequant_grouped")
-        dequant_flat = _op("Reshape", [dequant_grouped, shape_flat], "dequant_flat")
-        node.input[0] = dequant_flat
-
-        insertion_point = next(i for i, n in enumerate(graph.node) if n is node)
-        for new_node in new_nodes:
-            graph.node.insert(insertion_point, new_node)
-            insertion_point += 1
-
     return out
