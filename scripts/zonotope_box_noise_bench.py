@@ -7,6 +7,7 @@ Run each cell in its own process (peak RSS is per process) and under a memory ca
 See docs/zonotope-box-noise.md for the measured table.
 Measures the FIRST zonotope.bound_difference call that quant_verify makes (the total bound);
 quant_verify makes further calls for its weights-only floor, which this script does not time."""
+import functools
 import json
 import resource
 import sys
@@ -68,18 +69,9 @@ for i in range(3):
     scales.append(max(abs(lo), abs(hi), 1e-6) / 127)
 mq = build([(wq(W), B, s) for (W, B, s) in Ws], scales)
 
-orig = Z.bound_difference
+# box_all: experiment only -- ALSO box the first model's relaxation symbols (not an API)
+orig = functools.partial(Z._bound_difference, box_fresh_orig=True) if mode == "box_all" else Z.bound_difference
 calls = []
-
-if mode == "box_all":  # experiment only: ALSO box the first model's relaxation symbols (not an API)
-    _E = Z._Evaluator
-
-    class _AllBoxed(_E):  # type: ignore[misc, valid-type]
-        def __init__(self, *a, **k):
-            k["box_fresh"] = True
-            super().__init__(*a, **k)
-
-    Z._Evaluator = _AllBoxed
 
 
 def wrapped(a, b, r=None, *x, **k):

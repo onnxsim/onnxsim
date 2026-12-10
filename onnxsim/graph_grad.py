@@ -69,6 +69,19 @@ routes each contribution through :meth:`_Backward.reduce_to`, and
 Everything is float32 at opset 17 / IR version 8 -- the pairing
 :mod:`onnxsim.qat_graph` already builds and the accelerator backends already
 run.
+
+**Where the walk actually runs.** The rules below have C++ twins
+(``graph_grad.cpp`` for :data:`_RULES`, ``ported_graph_grad.cpp`` for
+:data:`_PYTHON_ONLY_RULES` and :data:`_MULTI_OUTPUT_RULES`) that emit the same
+nodes, initializers and names byte for byte, registered as the
+``graph_grad_build_backward`` pass so every binding (C, Rust, WASM) reaches
+the same differentiator. :func:`build_backward` hands the whole walk to that
+pass whenever the result cannot differ: the default rule table, no
+:func:`register_gradient` rule (or patched table entry) for any op in the
+slice, and static shapes. Everything else -- an explicit ``rules`` table, a
+custom rule, a symbolic (``str``) dimension -- runs on the Python rules
+below, which therefore stay the reference implementation and the extension
+API custom rules are written against.
 """
 
 from __future__ import annotations
@@ -83,6 +96,7 @@ import onnx
 
 from onnxsim import graph_grad_templates_gen as _templates
 from onnxsim import qat_graph
+from onnxsim.passes import run_pass
 
 # The complete set of operators the rules below can emit. Same standard the
 # step graphs in ``tests/test_qat_graph.py`` are held to, and for the same
@@ -2811,10 +2825,13 @@ def _grad_inference_dropout(
 # ``_CUSTOM_RULES.values()`` expecting to call each with one ``g``).
 #
 # The direct consequence: an op registered here is **not** part of
-# :data:`SUPPORTED_OPS` and has **no C++/WASM mirror** -- differentiating it
-# is a Python-only capability today, the same divergence
+# :data:`SUPPORTED_OPS`, and the browser path (``qat_entry.cpp``'s own rule
+# table) cannot differentiate it -- the same divergence
 # :func:`register_gradient`'s docstring already warns ``override=True``
-# causes for a *builtin* op, just reached by a different door. It *is*
+# causes for a *builtin* op, just reached by a different door. (Its C++ twin
+# does exist, in ``ported_graph_grad.cpp``, reached through the
+# ``graph_grad_build_backward`` pass that :func:`build_backward` delegates
+# to -- outside the parity-pinned table on purpose.) It *is*
 # visible through :func:`supported_ops`, so QAT/LoRA block discovery
 # (``onnxsim.qat.discover_qat_blocks``/``onnxsim.lora.discover_lora_blocks``,
 # both already keyed off ``supported_ops()`` rather than the raw constant)
@@ -3073,8 +3090,10 @@ _RULES: Dict[str, Rule] = {
 
 #: Single-output rules kept out of :data:`_RULES` for the same reason
 #: :data:`_MULTI_OUTPUT_RULES` is its own table (see that table's own
-#: comment): an op registered here has **no C++/WASM mirror** yet, so
-#: folding it into :data:`_RULES` would silently widen the parity-pinned
+#: comment): an op registered here has no mirror in ``graph_grad.cpp``'s
+#: parity-pinned table (its C++ port lives in ``ported_graph_grad.cpp``,
+#: outside that table), so folding it into :data:`_RULES` would silently
+#: widen the parity-pinned
 #: :data:`SUPPORTED_OPS` that ``tests/test_qat_parity.py`` checks against
 #: ``qat_entry.cpp``'s hardcoded C++ rule table. Unlike
 #: :data:`_MULTI_OUTPUT_RULES`, every rule here is an ordinary
@@ -3084,7 +3103,7 @@ _RULES: Dict[str, Rule] = {
 #: (`nn.PixelShuffle`'s ONNX form -- the sub-pixel convolution upsampler
 #: every super-resolution architecture surveyed here uses) each have exactly
 #: one output -- so the *only* reason they are not simply in :data:`_RULES`
-#: is the missing C++ port, not a signature mismatch. (``Concat``,
+#: is that pinned table, not a signature mismatch. (``Concat``,
 #: ``Slice``, ``Pad``, ``Expand``, ``Squeeze`` and ``Unsqueeze`` were in this
 #: table until their C++ mirrors landed in ``graph_grad.cpp``; they now live
 #: in :data:`_RULES`.) :func:`build_backward` merges this table into
@@ -3293,6 +3312,126 @@ def custom_gradient(
         unregister_gradient(op_type)
 
 
+# The builtin rules as they were at import, by op type: the rules the C++
+# ``graph_grad_build_backward`` pass mirrors. A table entry that is no longer
+# the same function object (a test or caller patched it) keeps that op on the
+# Python walk.
+_CPP_TWINS: Dict[str, Callable[..., List[Optional[str]]]] = {
+    **_RULES,
+    **_PYTHON_ONLY_RULES,
+    **_MULTI_OUTPUT_RULES,
+}
+
+# Element types whose initializer values a rule may read (shape/axes/pads/
+# index operands, Dropout's training_mode). Any other initializer handed to
+# the C++ walk travels as a stub -- name, type and dims only -- since a rule
+# only ever reads its value to refuse it.
+_READABLE_CONSTANT_TYPES = frozenset(
+    {
+        onnx.TensorProto.BOOL,
+        onnx.TensorProto.INT8,
+        onnx.TensorProto.INT16,
+        onnx.TensorProto.INT32,
+        onnx.TensorProto.INT64,
+        onnx.TensorProto.UINT8,
+        onnx.TensorProto.UINT16,
+        onnx.TensorProto.UINT32,
+        onnx.TensorProto.UINT64,
+    }
+)
+
+
+def _plain_builder(b: Any) -> bool:
+    """``b`` is a :class:`onnxsim.qat_graph.GraphBuilder` whose emitting
+    methods are the stock ones, i.e. one the C++ builder can stand in for."""
+    cls = type(b)
+    base = qat_graph.GraphBuilder
+    return isinstance(b, base) and all(
+        getattr(cls, m) is getattr(base, m) for m in ("name", "const", "op", "call")
+    )
+
+
+def _build_backward_cpp(
+    b: qat_graph.GraphBuilder,
+    nodes: Sequence[onnx.NodeProto],
+    shapes: Dict[str, Sequence[Union[int, str]]],
+    grad_outputs: Dict[str, str],
+    targets: Sequence[str],
+) -> Optional[Dict[str, str]]:
+    """:func:`build_backward`'s default-table walk, run by the C++
+    ``graph_grad_build_backward`` pass; ``None`` when this call has to stay
+    on the Python walk (see the module docstring's "Where the walk actually
+    runs"), including when the C++ walk refuses the slice -- the Python walk
+    then raises the same refusal, in the wording callers already match on."""
+    if not _plain_builder(b):
+        return None
+    touched: Dict[str, None] = {}
+    for node in nodes:
+        op = node.op_type
+        if op != "Constant":
+            if op in _MULTI_OUTPUT_RULES:
+                rule: Any = _MULTI_OUTPUT_RULES[op]
+            elif op in _CUSTOM_RULES:
+                return None
+            elif op in _PYTHON_ONLY_RULES:
+                rule = _PYTHON_ONLY_RULES[op]
+            else:
+                rule = _RULES.get(op)
+            if rule is None or rule is not _CPP_TWINS.get(op):
+                return None
+        for name in itertools.chain(node.input, node.output):
+            if name:
+                touched[name] = None
+
+    slice_model = onnx.ModelProto()
+    graph = slice_model.graph
+    graph.node.extend(nodes)
+    for name in touched:
+        dims = shapes.get(name)
+        if dims is None:
+            continue
+        vi = graph.value_info.add()
+        vi.name = name
+        shape = vi.type.tensor_type.shape
+        shape.SetInParent()  # a rank-0 shape is present, just empty
+        for d in dims:
+            if isinstance(d, str):
+                return None
+            try:
+                shape.dim.add().dim_value = int(d)
+            except (TypeError, ValueError):
+                return None
+    seen = set()
+    for tensor in b.initializer:
+        if tensor.name not in touched or tensor.name in seen:
+            continue
+        seen.add(tensor.name)
+        if tensor.data_type in _READABLE_CONSTANT_TYPES:
+            graph.initializer.append(tensor)
+        else:
+            stub = graph.initializer.add()
+            stub.name = tensor.name
+            stub.data_type = tensor.data_type
+            stub.dims.extend(tensor.dims)
+
+    try:
+        result = run_pass(
+            "graph_grad_build_backward",
+            slice_model,
+            grad_outputs=[[k, v] for k, v in grad_outputs.items()],
+            targets=list(targets),
+            prefix=b._prefix,
+            counter=b._counter,
+        )
+    except ValueError:
+        # A refusal (an UnsupportedOpError, a missing shape, an unreachable
+        # target). Nothing was absorbed into ``b`` yet.
+        return None
+    assert result.model is not None
+    qat_graph._absorb_fragment(b, result.model, result.info)
+    return {target: grad for target, grad in result.info["gradients"]}
+
+
 def build_backward(
     b: qat_graph.GraphBuilder,
     nodes: Sequence[onnx.NodeProto],
@@ -3367,6 +3506,10 @@ def build_backward(
             relationship :func:`torch.autograd.Function.backward` has to a
             custom torch op.
     """
+    if rules is None:
+        delegated = _build_backward_cpp(b, nodes, shapes, grad_outputs, targets)
+        if delegated is not None:
+            return delegated
     rules = (
         dict(_RULES, **_PYTHON_ONLY_RULES, **_CUSTOM_RULES) if rules is None else rules
     )

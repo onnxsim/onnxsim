@@ -288,6 +288,17 @@ class TensorPool {
   // file out from under a live mapping is undefined behavior.
   std::vector<std::string> LoadGGUFMmap(const std::string& path);
 
+  // Like LoadGGUFMmap, but parses a GGUF file already held in memory (e.g.
+  // bytes handed over an FFI boundary by a binding with no filesystem, such
+  // as WebAssembly): every included tensor's Entry is a view into `data`,
+  // kept alive through the usual shared_ptr aliasing (see Entry::owner) --
+  // pass a no-op-deleter shared_ptr when the caller guarantees `data`
+  // outlives this pool. `label` only names the source in error messages.
+  // Same results, and throws under the same conditions, as LoadGGUF.
+  std::vector<std::string> LoadGGUFFromMemory(
+      std::shared_ptr<const char[]> data, size_t size,
+      const std::string& label = "<memory>");
+
   // Decodes `name`'s entry to plain float32 values, appended to `out` (not
   // cleared first) -- the only way to get usable numeric values out of an
   // entry LoadGGUF/LoadGGUFMmap pooled from a K-quant (Q4_K/Q5_K/Q6_K/Q8_0),
@@ -363,6 +374,11 @@ struct GGUFMetadata {
 // unrecognized magic/version, or a malformed header -- same conditions as
 // LoadGGUF.
 GGUFMetadata ReadGGUFMetadata(const std::string& path);
+
+// ReadGGUFMetadata over a GGUF file already held in memory (`size` bytes at
+// `data`); `label` only names the source in error messages.
+GGUFMetadata ReadGGUFMetadataFromMemory(const char* data, size_t size,
+                                        const std::string& label = "<memory>");
 
 }  // namespace tensor_pool
 }  // namespace onnxsim

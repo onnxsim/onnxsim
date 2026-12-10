@@ -462,14 +462,18 @@ StepGraph MakeStepGraph(const GraphBuilder& b, const StepGraphSpec& spec) {
   // which is what the function *bodies* were authored against internally
   // (each FunctionProto carries its own opset_import for that). Mirrors
   // qat_graph.py's make_step_graph exactly.
+  // One opset per distinct function domain, in sorted order -- as
+  // make_step_graph's sorted({fn.domain ...}) does, which matters (bytes,
+  // not meaning) once a graph calls functions of more than one domain.
   std::set<std::string> function_domains;
   for (const onnx::FunctionProto& fn : b.functions()) {
     *result.model.add_functions() = fn;
-    if (function_domains.insert(fn.domain()).second) {
-      onnx::OperatorSetIdProto* fn_opset = result.model.add_opset_import();
-      fn_opset->set_domain(fn.domain());
-      fn_opset->set_version(1);
-    }
+    function_domains.insert(fn.domain());
+  }
+  for (const std::string& domain : function_domains) {
+    onnx::OperatorSetIdProto* fn_opset = result.model.add_opset_import();
+    fn_opset->set_domain(domain);
+    fn_opset->set_version(1);
   }
   result.model.set_ir_version(kStepGraphIrVersion);
   // No producer_name: onnx.helper.make_model sets none either, and an

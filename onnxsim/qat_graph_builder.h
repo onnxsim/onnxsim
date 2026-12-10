@@ -28,6 +28,7 @@
 #include <onnx/onnx_pb.h>
 
 #include <cstdint>
+#include <cstring>
 #include <set>
 #include <string>
 #include <unordered_map>
@@ -124,6 +125,22 @@ class GraphBuilder {
   // above), so this side must dedup identically -- same key, same hint --
   // or the two emitters would number their initializers differently.
   std::string SharedConst(float value, const std::string& hint = "c");
+
+  // The numbering and interning state, so a builder can resume exactly where
+  // another one left off -- a Python qat_graph.GraphBuilder handing its state
+  // across the pass registry (ported_graph_grad.cpp), which must keep naming
+  // in lockstep with what the Python would have emitted itself.
+  int64_t counter() const { return counter_; }
+  void ResumeNumbering(int64_t counter) { counter_ = counter; }
+  void InternSharedConst(float value, const std::string& name) {
+    uint32_t key = 0;
+    std::memcpy(&key, &value, sizeof(key));
+    shared_consts_[key] = name;
+  }
+  // Keyed by the float's raw bit pattern.
+  const std::unordered_map<uint32_t, std::string>& shared_consts() const {
+    return shared_consts_;
+  }
   // An int64 initializer -- the shape/axes operand form Reshape and the
   // opset-13 Reduce ops take as a tensor input rather than an attribute.
   std::string ConstInt64(const std::vector<int64_t>& values,

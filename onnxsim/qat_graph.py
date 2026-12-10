@@ -90,18 +90,29 @@ steps. Two answers, and this module implements the first:
   requires of folding. CPU stays the default everywhere in-tree.
 
 See ``docs/qat.md`` for how this fits the larger QAT picture.
+
+**Where the emitters run.** :func:`adam_update`, :func:`sgd_momentum_update`
+and :func:`make_step_graph`'s assembly are the C++ ``qat_adam_update``,
+``qat_sgd_momentum_update`` and ``qat_make_step_graph`` passes
+(``qat_graph_builder.cpp``, registered in ``ported_graph_grad.cpp``), so every
+binding emits the same bytes: the builder hands over its numbering state and
+absorbs the nodes and initializers the pass returns. :class:`GraphBuilder`'s
+own one-line primitives, and everything that runs a graph
+(:func:`run_step_graph`, :func:`minibatch_indices`,
+:func:`adam_bias_corrections`), stay here.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 import onnx
 import onnx.inliner
 
 from onnxsim import backend
+from onnxsim.passes import run_pass
 
 # Same opset/IR pairing every other graph builder in this package uses (see
 # onnxsim/gguf_reconstruct.py): opset 17 with the IR version opset 17 actually
@@ -441,6 +452,52 @@ class GraphBuilder:
         return out
 
 
+def _absorb_fragment(
+    b: GraphBuilder, fragment: onnx.ModelProto, info: Dict[str, Any]
+) -> None:
+    """Appends a builder-fragment pass's delta to ``b``: its nodes,
+    initializers and (new) model-local functions, then the advanced name
+    counter and any newly interned shared constants -- leaving ``b`` exactly
+    where emitting the same nodes from Python would have (see
+    ``onnxsim/ported_graph_grad.h``'s "builder-fragment protocol")."""
+    b.nodes.extend(fragment.graph.node)
+    b.initializer.extend(fragment.graph.initializer)
+    for fn in fragment.functions:
+        fn_id = (fn.domain, fn.name)
+        if fn_id not in b._function_ids:
+            b._function_ids.add(fn_id)
+            b.functions.append(fn)
+    b._counter = int(info["counter"])
+    for name, value in info.get("shared_consts", []):
+        array = np.asarray(value, dtype=np.float32)
+        b._shared_consts[(array.shape, array.tobytes())] = name
+
+
+def _run_builder_pass(name: str, b: GraphBuilder, **options: Any) -> Dict[str, Any]:
+    """Runs the C++ builder-fragment pass ``name`` against ``b``'s state and
+    absorbs its output into ``b``; returns the pass's info."""
+    values: List[float] = []
+    names: List[str] = []
+    for (shape, raw), const_name in b._shared_consts.items():
+        if shape != () or len(raw) != 4:
+            continue
+        value = float(np.frombuffer(raw, dtype=np.float32)[0])
+        if np.isfinite(value):
+            values.append(value)
+            names.append(const_name)
+    result = run_pass(
+        name,
+        prefix=b._prefix,
+        counter=b._counter,
+        shared_const_values=values,
+        shared_const_names=names,
+        **options,
+    )
+    assert result.model is not None
+    _absorb_fragment(b, result.model, result.info)
+    return result.info
+
+
 def adam_update(
     b: GraphBuilder,
     param: str,
@@ -467,17 +524,19 @@ def adam_update(
     duplicate initializer per parameter for simplify()'s CSE to merge back
     down afterward.
     """
-    beta1 = b.shared_const(ADAM_BETA1, "beta1")
-    beta2 = b.shared_const(ADAM_BETA2, "beta2")
-    one_minus_beta1 = b.shared_const(1.0 - ADAM_BETA1, "one_minus_beta1")
-    one_minus_beta2 = b.shared_const(1.0 - ADAM_BETA2, "one_minus_beta2")
-
-    m_next = b.add(b.mul(beta1, m), b.mul(one_minus_beta1, grad))
-    v_next = b.add(b.mul(beta2, v), b.mul(one_minus_beta2, b.mul(grad, grad)))
-    m_hat = b.mul(m_next, m_correction)
-    v_hat = b.mul(v_next, v_correction)
-    step = b.div(b.mul(lr, m_hat), b.add(b.sqrt(v_hat), b.shared_const(eps, "eps")))
-    param_next = b.sub(param, step)
+    info = _run_builder_pass(
+        "qat_adam_update",
+        b,
+        param=param,
+        grad=grad,
+        m=m,
+        v=v,
+        lr=lr,
+        m_correction=m_correction,
+        v_correction=v_correction,
+        eps=float(eps),
+    )
+    param_next, m_next, v_next = info["outputs"]
     return param_next, m_next, v_next
 
 
@@ -530,10 +589,16 @@ def sgd_momentum_update(
     :meth:`sub` -- no ``div``/``sqrt``, since there is no second moment or
     epsilon-guarded denominator to compute.
     """
-    momentum_const = b.shared_const(momentum, "momentum")
-    mom_next = b.add(b.mul(momentum_const, mom), grad)
-    step = b.mul(lr, mom_next)
-    param_next = b.sub(param, step)
+    info = _run_builder_pass(
+        "qat_sgd_momentum_update",
+        b,
+        param=param,
+        grad=grad,
+        mom=mom,
+        lr=lr,
+        momentum=float(momentum),
+    )
+    param_next, mom_next = info["outputs"]
     return param_next, mom_next
 
 
@@ -625,54 +690,46 @@ def make_step_graph(
             as ``b`` and :func:`onnxsim.graph_grad.build_backward` emitted it
             -- e.g. for a test asserting on that raw structure.
     """
-    inputs = [
+    # The assembly itself -- inputs in the order constants, state, scalars,
+    # per-step; outputs the next state then the loss; opset 17 / IR 8 plus
+    # one private opset per function domain; every function call inlined --
+    # is the C++ ``qat_make_step_graph`` pass (qat_graph_builder.cpp's
+    # MakeStepGraph). The body carries the builder's contents, and declares
+    # each typed input (and the loss) with the value info this function used
+    # to build itself, so dynamic (``str``) dimensions pass through as
+    # ``dim_param`` unchanged.
+    body = onnx.ModelProto()
+    body.graph.node.extend(b.nodes)
+    body.graph.initializer.extend(b.initializer)
+    body.functions.extend(b.functions)
+    body.graph.input.extend(
         onnx.helper.make_tensor_value_info(n, elem_type, list(shape))
         for n, (shape, elem_type) in constants.items()
-    ]
-    inputs += [
+    )
+    body.graph.input.extend(
         onnx.helper.make_tensor_value_info(n, onnx.TensorProto.FLOAT, list(shape))
         for n, (shape, _) in state.items()
-    ]
-    inputs += [
-        onnx.helper.make_tensor_value_info(n, onnx.TensorProto.FLOAT, [])
-        for n in scalars
-    ]
-    inputs += [
+    )
+    body.graph.input.extend(
         onnx.helper.make_tensor_value_info(n, elem_type, list(shape))
         for n, (shape, elem_type) in (per_step or {}).items()
-    ]
-    outputs = [
-        onnx.helper.make_tensor_value_info(out, onnx.TensorProto.FLOAT, list(shape))
-        for _, (shape, out) in state.items()
-    ]
+    )
+    options: Dict[str, Any] = {
+        "constants": list(constants),
+        "state": [[n, out] for n, (_, out) in state.items()],
+        "scalars": list(scalars),
+        "per_step": list(per_step or {}),
+        "graph_name": name,
+    }
     if loss is not None:
-        outputs.append(
+        options["loss"] = loss
+        body.graph.output.append(
             onnx.helper.make_tensor_value_info(
                 loss, onnx.TensorProto.FLOAT, list(loss_shape)
             )
         )
-    graph = onnx.helper.make_graph(
-        b.nodes, name, inputs, outputs, initializer=b.initializer
-    )
-    opset_imports = [onnx.helper.make_opsetid("", _OPSET)]
-    if b.functions:
-        # One opset_import per distinct function domain, at a fixed private
-        # version this repo controls entirely -- unrelated to _OPSET, which
-        # is what the function *bodies* were authored against internally
-        # (each FunctionProto carries its own opset_import for that).
-        domains = sorted({fn.domain for fn in b.functions})
-        opset_imports += [onnx.helper.make_opsetid(d, 1) for d in domains]
-    model = onnx.helper.make_model(
-        graph, opset_imports=opset_imports, functions=list(b.functions)
-    )
-    model.ir_version = _IR_VERSION
-    if b.functions:
-        # Expand every call site before this model reaches a runtime: no
-        # execution provider needs to know about the private grad domain,
-        # onnx.inliner already fully resolves it, and the result composes
-        # with the rest of this module exactly like a hand-written rule's
-        # nodes always have.
-        model = onnx.inliner.inline_local_functions(model)
+    model = run_pass("qat_make_step_graph", body, **options).model
+    assert model is not None
     if simplify:
         # Lazy import: onnxsim.onnx_simplifier sits on top of most of this
         # package (pruning, quantization, ...), while this module sits
@@ -704,7 +761,7 @@ def make_step_graph(
             # graph_grad's own hand-written op vocabulary (plain default-
             # domain ops), never a caller's custom onnx.defs.register_schema
             # operator -- and any local FunctionProto calls are already
-            # inlined above via onnx.inliner.inline_local_functions. So
+            # inlined by the qat_make_step_graph pass above. So
             # simplify()'s default schema-bridging scan of the *entire* onnx
             # operator registry (import_onnx_schemas(), on by default to
             # support custom ops elsewhere) never finds anything to import

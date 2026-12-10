@@ -582,8 +582,15 @@ std::vector<std::string> TensorPool::LoadGGUFMmap(const std::string& path) {
     return LoadGGUF(path);
   }
 
-  MemStreamBuf buf(mapped.get(), static_cast<size_t>(file_size));
+  return LoadGGUFFromMemory(std::move(mapped), static_cast<size_t>(file_size),
+                            path);
+}
+
+std::vector<std::string> TensorPool::LoadGGUFFromMemory(
+    std::shared_ptr<const char[]> data, size_t size, const std::string& path) {
+  MemStreamBuf buf(data.get(), size);
   std::istream in(&buf);
+  const uint64_t file_size = size;
 
   uint32_t magic = ReadU32LE(in, path);
   if (magic != kMagic) {
@@ -659,8 +666,8 @@ std::vector<std::string> TensorPool::LoadGGUFMmap(const std::string& path) {
                          "' data range extends past the end of the file");
     }
 
-    const char* base = mapped.get() + abs_offset;
-    std::shared_ptr<const char[]> owner(mapped, base);
+    const char* base = data.get() + abs_offset;
+    std::shared_ptr<const char[]> owner(data, base);
     std::string_view data(base, nbytes);
 
     // Reverse of SaveGGUF's reversal: ggml's ne[] is innermost-dimension-
@@ -708,10 +715,10 @@ bool TensorPool::DequantizeToFloat(const std::string& name,
 // returned map; LoadGGUF's tensor loop also seeks into the data section to
 // read each tensor's bytes, which this one -- by design, see
 // GGUFMetadata's doc comment -- never does at all.
-GGUFMetadata ReadGGUFMetadata(const std::string& path) {
-  std::ifstream in(path, std::ios::binary);
-  if (!in) FailRead(path, "cannot open file");
+namespace {
 
+GGUFMetadata ReadGGUFMetadataFromStream(std::istream& in,
+                                        const std::string& path) {
   uint32_t magic = ReadU32LE(in, path);
   if (magic != kMagic) {
     FailRead(path, "not a GGUF file (bad magic)");
@@ -765,6 +772,21 @@ GGUFMetadata ReadGGUFMetadata(const std::string& path) {
     result.tensors.push_back(std::move(info));
   }
   return result;
+}
+
+}  // namespace
+
+GGUFMetadata ReadGGUFMetadata(const std::string& path) {
+  std::ifstream in(path, std::ios::binary);
+  if (!in) FailRead(path, "cannot open file");
+  return ReadGGUFMetadataFromStream(in, path);
+}
+
+GGUFMetadata ReadGGUFMetadataFromMemory(const char* data, size_t size,
+                                        const std::string& label) {
+  MemStreamBuf buf(data, size);
+  std::istream in(&buf);
+  return ReadGGUFMetadataFromStream(in, label);
 }
 
 }  // namespace tensor_pool

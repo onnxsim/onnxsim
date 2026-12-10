@@ -30,7 +30,9 @@
 
 #include <onnx/onnx_pb.h>
 
+#include <functional>
 #include <map>
+#include <optional>
 #include <set>
 #include <stdexcept>
 #include <string>
@@ -142,3 +144,56 @@ std::map<std::string, std::string> BuildBackwardWithHandWrittenRules(
     const std::map<std::string, std::vector<int64_t>>& shapes,
     const std::map<std::string, std::string>& grad_outputs,
     const std::vector<std::string>& targets);
+
+// ---------------------------------------------------------------------------
+// Extension point: rules defined outside graph_grad.cpp.
+//
+// graph_grad.py keeps two rule tables beside the parity-pinned one Rules()
+// mirrors: _PYTHON_ONLY_RULES (single-output rules with no C++ twin in
+// Rules(), kept out of SupportedOps() for the same reason they are kept out of
+// SUPPORTED_OPS) and _MULTI_OUTPUT_RULES (Split, Dropout: one gradient *per
+// output*). ported_graph_grad.cpp ports both; this is the seam that lets them
+// run inside BuildBackward's walk without widening Rules()/SupportedOps().
+
+// The build-time state a rule reads -- graph_grad.py's _Backward, as far as
+// the extra rules need it.
+class BackwardContext {
+ public:
+  virtual ~BackwardContext() = default;
+  virtual GraphBuilder& b() = 0;
+  // The static shape of `name`; throws std::invalid_argument when missing.
+  virtual const std::vector<int64_t>& ShapeOf(
+      const std::string& name) const = 0;
+  // _Backward.reduce_to: sums `grad` back down to `target_shape`.
+  virtual std::string ReduceTo(const std::string& grad,
+                               const std::vector<int64_t>& grad_shape,
+                               const std::vector<int64_t>& target_shape) = 0;
+  // _Backward.constant: an initializer of b(), else the value of a Constant
+  // node of the slice, else nullptr.
+  virtual const onnx::TensorProto* Constant(const std::string& name) = 0;
+};
+
+// One gradient per node input (nullopt where an input takes none). A
+// single-output extra rule receives its one output's gradient as the sole
+// element of `output_grads`; a multi-output rule receives one per output,
+// nullopt where nothing downstream needs that output.
+using GradList = std::vector<std::optional<std::string>>;
+using ExtraGradRule = std::function<GradList(
+    BackwardContext&, const onnx::NodeProto&, const GradList& output_grads)>;
+
+struct ExtraGradRules {
+  // Consulted after Rules(), like graph_grad.py's _PYTHON_ONLY_RULES.
+  std::map<std::string, ExtraGradRule> single_output;
+  // Consulted before anything else, like _MULTI_OUTPUT_RULES: a node whose op
+  // type is here is skipped when none of its outputs carries a gradient.
+  std::map<std::string, ExtraGradRule> multi_output;
+};
+
+// BuildBackward with `extra` merged into the rule table -- graph_grad.py's
+// build_backward with its default rule set (_RULES + _PYTHON_ONLY_RULES +
+// _MULTI_OUTPUT_RULES) once ported_graph_grad.cpp supplies the last two.
+std::map<std::string, std::string> BuildBackwardWithExtraRules(
+    GraphBuilder& b, const std::vector<onnx::NodeProto>& nodes,
+    const std::map<std::string, std::vector<int64_t>>& shapes,
+    const std::map<std::string, std::string>& grad_outputs,
+    const std::vector<std::string>& targets, const ExtraGradRules& extra);

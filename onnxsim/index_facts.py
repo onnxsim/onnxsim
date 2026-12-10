@@ -17,16 +17,20 @@ valid for every size at least ``lo``.
 ONNX clamps Slice's starts and ends, so a Slice fact says whether each start is a valid
 index. ``out_of_range`` then means the slice is empty, not that it fails. Only ``starts``
 is checked; ``ends`` carries no fact. ``GatherND`` is not covered.
+
+The facts are computed by the C++ ``index_facts`` pass (``onnxsim/ported_shape_cost.cpp``),
+reachable from every binding through the pass registry; this module rebuilds its dataclasses.
 """
 
 import dataclasses
-from typing import List, Optional, Tuple
+import json
+from typing import Any, Dict, List, Optional, Tuple
 
-import numpy as np
 import onnx
 
 from onnxsim import interval as _interval
 from onnxsim import shape_ranges as _sr
+from onnxsim.passes import run_pass
 
 IN_RANGE = "in_range"
 OUT_OF_RANGE = "out_of_range"
@@ -57,173 +61,33 @@ class IndexFactsReport:
 def index_facts(
     model: onnx.ModelProto, input_ranges: Optional[dict] = None
 ) -> IndexFactsReport:
-    res = _interval.propagate(model, input_ranges)
-    facts: List[IndexFact] = []
-    for node in model.graph.node:
-        if node.op_type in ("Gather", "GatherElements"):
-            facts.append(_gather_fact(res, node))
-        elif node.op_type == "Slice":
-            facts.extend(_slice_facts(res, node))
-    return IndexFactsReport(facts)
+    """Index facts for every Gather, GatherElements and Slice of ``model``.
 
-
-def _known(res: _interval.IntervalResult, name: str) -> bool:
-    return name in res.intervals or name in res.ranged
-
-
-def _hull(res: _interval.IntervalResult, name: str) -> Optional[Tuple[float, float]]:
-    """Hull of a tensor's values; ``(inf, -inf)`` for an empty tensor, ``None`` if unknown."""
-    if not _known(res, name):
-        return None
-    if name in res.intervals and res.intervals[name][0].size == 0:
-        return (np.inf, -np.inf)
-    return res.hull(name)
-
-
-def _static_ints(res: _interval.IntervalResult, name: str) -> Optional[List[int]]:
-    if name not in res.intervals:
-        return None
-    lo, hi = res.intervals[name]
-    if not np.array_equal(lo, hi) or not np.all(np.mod(lo, 1) == 0):
-        return None
-    return [int(v) for v in np.ravel(lo)]
-
-
-def _normalize_axis(axis: int, rank: int) -> Optional[int]:
-    a = axis + rank if axis < 0 else axis
-    return a if 0 <= a < rank else None
-
-
-def _gather_fact(res: _interval.IntervalResult, node: onnx.NodeProto) -> IndexFact:
-    out = node.output[0]
-    attrs = {a.name: onnx.helper.get_attribute_value(a) for a in node.attribute}
-    axis_attr = int(attrs.get("axis", 0))
-    data, idx = node.input[0], node.input[1]
-    if not _known(res, data):
-        return IndexFact(
-            out, node.op_type, axis_attr, UNKNOWN, None, None, "data has no interval"
+    ``input_ranges`` (``{input: (lo, hi)}``, scalars or arrays) are merged over the
+    model's own ``onnxsim.range.*`` annotations, as in :func:`onnxsim.interval.propagate`.
+    Runs the C++ ``index_facts`` pass (``onnxsim/ported_shape_cost.cpp``).
+    """
+    options: Dict[str, Any] = {}
+    if input_ranges:
+        options["input_ranges"] = json.dumps(
+            {
+                k: {"min": _interval._json_bound(lo), "max": _interval._json_bound(hi)}
+                for k, (lo, hi) in input_ranges.items()
+            }
         )
-    shape = res.shape(data)
-    axis = _normalize_axis(axis_attr, len(shape))
-    if axis is None:
-        return IndexFact(
-            out,
-            node.op_type,
-            axis_attr,
-            UNKNOWN,
-            None,
-            None,
-            f"axis {axis_attr} is out of range for rank {len(shape)}",
-        )
-    return _judge(node.op_type, out, axis, shape[axis], _hull(res, idx), "index")
+    info = run_pass("index_facts", model, **options).info
+    return IndexFactsReport([_fact_from_json(f) for f in info["facts"]])
 
 
-def _slice_facts(
-    res: _interval.IntervalResult, node: onnx.NodeProto
-) -> List[IndexFact]:
-    out = node.output[0]
-    data = node.input[0]
-    starts = node.input[1] if len(node.input) > 1 else ""
-    axes_name = node.input[3] if len(node.input) > 3 and node.input[3] else ""
-    if not (_known(res, data) and starts and _known(res, starts)):
-        return [
-            IndexFact(
-                out, "Slice", -1, UNKNOWN, None, None, "operands have no interval"
-            )
-        ]
-    if starts not in res.intervals:
-        return [
-            IndexFact(
-                out, "Slice", -1, UNKNOWN, None, None, "starts has a ranged shape"
-            )
-        ]
-    shape = res.shape(data)
-    s_lo, s_hi = res.intervals[starts]
-    count = int(np.size(s_lo))
-    if axes_name:
-        axes = _static_ints(res, axes_name)
-        if axes is None or len(axes) != count:
-            return [
-                IndexFact(
-                    out,
-                    "Slice",
-                    -1,
-                    UNKNOWN,
-                    None,
-                    None,
-                    "axes is not a static list matching starts",
-                )
-            ]
-    else:
-        axes = list(range(count))
-    facts = []
-    for i, (ax, lo, hi) in enumerate(zip(axes, np.ravel(s_lo), np.ravel(s_hi))):
-        axis = _normalize_axis(ax, len(shape))
-        if axis is None:
-            facts.append(
-                IndexFact(
-                    out,
-                    "Slice",
-                    ax,
-                    UNKNOWN,
-                    None,
-                    None,
-                    f"axis {ax} is out of range for rank {len(shape)}",
-                )
-            )
-            continue
-        facts.append(
-            _judge(
-                "Slice", out, axis, shape[axis], (float(lo), float(hi)), f"start[{i}]"
-            )
-        )
-    return facts
-
-
-def _judge(
-    op: str,
-    out: str,
-    axis: int,
-    dim: _sr.Dim,
-    hull: Optional[Tuple[float, float]],
-    what: str,
-) -> IndexFact:
-    if hull is None:
-        return IndexFact(out, op, axis, UNKNOWN, None, dim, f"{what} has no interval")
-    lo, hi = hull
-    if lo > hi:
-        return IndexFact(out, op, axis, IN_RANGE, None, dim, f"{what} is empty")
-    if not (np.isfinite(lo) and np.isfinite(hi)):
-        return IndexFact(out, op, axis, UNKNOWN, hull, dim, f"{what} is unbounded")
-    n_lo = dim.lo
-    if lo >= -n_lo and hi <= n_lo - 1:
-        return IndexFact(
-            out,
-            op,
-            axis,
-            IN_RANGE,
-            hull,
-            dim,
-            f"{what} in [{lo:g}, {hi:g}] is valid for axis size >= {n_lo}",
-        )
-    if dim.hi == dim.lo:
-        n = dim.lo
-        if lo > n - 1 or hi < -n:
-            return IndexFact(
-                out,
-                op,
-                axis,
-                OUT_OF_RANGE,
-                hull,
-                dim,
-                f"every {what} lies outside [-{n}, {n - 1}]",
-            )
+def _fact_from_json(f: Dict[str, Any]) -> IndexFact:
+    hull = f["index_hull"]
+    size = f["size"]
     return IndexFact(
-        out,
-        op,
-        axis,
-        UNKNOWN,
-        hull,
-        dim,
-        f"{what} in [{lo:g}, {hi:g}] is not inside [-{n_lo}, {n_lo - 1}] for axis size {dim}",
+        node=f["node"],
+        op_type=f["op_type"],
+        axis=int(f["axis"]),
+        verdict=f["verdict"],
+        index_hull=None if hull is None else (float(hull[0]), float(hull[1])),
+        size=None if size is None else _sr.Dim(int(size[0]), size[1], size[2]),
+        detail=f["detail"],
     )

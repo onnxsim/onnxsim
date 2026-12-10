@@ -470,8 +470,8 @@ names and preset *meanings*, not copied.
 
 from __future__ import annotations
 
+import json
 import os
-import re
 import warnings
 from dataclasses import dataclass, field
 from enum import Enum
@@ -492,6 +492,8 @@ from typing import (
 
 import numpy as np
 import onnx
+
+from onnxsim.passes import _jsonable, run_model_pass, run_pass
 
 if TYPE_CHECKING:
     from onnxsim.quark_auto_mixprecision import TargetSpec
@@ -547,42 +549,38 @@ _CALIB_NAMES = {
 }
 
 
-# Quark's Align* options -> the op types whose parameters they align
-_ALIGN_OPTIONS = (
-    ("AlignConcat", ("Concat",)),
-    ("AlignPool", ("MaxPool", "AveragePool", "GlobalAveragePool")),
-    ("AlignPad", ("Pad",)),
-    ("AlignSlice", ("Slice",)),
-    ("AlignTranspose", ("Transpose",)),
-    ("AlignReshape", ("Reshape",)),
-)
-
-
 def _without_batch_norm(
     model: onnx.ModelProto, op_types: "Optional[set[str]]"
 ) -> "Optional[set[str]]":
     """``op_types`` without ``BatchNormalization`` (every op type of the model
     when ``None``) if the model still has one: Quark quantizes BatchNorms only
     when it converts them (``ConvertBNToConv``), so one left over otherwise stays
-    float between its quantized neighbours."""
-    if not any(n.op_type == "BatchNormalization" for n in model.graph.node):
-        return op_types
-    types = (
-        set(op_types) if op_types is not None else {n.op_type for n in model.graph.node}
-    )
-    return types - {"BatchNormalization"}
+    float between its quantized neighbours. (C++: ``quark_without_batch_norm``.)"""
+    types = run_pass(
+        "quark_without_batch_norm",
+        model,
+        op_types=None if op_types is None else sorted(op_types),
+    ).info["op_types"]
+    return None if types is None else set(types)
 
 
-#: ops onnxsim's own flows share quantization parameters across but Quark's default
-#: operator quantizer (``QDQOperatorBase``) calibrates input and output separately
-_OWN_RANGE_OPS = (
-    "Flatten",
-    "Expand",
-    "Tile",
-    "Identity",
-    "GridSample",
-    "DepthToSpace",
-    "SpaceToDepth",
+#: the boolean ``extra_options`` :func:`_activation_rules` reads (the C++ pass
+#: ``quark_activation_rules`` takes them as options of the same names)
+_RULE_FLAGS = (
+    "RemoveQDQConvRelu",
+    "RemoveQDQConvClip",
+    "RemoveQDQConvLeakyRelu",
+    "RemoveQDQConvPRelu",
+    "RemoveQDQConvGelu",
+    "RemoveQDQInstanceNorm",
+    "FoldRelu",
+    "QuantizeAllOpTypes",
+    "AlignConcat",
+    "AlignPool",
+    "AlignPad",
+    "AlignSlice",
+    "AlignTranspose",
+    "AlignReshape",
 )
 
 
@@ -596,53 +594,34 @@ def _activation_rules(
     (off) adds InstanceNormalization to the producers. A Relu / Clip node is
     itself folded into its producer for asymmetric activations -- under the
     extended quantizer (see ``QConfig.quant_format``) only with ``FoldRelu``.
-    The ``Align*`` options are only run by the extended quantizer."""
-    from onnxsim.full_qdq import QUARK_QDQ_PRODUCERS
+    The ``Align*`` options are only run by the extended quantizer.
 
-    after = [
-        op
-        for op, key, default in (
-            ("Relu", "RemoveQDQConvRelu", True),
-            ("Clip", "RemoveQDQConvClip", True),
-            ("LeakyRelu", "RemoveQDQConvLeakyRelu", True),
-            ("PRelu", "RemoveQDQConvPRelu", True),
-            ("Gelu", "RemoveQDQConvGelu", False),
-        )
-        if opts.get(key, default)
-    ]
-    producers: "tuple[str, ...]" = QUARK_QDQ_PRODUCERS
-    if opts.get("RemoveQDQInstanceNorm", False):
-        producers = producers + ("InstanceNormalization",)
+    Resolved by the C++ pass ``quark_activation_rules``: a plain quantizer reaches
+    a PRelu only when the op type was asked for (``QuantizeAllOpTypes`` /
+    ``ExtraOpTypesToQuantize``) and then quantizes its slope too; Slice and the
+    ops Quark's default operator quantizer calibrates on their own (Flatten,
+    Expand, Tile, Identity, ...) get unshared ranges, and ONNX Runtime's plain
+    quantizer gives AveragePool its input's."""
+    extra = opts.get("ExtraOpTypesToQuantize") or ()
+    options: Dict[str, Any] = {k: bool(opts[k]) for k in _RULE_FLAGS if k in opts}
+    options.update(
+        symmetric=bool(symmetric),
+        extended=bool(extended),
+        npu_cnn=bool(npu_cnn),
+        ExtraOpTypesToQuantize=[extra]
+        if isinstance(extra, str)
+        else [str(x) for x in extra],
+    )
+    info = run_pass("quark_activation_rules", **options).info
     return {
-        "remove_qdq_after": after,
-        "remove_qdq_producers": producers,
-        "fold_activation": (not symmetric)
-        and (bool(opts.get("FoldRelu", False)) if extended else True),
-        "adjust_activation_ranges": True,
-        # (a plain quantizer reaches a PRelu only when the op type was asked for --
-        # QuantizeAllOpTypes / ExtraOpTypesToQuantize -- and then quantizes every
-        # input of it, the slope among them)
-        "quantize_prelu_slope": extended
-        or npu_cnn
-        or bool(opts.get("QuantizeAllOpTypes"))
-        or "PRelu" in (opts.get("ExtraOpTypesToQuantize") or ()),
-        "align_ops": [
-            op
-            for key, ops in _ALIGN_OPTIONS
-            if extended and opts.get(key, False)
-            for op in ops
-        ],
-        # outputs calibrated on their own: Slice (what ``ConvertSplitToSlice`` makes
-        # of a Split with sizes, on by default for the extended quantizer too). A
-        # Split that stays a Split -- sizes that are not an initializer, none given,
-        # or ``ConvertSplitToSlice`` off -- shares its input's parameters (ONNX
-        # Runtime's ``QDQSplit``), whichever quantizer
-        # (and so are the ops its plain operator quantizer handles -- the default one,
-        # which gives input and output their own ranges -- that onnxsim's own flows
-        # would share: Flatten, Expand, Tile, Identity, ...)
-        "unshared_ops": ("Slice",) + _OWN_RANGE_OPS,
-        # ... and ONNX Runtime's plain quantizer gives AveragePool its input's
-        "shared_ops": () if extended or npu_cnn else ("AveragePool",),
+        "remove_qdq_after": list(info["remove_qdq_after"]),
+        "remove_qdq_producers": tuple(info["remove_qdq_producers"]),
+        "fold_activation": info["fold_activation"],
+        "adjust_activation_ranges": info["adjust_activation_ranges"],
+        "quantize_prelu_slope": info["quantize_prelu_slope"],
+        "align_ops": list(info["align_ops"]),
+        "unshared_ops": tuple(info["unshared_ops"]),
+        "shared_ops": tuple(info["shared_ops"]),
     }
 
 
@@ -759,22 +738,10 @@ def _block_fn(dtype: str) -> Optional[Callable[[np.ndarray, int], np.ndarray]]:
 
 PROMOTABLE_OPS = ("Conv", "ConvTranspose", "Gemm", "MatMul")
 
-# Quark's ``BFP_OP_DEFAULT_ATTRS`` / ``MX_OP_DEFAULT_ATTRS`` and the attributes its
-# config mapping gives a same-format ``MX*`` pair (``DEFAULT_MICROEXPONENTS_PARAMS``
-# / ``DEFAULT_MICROSCALING_PARAMS``)
-_BFP_DEFAULTS: Dict[str, Any] = dict(
-    bfp_method="to_bfp",
-    axis=1,
-    bit_width=16,
-    block_size=8,
-    rounding_mode=0,
-    sub_block_size=2,
-    sub_block_shift_bits=1,
-    convert_to_bfloat_before_bfp=0,
-)
-_MX_DEFAULTS: Dict[str, Any] = dict(
-    element_dtype="int8", axis=1, block_size=32, rounding_mode=0
-)
+# (Quark's ``BFP_OP_DEFAULT_ATTRS`` / ``MX_OP_DEFAULT_ATTRS`` and the attributes
+# its config mapping gives a same-format ``MX*`` pair live in the C++ pass
+# ``quark_block_attr_overrides``, see ``ModelQuantizer._block_attr_overrides``)
+# Quark's ``DEFAULT_MICROEXPONENTS_PARAMS`` (the ``MX9_INT8`` preset's attributes)
 _BFP_PRIME_PARAMS: Dict[str, Any] = dict(
     bfp_method="to_bfp_prime",
     axis=1,
@@ -784,18 +751,6 @@ _BFP_PRIME_PARAMS: Dict[str, Any] = dict(
     sub_block_shift_bits=1,
     rounding_mode=2,
 )
-_MX_PARAMS: Dict[str, Any] = dict(
-    element_dtype="int8", axis=1, block_size=32, rounding_mode=2
-)
-_MX_BFP_BITS = {"mx4": 11, "mx6": 13, "mx9": 16}
-_MX_ELEMENT = {
-    "mxfp4_e2m1": "fp4_e2m1",
-    "mxfp6_e3m2": "fp6_e3m2",
-    "mxfp6_e2m3": "fp6_e2m3",
-    "mxfp8_e5m2": "fp8_e5m2",
-    "mxfp8_e4m3": "fp8_e4m3",
-    "mxint8": "int8",
-}
 _BLOCK_DTYPES = {
     "bfp16",
     "mx4",
@@ -851,28 +806,15 @@ class QLayerConfig:
         )
 
 
-def _activation_inputs(node: onnx.NodeProto, inits: "set[str]") -> List[str]:
-    """Inputs before the first constant, which Quark treats as activations."""
-    out: List[str] = []
-    for x in node.input:
-        if not x or x in inits:
-            break
-        out.append(x)
-    return out
-
-
 def _matmul_add_consumers(model: onnx.ModelProto, converted: List[str]) -> List[str]:
     """Converted MatMul nodes (by their new ``*_Q4`` names) whose only consumer
-    is an ``Add`` -- the pattern ONNX Runtime fuses into a Gemm."""
-    adds = [n for n in model.graph.node if n.op_type == "Add"]
-    out: List[str] = []
-    for n in model.graph.node:
-        if n.op_type != "MatMul" or (n.name + "_Q4" if n.name else "") not in converted:
-            continue
-        users = [m for m in model.graph.node if n.output[0] in m.input]
-        if len(users) == 1 and users[0] in adds:
-            out.append(n.name or n.output[0])
-    return out
+    is an ``Add`` -- the pattern ONNX Runtime fuses into a Gemm.
+    (C++: ``quark_matmul_add_consumers``.)"""
+    return list(
+        run_pass(
+            "quark_matmul_add_consumers", model, converted=[str(c) for c in converted]
+        ).info["names"]
+    )
 
 
 def _quantizable(
@@ -881,34 +823,14 @@ def _quantizable(
     """Quark's ``check_model_quantizable``: whether a node of an op type on the
     list (not excluded) reads or writes a float tensor that is not an initializer;
     when none does, Quark quantizes nothing and returns the model as given, before
-    any pre-processing."""
-    types = set(op_types) if op_types else None
-    excluded = set(exclude)
-    inits = {t.name for t in model.graph.initializer}
-    try:
-        inferred = onnx.shape_inference.infer_shapes(model)
-    except Exception:
-        inferred = model
-    floats = {
-        vi.name
-        for vi in list(inferred.graph.value_info)
-        + list(inferred.graph.output)
-        + list(inferred.graph.input)
-        if vi.type.HasField("tensor_type")
-        and vi.type.tensor_type.elem_type
-        in (onnx.TensorProto.FLOAT, onnx.TensorProto.FLOAT16)
-    }
-    for n in model.graph.node:
-        if (
-            (types is None or n.op_type in types)
-            and n.name not in excluded
-            and (not n.output or n.output[0] not in excluded)
-        ):
-            if any(
-                x in floats and x not in inits for x in list(n.input) + list(n.output)
-            ):
-                return True
-    return False
+    any pre-processing. (C++: ``quark_quantizable``, which runs ONNX shape
+    inference the way ``onnx.shape_inference.infer_shapes`` does.)"""
+    types = sorted(set(op_types)) if op_types else None
+    return bool(
+        run_pass(
+            "quark_quantizable", model, op_types=types, exclude=list(exclude)
+        ).info["quantizable"]
+    )
 
 
 def _quantized_batch_norms(
@@ -918,55 +840,66 @@ def _quantized_batch_norms(
 ) -> "Set[str]":
     """Names of the ``BatchNormalization`` nodes whose op type is on Quark's list
     (``QuantizeAllOpTypes`` or an extra op type) and that are not excluded: its own
-    BatchNorm folding passes skip a node it is asked to quantize."""
-    if op_types is None or "BatchNormalization" not in set(op_types):
-        return set()
-    excluded = set(exclude)
-    return {
-        n.name
-        for n in model.graph.node
-        if n.op_type == "BatchNormalization"
-        and n.name not in excluded
-        and (not n.output or n.output[0] not in excluded)
-    }
+    BatchNorm folding passes skip a node it is asked to quantize.
+    (C++: ``quark_quantized_batch_norms``.)"""
+    return set(
+        run_pass(
+            "quark_quantized_batch_norms",
+            model,
+            op_types=None if op_types is None else sorted(set(op_types)),
+            exclude=list(exclude),
+        ).info["names"]
+    )
 
 
 def _register_domains(model: onnx.ModelProto) -> onnx.ModelProto:
     """Quark registers the ``com.microsoft`` and ``com.amd.quark`` operator sets on
     every model it quantizes (``set_parameters_and_domain``, in that order, on the
     float model before the quantizer runs; a domain the model has keeps its place and
-    its version, at least 1); the ``MATMUL_NBITS`` flow does not."""
-    for domain in ("com.microsoft", "com.amd.quark"):
-        for o in model.opset_import:
-            if o.domain == domain:
-                o.version = max(o.version, 1)
-                break
-        else:
-            model.opset_import.append(onnx.helper.make_opsetid(domain, 1))
+    its version, at least 1); the ``MATMUL_NBITS`` flow does not. Works in place
+    (C++: ``quark_register_domains``)."""
+    # (the pass reads the operator sets only: the weights need not cross over)
+    stub = onnx.ModelProto()
+    stub.opset_import.extend(model.opset_import)
+    out, _ = run_model_pass("quark_register_domains", stub)
+    del model.opset_import[:]
+    model.opset_import.extend(out.opset_import)
     return model
+
+
+def _pattern_type_error(p: Any) -> None:
+    """Raise :func:`_match_nodes`'s error for a pattern that is not a str."""
+    if isinstance(p, tuple):
+        raise NotImplementedError("subgraph patterns are not supported")
+    raise TypeError(f"expected a node name or pattern, got {type(p).__name__}")
+
+
+_NO_BAD_PATTERN: Any = object()
+
+
+def _split_patterns(patterns: Iterable[Any]) -> "tuple[List[str], Any]":
+    """``(the str patterns before the first non-str one, that one)``; the second
+    item is ``_NO_BAD_PATTERN`` when every pattern is a str."""
+    strs: List[str] = []
+    for p in patterns:
+        if not isinstance(p, str):
+            return strs, p
+        strs.append(p)
+    return strs, _NO_BAD_PATTERN
 
 
 def _match_nodes(model: onnx.ModelProto, patterns: List[Any]) -> List[str]:
     """Node names selected by ``patterns``: plain names, and Quark's
-    ``^...*``-style regular expressions (must contain ``.*``)."""
-    names = [n.name for n in model.graph.node]
-    out: List[str] = []
-    for p in patterns:
-        if isinstance(p, tuple):
-            raise NotImplementedError("subgraph patterns are not supported")
-        if not isinstance(p, str):
-            raise TypeError(f"expected a node name or pattern, got {type(p).__name__}")
-        if p.startswith("^"):
-            if ".*" not in p:
-                raise ValueError(
-                    f"invalid pattern {p!r}: patterns start with ^ and contain .*"
-                )
-            hit = [n for n in names if n and re.search(p, n)]
-            if not hit:
-                raise ValueError(f"pattern {p!r} matches no node")
-            out += hit
-        else:
-            out.append(p)
+    ``^...*``-style regular expressions (must contain ``.*``; C++:
+    ``quark_match_nodes``, ECMAScript syntax -- the common subset of :mod:`re`)."""
+    strs, bad = _split_patterns(patterns)
+    out: List[str] = (
+        list(run_pass("quark_match_nodes", model, patterns=strs).info["names"])
+        if strs
+        else []
+    )
+    if bad is not _NO_BAD_PATTERN:
+        _pattern_type_error(bad)
     return out
 
 
@@ -1460,29 +1393,23 @@ def _qdq_to_ms_domain(model: onnx.ModelProto) -> onnx.ModelProto:
     zero point is an int8 / uint8 / int16 / uint16 / int32 initializer, except an
     int32 ``QuantizeLinear`` and an int32 ``DequantizeLinear`` with a non-zero
     zero point (which the ``com.microsoft`` ops do not support). Works in place;
-    the ``com.microsoft`` operator set is registered by the caller."""
-    inits = {t.name: t for t in model.graph.initializer}
-    types = (
-        onnx.TensorProto.INT8,
-        onnx.TensorProto.UINT8,
-        onnx.TensorProto.INT16,
-        onnx.TensorProto.UINT16,
-        onnx.TensorProto.INT32,
-    )
-    for n in model.graph.node:
-        if n.op_type not in ("QuantizeLinear", "DequantizeLinear"):
-            continue
-        if n.domain not in ("", "ai.onnx"):
-            continue
-        zp = inits.get(n.input[2]) if len(n.input) > 2 else None
-        if zp is None or zp.data_type not in types:
-            continue
-        if zp.data_type == onnx.TensorProto.INT32:
-            if n.op_type == "QuantizeLinear":
-                continue
-            if np.count_nonzero(onnx.numpy_helper.to_array(zp)) != 0:
-                continue
-        n.domain = "com.microsoft"
+    the ``com.microsoft`` operator set is registered by the caller.
+    (C++: ``quark_qdq_to_ms_domain``.)"""
+    # (the pass reads the nodes and the zero points only: the other initializers
+    # need not cross over)
+    stub = onnx.ModelProto()
+    stub.graph.node.extend(model.graph.node)
+    zps = {
+        n.input[2]
+        for n in model.graph.node
+        if n.op_type in ("QuantizeLinear", "DequantizeLinear") and len(n.input) > 2
+    }
+    stub.graph.initializer.extend(t for t in model.graph.initializer if t.name in zps)
+    out, info = run_model_pass("quark_qdq_to_ms_domain", stub)
+    if info.get("changed"):
+        for n, m in zip(model.graph.node, out.graph.node):
+            if n.domain != m.domain:
+                n.domain = m.domain
     return model
 
 
@@ -1950,18 +1877,16 @@ class ModelQuantizer:
         with ``MX4`` constants gets plain default ``BFPQuantizeDequantize``
         nodes, whatever the weight format."""
         opts = self.config.extra_options
-        bfp: Dict[str, Any] = dict(_BFP_DEFAULTS)
-        mx: Dict[str, Any] = dict(_MX_DEFAULTS)
-        same = act.dtype == wt.dtype
-        if opts.get("BFPAttributes") is not None:
-            bfp.update(opts["BFPAttributes"])
-        elif same and act.dtype in _MX_BFP_BITS:
-            bfp.update(_BFP_PRIME_PARAMS, bit_width=_MX_BFP_BITS[act.dtype])
-        if opts.get("MXAttributes") is not None:
-            mx.update(opts["MXAttributes"])
-        elif same and act.dtype in _MX_ELEMENT:
-            mx.update(_MX_PARAMS, element_dtype=_MX_ELEMENT[act.dtype])
-        return {"BFPQuantizeDequantize": bfp, "MXQuantizeDequantize": mx}
+        kw: Dict[str, Any] = {"act_dtype": act.dtype, "wt_dtype": wt.dtype}
+        for option, key in (
+            ("BFPAttributes", "bfp_attributes_json"),
+            ("MXAttributes", "mx_attributes_json"),
+        ):
+            if opts.get(option) is not None:
+                # (as ``[key, value]`` pairs: the dict's order is kept)
+                kw[key] = json.dumps(_jsonable(list(dict(opts[option]).items())))
+        info = run_pass("quark_block_attr_overrides", **kw).info
+        return {op: {k: v for k, v in pairs} for op, pairs in info.items()}
 
     def _amp_on_fakequant_base(
         self,
@@ -2421,13 +2346,18 @@ class ModelQuantizer:
         activation inputs (those before the first constant), ``output_tensors``
         to its outputs; weight / bias overrides are not supported."""
         cfg = self.config
-        inits = {i.name for i in model.graph.initializer}
-        dtypes: Dict[str, str] = {}
-        symmetric: Dict[str, bool] = {}
-        excluded: List[str] = []
-        by_name = {n.name: n for n in model.graph.node if n.name}
 
-        def apply(node: onnx.NodeProto, layer: QLayerConfig) -> None:
+        def side(spec: Any) -> "Optional[List[Any]]":
+            return None if spec is None else [str(spec.dtype), bool(spec.symmetric)]
+
+        def sides(layer: Any) -> Dict[str, Any]:
+            return {
+                "input": side(getattr(layer, "activation", None)),
+                "output": side(getattr(layer, "output_tensors", None)),
+            }
+
+        def check(layer: QLayerConfig) -> None:
+            # (what the original raised / recorded per node a rule reaches)
             if layer.weight is not None and layer.weight.dtype not in (
                 "int8",
                 "uint8",
@@ -2438,31 +2368,49 @@ class ModelQuantizer:
                 )
             if layer.bias is not None:
                 self._approx("per-layer bias specs ignored (biases stay int32)")
-            for spec, tensors in (
-                (layer.activation, _activation_inputs(node, inits)),
-                (layer.output_tensors, list(node.output)),
-            ):
-                if spec is None:
-                    continue
-                dt = self._int_act_dtype(spec)
-                for t in tensors:
-                    dtypes[t] = dt
-                    symmetric[t] = spec.symmetric
+            for spec in (layer.activation, layer.output_tensors):
+                if spec is not None:
+                    self._int_act_dtype(spec)
 
+        # layer_type_config entries, then specific_layer_config ones (the latter
+        # win); the C++ pass ``quark_layer_overrides`` finds the nodes and tensors
+        rules: List[Dict[str, Any]] = []
+        layers: List[Any] = []
+        bad_patterns: Dict[int, Any] = {}
         for layer, op_types in cfg.layer_type_config.items():
-            if layer is None:
-                excluded += [
-                    n.name for n in model.graph.node if n.op_type in op_types and n.name
-                ]
-                continue
-            for n in model.graph.node:
-                if n.op_type in op_types:
-                    apply(n, layer)
+            types = [op_types] if isinstance(op_types, str) else list(op_types)
+            rules.append({"op_types": types, "exclude": layer is None, **sides(layer)})
+            layers.append(layer)
         for layer, names in cfg.specific_layer_config.items():
-            for name in _match_nodes(model, names):
-                if name not in by_name:
-                    raise ValueError(f"specific_layer_config: no node named {name!r}")
-                apply(by_name[name], layer)
+            strs, bad = _split_patterns(names)
+            if bad is not _NO_BAD_PATTERN:
+                bad_patterns[len(rules)] = bad
+            rules.append(
+                {
+                    "patterns": strs,
+                    "bad_pattern_after": bad is not _NO_BAD_PATTERN,
+                    **sides(layer),
+                }
+            )
+            layers.append(layer)
+        if not rules:
+            return {}, {}, []
+        info = run_pass(
+            "quark_layer_overrides", model, rules_json=json.dumps(rules)
+        ).info
+        for event in info["events"]:
+            kind = event[0]
+            if kind == "apply":
+                check(layers[event[1]])
+            elif kind == "missing":
+                raise ValueError(f"specific_layer_config: no node named {event[2]!r}")
+            elif kind == "error":
+                raise ValueError(event[1])
+            elif kind == "bad_pattern":
+                _pattern_type_error(bad_patterns[event[1]])
+        dtypes: Dict[str, str] = {t: dt for t, dt, _ in info["tensors"]}
+        symmetric: Dict[str, bool] = {t: sym for t, _, sym in info["tensors"]}
+        excluded: List[str] = list(info["excluded"])
         if dtypes and not allow_dtypes:
             self._approx("per-layer activation dtypes ignored (dynamic quantization)")
             dtypes, symmetric = {}, {}
@@ -2692,16 +2640,14 @@ class ModelQuantizer:
         opts = self.config.extra_options
         if not opts.get("NPUTransformer"):
             return None, []
-        consts = {i.name for i in model.graph.initializer}
-        if not self._keeps_constants():
-            consts |= {n.output[0] for n in model.graph.node if n.op_type == "Constant"}
-        skip = []
-        if opts.get("MatMulConstBOnly", True):
-            skip = [
-                n.name or n.output[0]
-                for n in model.graph.node
-                if n.op_type == "MatMul" and n.input[1] not in consts
-            ]
+        skip = list(
+            run_pass(
+                "quark_transformer_scope",
+                model,
+                keep_constants=self._keeps_constants(),
+                matmul_const_b_only=bool(opts.get("MatMulConstBOnly", True)),
+            ).info["skip"]
+        )
         return {"Gemm", "MatMul"}, skip
 
     def _float_preprocess(
