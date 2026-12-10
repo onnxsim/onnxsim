@@ -31,6 +31,7 @@
 #include "ported_quark_qdq.h"
 #include "ported_quark_rotation.h"
 #include "ported_quark_tools.h"
+#include "ported_reconstruct.h"
 
 namespace onnxsim {
 
@@ -3881,6 +3882,7 @@ void RegisterEntryPointPasses() {
 void RegisterBuiltinPasses() {
   RegisterEntryPointPasses();
   RegisterPortedPasses();
+  RegisterReconstructPasses();
   RegisterGgufReconstructPasses();
   RegisterFullQdqPasses();
   RegisterQuarkRotationPasses();

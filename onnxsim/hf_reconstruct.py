@@ -20,10 +20,17 @@ Complements :mod:`onnxsim.gguf_reconstruct`: same graph-building approach
 (construct the topology from declared hyperparameters, then attach the
 checkpoint's own tensors as initializers), applied to the source format
 most LLM checkpoints actually ship as -- a raw HuggingFace directory --
-rather than requiring a GGUF conversion first. Reuses that module's
-op-building helpers (``_Builder``, ``_linear``, ``_rmsnorm``,
-``_apply_rope``, ...) unchanged, so both builders produce structurally
-identical graphs for the same architecture family.
+rather than requiring a GGUF conversion first. Uses the same op-building
+scheme as that module's helpers (``_Builder``, ``_linear``, ``_rmsnorm``,
+``_apply_rope``, ...), so both builders produce structurally identical
+graphs for the same architecture family.
+
+The graph construction itself lives in C++ (``onnxsim/ported_reconstruct.cpp``,
+registered as the ``reconstruct_hf_llama_family`` pass, so the C API, Rust and
+WASM bindings reach it too): this module reads ``config.json`` and indexes the
+safetensors files, hands the pass the config plus a data-less manifest of the
+checkpoint's tensors, and then reads exactly the tensors the built graph
+declares into its initializers.
 
 Supported ``config.json`` ``"model_type"``: ``"llama"``, ``"mistral"``,
 ``"qwen2"``, ``"qwen3"``. Same "known architecture template, fail clearly
@@ -97,22 +104,14 @@ from __future__ import annotations
 import json
 import os
 import struct
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Tuple
 
 import numpy as np
 import onnx
-import onnx.helper
+import onnx.numpy_helper
 
-from onnxsim.gguf_reconstruct import (
-    _IR_VERSION,
-    _OPSET,
-    UnsupportedArchitectureError,
-    _apply_rope,
-    _Builder,
-    _linear,
-    _rmsnorm,
-    _unsqueeze,
-)
+from onnxsim.gguf_reconstruct import UnsupportedArchitectureError
+from onnxsim.passes import run_pass
 
 _SAFETENSORS_DTYPE_TO_ONNX: Dict[str, Tuple[int, np.dtype]] = {
     "F64": (onnx.TensorProto.DOUBLE, np.dtype("<f8")),
@@ -252,221 +251,69 @@ def read_hf_config(hf_dir: str) -> dict:
         return json.load(f)
 
 
+def _weights_manifest(entries: Dict[str, _SafetensorsEntry]) -> onnx.ModelProto:
+    """The checkpoint's tensors as data-less initializers (name, dims and the
+    dtype :func:`_read_tensor` decodes to) of an otherwise empty model -- the
+    ``weights`` input of the C++ reconstruct passes, which only need each
+    tensor's presence, shape and dtype to build the graph. A dtype
+    :func:`_read_tensor` cannot decode is marked ``UNDEFINED`` with the
+    safetensors dtype in ``doc_string``, so the pass raises the same error
+    if (and only if) the graph needs that tensor."""
+    model = onnx.ModelProto()
+    graph = model.graph
+    for name, entry in entries.items():
+        t = graph.initializer.add()
+        t.name = name
+        t.dims.extend(int(d) for d in entry.shape)
+        if entry.dtype == "BF16":
+            t.data_type = onnx.TensorProto.FLOAT
+        elif entry.dtype in _SAFETENSORS_DTYPE_TO_ONNX:
+            t.data_type = _SAFETENSORS_DTYPE_TO_ONNX[entry.dtype][0]
+        else:
+            t.data_type = onnx.TensorProto.UNDEFINED
+            t.doc_string = entry.dtype
+    return model
+
+
+def _run_reconstruct_pass(
+    pass_name: str,
+    config: dict,
+    entries: Dict[str, _SafetensorsEntry],
+    **options: Any,
+) -> onnx.ModelProto:
+    """Run one of the C++ reconstruct passes (onnxsim/ported_reconstruct.cpp)
+    on the manifest of `entries`, then hydrate the weights the built graph
+    declared (the pass's ``info["weights"]``) from the checkpoint -- reading
+    only those tensors' bytes, as the original pure-Python builders did."""
+    try:
+        result = run_pass(
+            pass_name, _weights_manifest(entries), config=json.dumps(config), **options
+        )
+    except RuntimeError as e:
+        # The C++ side throws onnxsim::UnsupportedArchitectureError (a
+        # std::runtime_error) for exactly the cases this family raises
+        # UnsupportedArchitectureError for.
+        raise UnsupportedArchitectureError(str(e)) from None
+    model = result.model
+    assert model is not None
+    by_name = {t.name: t for t in model.graph.initializer}
+    for name in result.info["weights"]:
+        by_name[name].CopyFrom(_read_tensor(entries[name], name))
+    return model
+
+
 def _reconstruct_llama_family_hf(
     config: dict, entries: Dict[str, _SafetensorsEntry], batch_size: int, seq_len: int
 ) -> onnx.GraphProto:
-    model_type = config["model_type"]
-
-    n_embd = int(config["hidden_size"])
-    n_layer = int(config["num_hidden_layers"])
-    n_head = int(config["num_attention_heads"])
-    n_head_kv = int(config.get("num_key_value_heads", n_head))
-    eps = float(config.get("rms_norm_eps", 1e-5))
-    freq_base = float(config.get("rope_theta", 10000.0))
-    attention_bias = bool(config.get("attention_bias", False))
-    vocab_size = int(config["vocab_size"])
-    tie_word_embeddings = bool(config.get("tie_word_embeddings", False))
-
-    for key in ("num_local_experts", "num_experts"):
-        if config.get(key):
-            raise UnsupportedArchitectureError(
-                f"config has {key}={config[key]!r} -- MoE HF checkpoints are "
-                "not supported (see this module's docstring for why)"
-            )
-
-    if n_embd % n_head != 0 and "head_dim" not in config:
-        raise UnsupportedArchitectureError(
-            f"hidden_size={n_embd} is not divisible by "
-            f"num_attention_heads={n_head}, and config has no explicit "
-            "head_dim to fall back to"
-        )
-    head_dim = int(config.get("head_dim") or (n_embd // n_head))
-    if n_head % n_head_kv != 0:
-        raise UnsupportedArchitectureError(
-            f"num_attention_heads={n_head} is not a multiple of "
-            f"num_key_value_heads={n_head_kv} (grouped-query attention "
-            "requires an integer head-repeat factor)"
-        )
-    n_rep = n_head // n_head_kv
-    use_qk_norm = model_type == "qwen3"
-
-    b = _Builder()
-
-    def declare(name: str) -> str:
-        """Declare weight `name` as an initializer and return the name to
-        actually *use* as a graph value. BF16 is already upcast to FLOAT32
-        in the initializer itself (see `_read_tensor`); any other
-        non-FLOAT32 dtype instead gets a `Cast`-to-FLOAT32 node here.
-        """
-        entry = entries.get(name)
-        if entry is None:
-            raise UnsupportedArchitectureError(
-                f"checkpoint is missing required tensor {name!r} for "
-                f"model_type={model_type!r}"
-            )
-        b.initializers.append(_read_tensor(entry, name))
-        if entry.dtype in ("F32", "BF16"):
-            return name
-        return b.op("Cast", [name], f"{name}.f32", to=onnx.TensorProto.FLOAT)
-
-    def declare_optional(name: str) -> Optional[str]:
-        return declare(name) if name in entries else None
-
-    token_embd = declare("model.embed_tokens.weight")
-
-    input_ids = "input_ids"
-    position_ids = "position_ids"
-    graph_inputs = [
-        onnx.helper.make_tensor_value_info(
-            input_ids, onnx.TensorProto.INT64, [batch_size, seq_len]
-        ),
-        onnx.helper.make_tensor_value_info(
-            position_ids, onnx.TensorProto.INT64, [batch_size, seq_len]
-        ),
-    ]
-
-    x = b.op("Gather", [token_embd, input_ids], "embed", axis=0)
-
-    # RoPE cos/sin: identical across every layer -- computed once, same as
-    # gguf_reconstruct._reconstruct_llama_family.
-    inv_freq = 1.0 / (
-        freq_base ** (np.arange(0, head_dim, 2, dtype=np.float64) / head_dim)
-    )
-    inv_freq_c = b.const(
-        inv_freq.reshape(1, 1, -1).astype(np.float32), prefix="inv_freq"
-    )
-    pos_f = b.op("Cast", [position_ids], "pos_f", to=onnx.TensorProto.FLOAT)
-    pos_unsq = _unsqueeze(b, pos_f, [-1], "pos_unsq")
-    freqs = b.op("Mul", [pos_unsq, inv_freq_c], "freqs")
-    emb = b.op("Concat", [freqs, freqs], "rope_emb", axis=-1)
-    cos = b.op("Cos", [emb], "rope_cos")
-    sin = b.op("Sin", [emb], "rope_sin")
-    cos_b = _unsqueeze(b, cos, [1], "rope_cos_b")
-    sin_b = _unsqueeze(b, sin, [1], "rope_sin_b")
-
-    causal_mask = np.triu(np.full((seq_len, seq_len), -1e9, dtype=np.float32), k=1)
-    mask_c = b.const(causal_mask, prefix="causal_mask")
-    inv_sqrt_d = b.const(
-        np.array(1.0 / np.sqrt(head_dim), dtype=np.float32), prefix="inv_sqrt_d"
-    )
-
-    def reshape(t: str, dims: List[int], prefix: str) -> str:
-        return b.op("Reshape", [t, b.shape_const(dims)], prefix)
-
-    for i in range(n_layer):
-        p = f"model.layers.{i}"
-        resid = x
-        h = _rmsnorm(
-            b, x, declare(f"{p}.input_layernorm.weight"), eps, f"{p}.attn_norm"
-        )
-
-        q = _linear(
-            b,
-            h,
-            declare(f"{p}.self_attn.q_proj.weight"),
-            declare_optional(f"{p}.self_attn.q_proj.bias") if attention_bias else None,
-            f"{p}.q_proj",
-        )
-        k = _linear(
-            b,
-            h,
-            declare(f"{p}.self_attn.k_proj.weight"),
-            declare_optional(f"{p}.self_attn.k_proj.bias") if attention_bias else None,
-            f"{p}.k_proj",
-        )
-        v = _linear(
-            b,
-            h,
-            declare(f"{p}.self_attn.v_proj.weight"),
-            declare_optional(f"{p}.self_attn.v_proj.bias") if attention_bias else None,
-            f"{p}.v_proj",
-        )
-
-        q = reshape(q, [batch_size, seq_len, n_head, head_dim], f"{p}.q_r")
-        k = reshape(k, [batch_size, seq_len, n_head_kv, head_dim], f"{p}.k_r")
-        v = reshape(v, [batch_size, seq_len, n_head_kv, head_dim], f"{p}.v_r")
-
-        if use_qk_norm:
-            # Confirmed against real transformers/models/qwen3/modeling_qwen3.py:
-            # RMSNorm is applied to each head's own head_dim slice *before*
-            # the transpose to [B, H, S, D] -- i.e. on the still-[B, S, H,
-            # D]-shaped tensor, exactly where this module docstring says.
-            q = _rmsnorm(
-                b, q, declare(f"{p}.self_attn.q_norm.weight"), eps, f"{p}.q_norm"
-            )
-            k = _rmsnorm(
-                b, k, declare(f"{p}.self_attn.k_norm.weight"), eps, f"{p}.k_norm"
-            )
-
-        q = b.op("Transpose", [q], f"{p}.q_t", perm=[0, 2, 1, 3])
-        k = b.op("Transpose", [k], f"{p}.k_t", perm=[0, 2, 1, 3])
-        v = b.op("Transpose", [v], f"{p}.v_t", perm=[0, 2, 1, 3])
-
-        q = _apply_rope(b, q, cos_b, sin_b, head_dim, f"{p}.q_rope")
-        k = _apply_rope(b, k, cos_b, sin_b, head_dim, f"{p}.k_rope")
-
-        # Grouped-query attention via broadcasting -- same design as
-        # gguf_reconstruct._reconstruct_llama_family, see its own comment.
-        q5 = reshape(q, [batch_size, n_head_kv, n_rep, seq_len, head_dim], f"{p}.q5")
-        k5 = _unsqueeze(b, k, [2], f"{p}.k5")
-        v5 = _unsqueeze(b, v, [2], f"{p}.v5")
-
-        k5t = b.op("Transpose", [k5], f"{p}.k5t", perm=[0, 1, 2, 4, 3])
-        scores = b.op("MatMul", [q5, k5t], f"{p}.scores")
-        scores = b.op("Mul", [scores, inv_sqrt_d], f"{p}.scores_scaled")
-        scores = b.op("Add", [scores, mask_c], f"{p}.scores_masked")
-        attn = b.op("Softmax", [scores], f"{p}.softmax", axis=-1)
-        out5 = b.op("MatMul", [attn, v5], f"{p}.attn_out5")
-
-        out = reshape(out5, [batch_size, n_head, seq_len, head_dim], f"{p}.out_r")
-        out = b.op("Transpose", [out], f"{p}.out_t", perm=[0, 2, 1, 3])
-        out = reshape(out, [batch_size, seq_len, n_head * head_dim], f"{p}.out_flat")
-        out = _linear(
-            b,
-            out,
-            declare(f"{p}.self_attn.o_proj.weight"),
-            declare_optional(f"{p}.self_attn.o_proj.bias") if attention_bias else None,
-            f"{p}.o_proj",
-        )
-        x = b.op("Add", [resid, out], f"{p}.attn_resid")
-
-        resid = x
-        h = _rmsnorm(
-            b, x, declare(f"{p}.post_attention_layernorm.weight"), eps, f"{p}.ffn_norm"
-        )
-        gate = _linear(
-            b, h, declare(f"{p}.mlp.gate_proj.weight"), None, f"{p}.gate_proj"
-        )
-        up = _linear(b, h, declare(f"{p}.mlp.up_proj.weight"), None, f"{p}.up_proj")
-        silu = b.op("Sigmoid", [gate], f"{p}.silu_sig")
-        silu = b.op("Mul", [gate, silu], f"{p}.silu")
-        act = b.op("Mul", [silu, up], f"{p}.act")
-        ffn_out = _linear(
-            b, act, declare(f"{p}.mlp.down_proj.weight"), None, f"{p}.down_proj"
-        )
-        x = b.op("Add", [resid, ffn_out], f"{p}.ffn_resid")
-
-    x = _rmsnorm(b, x, declare("model.norm.weight"), eps, "output_norm")
-
-    if not tie_word_embeddings and "lm_head.weight" in entries:
-        lm_head = declare("lm_head.weight")
-    else:
-        # Tied embeddings: reuse token_embd (already declared above), same
-        # fallback gguf_reconstruct._reconstruct_llama_family uses.
-        lm_head = token_embd
-    logits = _linear(b, x, lm_head, None, "lm_head")
-
-    return onnx.helper.make_graph(
-        b.nodes,
-        f"hf_{model_type}",
-        graph_inputs,
-        [
-            onnx.helper.make_tensor_value_info(
-                logits, onnx.TensorProto.FLOAT, [batch_size, seq_len, vocab_size]
-            )
-        ],
-        initializer=b.initializers,
-    )
+    """The Llama-family graph for `config`, hydrated from `entries` --
+    built by the C++ ``reconstruct_hf_llama_family`` pass."""
+    return _run_reconstruct_pass(
+        "reconstruct_hf_llama_family",
+        config,
+        entries,
+        batch_size=batch_size,
+        seq_len=seq_len,
+    ).graph
 
 
 def reconstruct_hf_graph(
@@ -499,9 +346,10 @@ def reconstruct_hf_graph(
             f"supported: {sorted(_SUPPORTED_MODEL_TYPES)}"
         )
     entries = _index_safetensors_checkpoint(hf_dir)
-    graph = _reconstruct_llama_family_hf(config, entries, batch_size, seq_len)
-    return onnx.helper.make_model(
-        graph,
-        opset_imports=[onnx.helper.make_opsetid("", _OPSET)],
-        ir_version=_IR_VERSION,
+    return _run_reconstruct_pass(
+        "reconstruct_hf_llama_family",
+        config,
+        entries,
+        batch_size=batch_size,
+        seq_len=seq_len,
     )
