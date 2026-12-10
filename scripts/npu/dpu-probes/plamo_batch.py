@@ -94,7 +94,7 @@ def translate(npu, prompts, max_new, active, shared=0, keep_logits=False):
             s = owner[j][0]
             s.out.append(int(np.argmax(lg)))
             if keep_logits:
-                s.logits.append(lg)
+                s.logits.append(np.array(lg))  # feed_rows rows can be views of the head output
             if s.out[-1] in P.STOP or len(s.out) >= max_new:
                 s.done = True
         for s in [s for s in live if s.done]:

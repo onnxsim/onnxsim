@@ -113,7 +113,35 @@ def to_opset21(proto):
     proto.ir_version = 10
 
 
-def export(checkpoint, out, cache_len, rows, int4, split=None, fold_gqa=True):
+def f16_io(proto):
+    """Every float input and output of the graph as fp16, with a Cast inside. The NPU computes in fp16 anyway, so the
+    values are the same; the host and the device move half the bytes (the KV cache above all), and the device skips
+    the fp32 conversions: a layer 1.99 -> 1.86 ms (32 rows, 1024 slots)."""
+    from onnx import helper as h
+
+    g = proto.graph
+    pre, post = [], []
+    for vi, inside in [(v, True) for v in g.input] + [(v, False) for v in g.output]:
+        t = vi.type.tensor_type
+        if t.elem_type != 1:
+            continue
+        new = vi.name + "__f32"
+        for n in g.node:
+            names = n.input if inside else n.output
+            for k, x in enumerate(names):
+                if x == vi.name:
+                    names[k] = new
+        if inside:
+            pre.append(h.make_node("Cast", [vi.name], [new], to=1))
+        else:
+            post.append(h.make_node("Cast", [new], [vi.name], to=10))
+        t.elem_type = 10
+    nodes = pre + list(g.node) + post
+    del g.node[:]
+    g.node.extend(nodes)
+
+
+def export(checkpoint, out, cache_len, rows, int4, split=None, fold_gqa=True, io16=True):
     import onnx
     import plamo3_onnx as X
     import plamo3_reference as R
@@ -138,9 +166,12 @@ def export(checkpoint, out, cache_len, rows, int4, split=None, fold_gqa=True):
             t = time.time()
             X.build_block(model, [i], path, cache_len=cache_len, rows=rows, external=True, int8=not int4, int4=bool(int4),
                           qsource=qsource, split=split)
-            if int4:  # INT4 initializers need opset 21 and IR 10
+            if int4 or io16:
                 proto = onnx.load(path, load_external_data=False)
-                to_opset21(proto)
+                if int4:  # INT4 initializers need opset 21 and IR 10
+                    to_opset21(proto)
+                if io16:
+                    f16_io(proto)
                 onnx.save(proto, path)
             print("layer %d exported in %.0f s" % (i, time.time() - t), flush=True)
         model._cache.clear()
@@ -285,14 +316,18 @@ def head_start(head, head_rows, hidden, rows):
     return t
 
 
-def head_finish(head, head_rows, rows, thread):
+def head_finish(head, head_rows, rows, thread, copy=True):
     thread.join()
     y = head.view("logits", (head_rows * (getattr(head, "med_k", 0) + 1), -1))  # draft heads' rows after
-    return [y[j].copy() for j in range(len(rows))]
+    return [y[j].copy() if copy else y[j] for j in range(len(rows))]
 
 
-def head_logits(head, head_rows, hidden, rows):
-    """The logits after each of `rows` of `hidden` [R, H], head_rows of them a head run."""
+def head_logits(head, head_rows, hidden, rows, copy=True):
+    """The logits after each of `rows` of `hidden` [R, H], head_rows of them a head run. copy=False: the rows are views
+    of the head's output buffer, valid until its next run (one head run: at most head_rows rows); a copy of each 430 KB
+    row costs more than the head's run."""
+    if not copy and len(rows) > head_rows:
+        copy = True
     H = hidden.shape[1]
     logits = []
     for at in range(0, len(rows), head_rows):
@@ -302,7 +337,7 @@ def head_logits(head, head_rows, hidden, rows):
         x[:len(group)] = hidden[group]
         head.run()
         y = head.view("logits", (head_rows * (getattr(head, "med_k", 0) + 1), -1))  # draft heads' rows after
-        logits += [y[j].copy() for j in range(len(group))]
+        logits += [y[j].copy() if copy else y[j] for j in range(len(group))]
     return logits
 
 
@@ -339,6 +374,7 @@ class Npu:
         self.v = [g.view("past_v_%d" % i, (nkv, C, hd)) for i, g in enumerate(self.layers)]
         for a in self.k + self.v:
             a[...] = 0
+        self.neg = -6e4 if self.k[0].dtype == np.float16 else -1e9  # a masked score: fp16 boundaries (--io16) end at 65504
         self.pos = 0
         self.layer_s = np.zeros(L)
 
@@ -349,7 +385,7 @@ class Npu:
         n = len(tokens)
         if not 0 < n <= R or self.pos + n > C:
             raise ValueError("%d tokens at position %d: a pass holds %d, the cache %d" % (n, self.pos, R, C))
-        mask = np.full((R, C + R), -1e9, np.float32)
+        mask = np.full((R, C + R), self.neg, np.float32)
         mask[:, :self.pos] = 0
         for r in range(R):
             mask[r, C:C + min(r, n - 1) + 1] = 0  # itself and the real rows before it
@@ -381,6 +417,7 @@ class Npu:
         return self.meta["cache_len"]
 
     def feed_rows(self, rows, logits_rows):
+        """The logits rows returned are views of the head's output: valid until the next pass."""
         C, R = self.meta["cache_len"], self.meta["rows"]
         H, nkv, hd = self.meta["H"], self.meta["nkv"], self.meta["hd"]
         n = len(rows)
@@ -392,7 +429,7 @@ class Npu:
         seq = np.array([r[0] for r in rows], np.int64)
         pos = np.array([r[1] for r in rows], np.int64)
         slot = np.array([r[3] for r in rows], np.int64)
-        mask = np.full((R, C + R), -1e9, np.float32)
+        mask = np.full((R, C + R), self.neg, np.float32)
         mine = (self.slot_seq[None] == seq[:, None]) | (self.slot_seq[None] == self.SHARED)
         mask[:n, :C][mine & (self.slot_pos[None] < pos[:, None])] = 0
         block = np.eye(R, dtype=bool)
@@ -412,6 +449,7 @@ class Npu:
         hidden[:n] = self.embed[np.asarray([r[2] for r in rows])]
         position = np.zeros(R, np.int64)
         position[:n] = pos
+        mask = mask.astype(self.k[0].dtype)  # once, not in every layer's copy
         for g in self.layers:
             g.view("position_ids", (R,))[...] = position
             g.view("attn_mask", (R, C + R))[...] = mask
@@ -426,9 +464,9 @@ class Npu:
             self.k[i][:, slot] = g.view("k_new_%d" % i, (nkv, R, hd))[:, :n]
             self.v[i][:, slot] = g.view("v_new_%d" % i, (nkv, R, hd))[:, :n]
         if overlap:
-            logits = head_finish(self.head, self.head_rows, logits_rows, thread)
+            logits = head_finish(self.head, self.head_rows, logits_rows, thread, copy=False)
         else:
-            logits = head_logits(self.head, self.head_rows, h2, logits_rows) if len(logits_rows) else []
+            logits = head_logits(self.head, self.head_rows, h2, logits_rows, copy=False) if len(logits_rows) else []
         self.slot_seq[slot] = seq
         self.slot_pos[slot] = pos
         return logits
@@ -567,6 +605,7 @@ def main():
                    "gu=2 reads gate|up once instead of 2-3 times in the profiling trace, yet runs no faster)")
     e.add_argument("--no-fold-gqa", action="store_true", help="attention with K/V broadcast to the query heads (the old "
                    "graph) instead of query heads folded into rows")
+    e.add_argument("--io32", action="store_true", help="fp32 layer inputs and outputs (the old blobs) instead of fp16")
     c = sub.add_parser("compile")
     c.add_argument("out")
     c.add_argument("--turbo", action="store_true")
@@ -588,7 +627,7 @@ def main():
     if a.cmd == "export":
         export(a.checkpoint, a.out, a.cache_len, a.rows, a.int4,
                {k: int(v) for k, v in (x.split("=") for x in a.split.split(",") if x)},
-               not a.no_fold_gqa)
+               not a.no_fold_gqa, not a.io32)
     elif a.cmd == "compile":
         compile_all(a.out, a.turbo)
     elif a.cmd == "head":

@@ -414,6 +414,10 @@ def to_ir(model, input_precision=None, output_precision=None):
             axes = consts[ins[3]] if len(ins) > 3 and ins[3] else np.arange(len(starts))
             steps = consts[ins[4]] if len(ins) > 4 and ins[4] else np.ones(len(starts), np.int64)
             emit(node, "Slice", "opset8", {}, [value(ins[0]), i64(starts), i64(ends), i64(steps), i64(axes)])
+        elif op == "TopK":
+            emit(node, "TopK", "opset3", dict(axis=a.get("axis", -1), mode="max" if a.get("largest", 1) else "min",
+                                              sort="value", index_element_type=TYPES[shapes[node.output[1]][1]][0]),
+                 [value(ins[0]), const(np.int64(consts[ins[1]].reshape(-1)[0]))], 2)
         elif op == "Split":
             axis = a.get("axis", 0)
             split = a.get("split") if "split" in a else (consts[ins[1]].tolist() if len(ins) > 1 and ins[1] else None)

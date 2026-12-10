@@ -295,6 +295,42 @@ A single run can land 20 % slow, likely the NPU's clock: compare alternating run
 - **A smaller cache.** 768 and 512 slots make a pass 7-19 % cheaper (60-63 -> 54-59 / 51-53 ms), but fewer texts
   fit at once. Over 200 sentences: 179-190 tokens/s at 1024 slots, 151-171 at 768, 114-124 at 512.
 
+## fp16 layer boundaries, and no copy of the logits
+
+Two changes, both on by default:
+
+- **fp16 inputs and outputs** (`export`; `--io32` for the old blobs). Each layer took its KV cache, mask and hidden state
+  in fp32, and the NPU converted them to the fp16 it computes in. Now the graph takes fp16, with a Cast inside, so
+  the values are the same. One layer: 1.99 -> 1.86 ms; the 24 layers of a pass: 50.5 -> 47.3 ms. `feed_rows` converts
+  the mask to fp16 once a pass, not in each layer's copy (that alone cost 3 ms).
+- **`feed_rows` returns the logits rows as views** of the head's output, valid until the next pass. Copying the 32
+  rows of 107520 floats into new arrays cost about 12 ms a pass, while the head itself runs in 5.3 ms.
+
+Over 200 sentences, 32 at a time (tokens/s, ja->en / en->ja; ms a pass):
+
+| build | before | logits not copied | + fp16 boundaries |
+|---|---|---|---|
+| int4 | 169 / 189 (67 / 62 ms) | 187 / 202 (61 / 59 ms) | 203 / 209 (56 / 57 ms) |
+| int8 head | 179 / 190 (63 / 62 ms) | | 189 / 198 (60 / 60 ms) |
+
+The translations are the same: 199-200 of 200 lines (int4) and 197 of 200 (int8 head) are identical, and chrF++ is
+within 0.06.
+
+**Tried, no gain** (one int4 layer, 32 rows, 1024 slots, fp16 boundaries, 1.87 ms):
+
+- **An int8 KV cache** (int8 inputs, Cast and a scale inside): 2.00 ms. Attention costs 0.4 ms of the layer (1.46 ms
+  without it), but that time goes to the fused attention kernel on SHAVE and grows with the slots. Reading the 2 MB
+  fp16 cache is a small part of it, and the int8-to-fp16 conversion costs more than it saves.
+- **Attention without the fused kernel** (a hand-written softmax, so the compiler doesn't use
+  ScaledDotProductAttention): 1.95 ms.
+- **No cache Concat** (attention over the cache alone, as a bound): 1.84 ms; the Concat costs only 0.03 ms.
+- **Several layers in one blob**, against single-layer blobs chained in one submit: 4 layers take 7.53 ms as four
+  blobs, 7.83 ms as two 2-layer blobs and 7.61 ms as one 4-layer blob. Before folding, fusing saved 3 %; now it
+  saves nothing.
+- **Argmax on the NPU** (TopK k=1 after the head, which `ov_ir` now converts): the head takes 57 ms instead of 5.3 ms.
+  The host's argmax over the 32 fp32 rows takes 1.25 ms.
+- **fp16 logits**: the head runs in 3.6 ms instead of 5.3, but numpy's argmax over fp16 takes 21 ms.
+
 ## What our own generator would need
 
 Linear layers here are decode-time matrix-vector products. The MLP blocks of `../dpu-probes/mlp_block.py` cover the matmul
