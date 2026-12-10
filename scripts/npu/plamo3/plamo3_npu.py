@@ -113,13 +113,14 @@ def to_opset21(proto):
     proto.ir_version = 10
 
 
-def export(checkpoint, out, cache_len, rows, int4):
+def export(checkpoint, out, cache_len, rows, int4, split=None, fold_gqa=True):
     import onnx
     import plamo3_onnx as X
     import plamo3_reference as R
     from onnx import TensorProto as T
     from onnx import helper as h
 
+    X.FOLD_GQA = fold_gqa
     os.makedirs(out, exist_ok=True)
     model = R.Plamo3Reference.from_checkpoint(checkpoint)
     qsource = None
@@ -136,7 +137,7 @@ def export(checkpoint, out, cache_len, rows, int4):
         if not os.path.exists(path):
             t = time.time()
             X.build_block(model, [i], path, cache_len=cache_len, rows=rows, external=True, int8=not int4, int4=bool(int4),
-                          qsource=qsource)
+                          qsource=qsource, split=split)
             if int4:  # INT4 initializers need opset 21 and IR 10
                 proto = onnx.load(path, load_external_data=False)
                 to_opset21(proto)
@@ -562,6 +563,10 @@ def main():
     e.add_argument("--cache-len", type=int, default=255)
     e.add_argument("--rows", type=int, default=16)
     e.add_argument("--int4", metavar="QDIR", help="per-column int4 GPTQ codes (plamo3_gptq.py) instead of int8")
+    e.add_argument("--split", default="", help="column slices per matrix, as qkv=N,o=N,gu=N,d=N (none by default: "
+                   "gu=2 reads gate|up once instead of 2-3 times in the profiling trace, yet runs no faster)")
+    e.add_argument("--no-fold-gqa", action="store_true", help="attention with K/V broadcast to the query heads (the old "
+                   "graph) instead of query heads folded into rows")
     c = sub.add_parser("compile")
     c.add_argument("out")
     c.add_argument("--turbo", action="store_true")
@@ -581,7 +586,9 @@ def main():
     hd.add_argument("--turbo", action="store_true")
     a = ap.parse_args()
     if a.cmd == "export":
-        export(a.checkpoint, a.out, a.cache_len, a.rows, a.int4)
+        export(a.checkpoint, a.out, a.cache_len, a.rows, a.int4,
+               {k: int(v) for k, v in (x.split("=") for x in a.split.split(",") if x)},
+               not a.no_fold_gqa)
     elif a.cmd == "compile":
         compile_all(a.out, a.turbo)
     elif a.cmd == "head":

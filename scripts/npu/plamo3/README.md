@@ -244,6 +244,46 @@ vary by about 5 % and chrF++ by about 0.3):
 - Teacher-forced agreement keeps rising with more int8 layers while FLORES flattens after 8: past there the
   differences are within one run's noise.
 
+## Attention with the query heads folded into rows (profiled)
+
+A layer's task trace (OpenVINO `compile_tool` with `PERF_COUNT YES`, then `infer_tool -pc` and `prof_parser`; see
+"Task timeline" in nfcxx's `tools/npu-linux-runner/models/README.md`) showed the int4 layer bound by transfers
+(DMA busy 86 % of the span, DPU 43 %). Two causes stood out:
+
+- **Attention:** K and V were broadcast to the 5 query heads of each KV head (Unsqueeze to `[nkv, 1, C + rows, hd]`
+  against `[nkv, g, rows, hd]`). The compiler copied them, about 50 MB of transfers a layer for a 2 MB cache.
+- **gate|up:** read 2-3 times (88 MB for a 26 MB int4 weight).
+
+`export` now folds each KV head's query heads into rows: `[nkv, g * rows, hd]` against `[nkv, hd, C + rows]`, with the
+mask repeated g times. The compiler then picks its fused `ScaledDotProductAttention` kernel, and the broadcast copies
+are gone. `--no-fold-gqa` builds the old graph.
+
+Splitting gate|up (`--split gu=2`) reads it once in the trace and cuts the trace span 28 %, but the wall clock does
+not move. The trace's times assume a 400 MHz clock, and its DMA share overstates the real one. Judge by wall clock
+(alternating runs):
+
+| one int4 layer, 32 rows, 1024 slots | median of 12 x 20 runs |
+|---|---|
+| as before | 2.71 ms |
+| gate|up split in 2 | 2.75 ms |
+| **query heads folded** | **1.99 ms** |
+| folded + split | 2.04 ms |
+
+FLORES-200 devtest, 200 sentences each way, 32 at a time. Before/after are the same weights; tokens/s are ja→en,
+en→ja. The translations keep their scores within 0.1 chrF++; 195-197 of 200 lines are the same text, and the rest
+differ by fp16 summation order.
+
+| build | before | folded | folded: ja→en chrF++ / BLEU | en→ja chrF++ / BLEU |
+|---|---|---|---|---|
+| all int4 | 143, 157 | 169-192, 188-189 | 57.27 / 28.62 | 34.01 / 36.21 |
+| int8 head | 143, 139 | 179, 190 | 57.88 / 29.36 | 34.20 / 36.81 |
+| int8 head + 8 layers | 122, 119 | 160, 166 | 58.15 / 30.06 | 34.61 / 37.41 |
+| all int8 | 103-108 | 122, 108 | 58.21 / 30.47 | 34.29 / 36.77 |
+
+Alternating runs of the int4 builds (ja→en, 2 rounds, with and without `--turbo`): before 74.5-79.6 ms a pass,
+folded 58.9-62.7 ms (+26 %). The int8 builds gain least: their layers are bound by weight bytes, not attention.
+A single run can land 20 % slow, likely the NPU's clock: compare alternating runs.
+
 ## What our own generator would need
 
 Linear layers here are decode-time matrix-vector products. The MLP blocks of `../dpu-probes/mlp_block.py` cover the matmul

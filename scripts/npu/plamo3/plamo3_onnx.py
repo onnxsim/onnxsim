@@ -467,6 +467,10 @@ def _mm(b, x, entry, name):
     return b.node("Concat", [b.node("MatMul", [x, e]) for e in entry], axis=-1)
 
 
+#: _layer_body_rows: fold each KV head's query heads into rows (see there)
+FOLD_GQA = False
+
+
 def _layer_body_rows(
     b,
     model,
@@ -520,17 +524,25 @@ def _layer_body_rows(
     k = rope(k)
     kall = b.node("Concat", [past_k, k], axis=1)  # [nkv, C + rows, hd]
     vall = b.node("Concat", [past_v, v], axis=1)
-    qg = b.node("Reshape", [q, shape_qg])  # [nkv, g, rows, hd]
-    kt = b.node(
-        "Transpose", [b.node("Unsqueeze", [kall, c["ax1"]])], perm=[0, 1, 3, 2]
-    )  # [nkv, 1, hd, C + rows]
-    vg = b.node("Unsqueeze", [vall, c["ax1"]])  # [nkv, 1, C + rows, hd]
-    s = b.node(
-        "Mul", [b.node("MatMul", [qg, kt]), c["scale"]]
-    )  # [nkv, g, rows, C + rows]
-    s = b.node("Add", [s, mask])
-    pr = b.node("Softmax", [s], axis=-1)
-    att = b.node("MatMul", [pr, vg])  # [nkv, g, rows, hd]
+    if FOLD_GQA:  # a KV head's g query heads as g * rows rows: batched 3-D MatMuls, no broadcast K/V copies
+        qg = b.node("Reshape", [q, b.const(f"l{i}_rqf", np.array([nkv, g * rows, hd], np.int64))])
+        kt = b.node("Transpose", [kall], perm=[0, 2, 1])  # [nkv, hd, C + rows]
+        s = b.node("Mul", [b.node("MatMul", [qg, kt]), c["scale"]])  # [nkv, g * rows, C + rows]
+        s = b.node("Add", [s, b.node("Concat", [mask] * g, axis=0)])
+        pr = b.node("Softmax", [s], axis=-1)
+        att = b.node("Reshape", [b.node("MatMul", [pr, vall]), shape_qg])  # [nkv, g, rows, hd]
+    else:
+        qg = b.node("Reshape", [q, shape_qg])  # [nkv, g, rows, hd]
+        kt = b.node(
+            "Transpose", [b.node("Unsqueeze", [kall, c["ax1"]])], perm=[0, 1, 3, 2]
+        )  # [nkv, 1, hd, C + rows]
+        vg = b.node("Unsqueeze", [vall, c["ax1"]])  # [nkv, 1, C + rows, hd]
+        s = b.node(
+            "Mul", [b.node("MatMul", [qg, kt]), c["scale"]]
+        )  # [nkv, g, rows, C + rows]
+        s = b.node("Add", [s, mask])
+        pr = b.node("Softmax", [s], axis=-1)
+        att = b.node("MatMul", [pr, vg])  # [nkv, g, rows, hd]
     att = b.node("Reshape", [b.node("Transpose", [att], perm=[2, 0, 1, 3]), shape_att])
     o = _mm(b, att, W["w_o"], "o")
     o = b.rms(o, W["g_post_mix"], c["eps"])
