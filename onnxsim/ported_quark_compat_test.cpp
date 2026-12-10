@@ -163,6 +163,18 @@ void TestMatchNodes() {
               "invalid pattern '^relu'", "match: no .*");
   CheckThrows([&] { onnxsim::MatchQuarkNodes(m, {"^zz.*"}); },
               "pattern '^zz.*' matches no node", "match: no hit");
+  // Escaped punctuation is matched literally on every standard library
+  // (llvm-mingw's libc++ rejects a raw `\.` identity escape).
+  Check(onnxsim::MatchQuarkNodes(m, {"^.*\\.1\\/.*"}) == Strings({"/blk.1/mm"}),
+        "match: escaped . and /");
+  Check(
+      onnxsim::MatchQuarkNodes(m, {"^/blk[\\.]0.*"}) == Strings({"/blk.0/mm"}),
+      "match: escape inside a class");
+  CheckThrows([&] { onnxsim::MatchQuarkNodes(m, {"^/blk\\.\\(.*"}); },
+              "matches no node", "match: escaped ( is literal");
+  Check(onnxsim::MatchQuarkNodes(m, {"^/blk\\.\\d.*"}) ==
+            Strings({"/blk.0/mm", "/blk.1/mm"}),
+        "match: class escapes pass through");
 }
 
 void TestQuantizable() {
