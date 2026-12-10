@@ -284,6 +284,17 @@ Alternating runs of the int4 builds (ja→en, 2 rounds, with and without `--turb
 folded 58.9-62.7 ms (+26 %). The int8 builds gain least: their layers are bound by weight bytes, not attention.
 A single run can land 20 % slow, likely the NPU's clock: compare alternating runs.
 
+**Tried after folding, no gain:**
+
+- **More rows a pass.** A folded int4 layer now costs about linearly in rows (1.99 ms at 32 rows, 3.66 at 64, 7.39 at
+  128 with 2048 slots; 1024 slots unless said). 64 rows would need about 2048 slots to stay filled, and 64 rows at 2048
+  slots take 4.51 ms: fewer rows per ms than today.
+- **int8 activations** (QuantizeLinear/DequantizeLinear before each MatMul, int8 weights as DequantizeLinear): the
+  compiler does multiply u8 x u8 on the DPU, but DPU busy time drops only 11 %, and quantizing the 10240-wide MLP
+  activation adds SHAVE work (FakeQuantize). One layer: 3.03 -> 2.99 ms (int8 weights), 2.00 -> 2.00 ms (int4).
+- **A smaller cache.** 768 and 512 slots make a pass 7-19 % cheaper (60-63 -> 54-59 / 51-53 ms), but fewer texts
+  fit at once. Over 200 sentences: 179-190 tokens/s at 1024 slots, 151-171 at 768, 114-124 at 512.
+
 ## What our own generator would need
 
 Linear layers here are decode-time matrix-vector products. The MLP blocks of `../dpu-probes/mlp_block.py` cover the matmul
