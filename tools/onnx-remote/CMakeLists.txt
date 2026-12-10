@@ -3,7 +3,6 @@ project(onnx_remote_transport LANGUAGES CXX)
 
 include(CTest)
 
-option(ONNX_REMOTE_AXCL "Build the AXCL-backed remote worker" OFF)
 option(ONNX_REMOTE_VIPLITE
        "Build the Allwinner VIPLite (Vivante NPU) remote worker" OFF)
 set(VIPLITE_INCLUDE_DIR "" CACHE PATH
@@ -297,15 +296,7 @@ if (BUILD_TESTING)
            COMMAND onnx-remote-viplite-convert-test)
 endif()
 
-if (ONNX_REMOTE_AXCL)
-  find_path(AXCL_INCLUDE_DIR axcl.h REQUIRED)
-  find_library(AXCL_RT_LIBRARY axcl_rt REQUIRED)
-  find_library(AXCL_SYS_LIBRARY axcl_sys REQUIRED)
-  add_executable(onnx-remote-axcl-worker remote_axcl_worker.cpp)
-  target_include_directories(onnx-remote-axcl-worker PRIVATE ${AXCL_INCLUDE_DIR})
-  target_link_libraries(onnx-remote-axcl-worker PRIVATE
-                        onnx_remote_transport ${AXCL_RT_LIBRARY} ${AXCL_SYS_LIBRARY})
-endif()
+# The AXCL and Hexagon cDSP workers moved to nfcxx (tools/onnx-remote-workers), which vendors this transport.
 
 if (ONNX_REMOTE_VIPLITE)
   if (NOT VIPLITE_INCLUDE_DIR OR NOT EXISTS "${VIPLITE_INCLUDE_DIR}/vip_lite.h" OR

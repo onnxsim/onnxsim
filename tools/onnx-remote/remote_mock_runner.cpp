@@ -69,7 +69,7 @@ static Response execute(const Request& request) {
     response.ok = true;
     response.artifact_id = "mock-runner";
     response.manifest =
-        "{\"schema_version\":1,\"protocol\":\"onnx-remote-v5\","
+        "{\"schema_version\":1,\"protocol\":\"" ONNX_REMOTE_PROTOCOL "\",\"protocol_version\":" ONNX_REMOTE_PROTOCOL_VERSION_STR ","
         "\"runner_id\":\"mock-runner\",\"ready\":true,"
         "\"graph_execution\":false,"
         "\"supported_ops\":[\"load_compiled\",\"run_compiled\"],"

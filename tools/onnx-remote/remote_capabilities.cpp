@@ -1,4 +1,5 @@
 #include "remote_capabilities.h"
+#include "remote_transport.h"
 
 #include <cctype>
 #include <cstdlib>
@@ -96,9 +97,19 @@ bool parse_capability_manifest(const std::string& manifest,
     error = "capability manifest is missing protocol or runner_id";
     return false;
   }
-  if (summary.protocol != "onnx-remote-v5") {
+  if (summary.protocol != kProtocol) {
     error = "unsupported capability manifest protocol";
     return false;
+  }
+  // protocol_version is optional (workers before it was added report only the name); when present it must match
+  const size_t pv = value_start(manifest, "protocol_version");
+  if (pv != std::string::npos) {
+    char* pv_end = nullptr;
+    const long pv_value = std::strtol(manifest.c_str() + pv, &pv_end, 10);
+    if (pv_end == manifest.c_str() + pv || pv_value != static_cast<long>(kProtocolVersion)) {
+      error = "unsupported capability manifest protocol_version";
+      return false;
+    }
   }
   // Optional for legacy reference workers; graph-capable workers must publish
   // this explicitly as true.

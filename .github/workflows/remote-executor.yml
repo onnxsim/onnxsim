@@ -59,6 +59,8 @@ jobs:
           sleep 0.2
           build/onnx-remote/onnx-remote-client --self-test
           build/onnx-remote/onnx-remote-client --capabilities 127.0.0.1 39501 | grep -q '"ready":true'
+          python3 -m pip install --quiet numpy
+          python3 tools/onnx-remote/python/worker_conformance.py 127.0.0.1 39501
           build/onnx-remote/onnx-remote-profile-fixture |
             build/onnx-remote/onnx-remote-profile-dump --input - --format chrome |
             grep -q '"name":"fixture_execute"'
@@ -89,6 +91,9 @@ jobs:
           mock_pid=$!
           wait_for_mock
           build/onnx-remote/onnx-remote-attach-test 127.0.0.1 39510 --run-only
+          printf 'conformance-artifact' >"${RUNNER_TEMP}/conformance.bin"
+          python3 tools/onnx-remote/python/worker_conformance.py 127.0.0.1 39510 \
+            --artifact "${RUNNER_TEMP}/conformance.bin" --input 1:16 --input 7:4
       - name: Compiler service cache smoke test
         run: |
           python3 -c "from pathlib import Path; Path('${RUNNER_TEMP}/model.onnx').write_bytes(b'smoke-model')"
