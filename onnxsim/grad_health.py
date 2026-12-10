@@ -19,20 +19,21 @@ reported through ``fp_error``'s ``unsupported`` list and make their gradients im
 """
 
 import dataclasses
-from typing import TYPE_CHECKING, Dict, List, Optional, Sequence, Tuple, Union
+import json
+from typing import TYPE_CHECKING, Dict, List, Optional, Sequence, Union
 
-import numpy as np
 import onnx
 import onnx.inliner
 
-from onnxsim import fp_error as _fp_error
-from onnxsim import interval as _interval
+from onnxsim import ranges as _ranges
+from onnxsim.passes import run_pass
 
 if TYPE_CHECKING:
     from onnxsim import qat_graph
 
-_NORMAL_MIN = {"fp32": 2.0**-126, "fp16": 2.0**-14, "bf16": 2.0**-126}
-_SUBNORMAL_MIN = {"fp32": 2.0**-149, "fp16": 2.0**-24, "bf16": 2.0**-133}
+# The analysis itself is the C++ ``grad_health_check`` pass of :func:`onnxsim.run_pass`
+# (onnxsim/ported_numeric_analysis.cpp): interval magnitudes, the fp_error roundoff bound with
+# zonotope range hints, and the classification below.
 VANISHING_KINDS = frozenset({"dead", "flushed", "subnormal"})
 # Same pairing qat_graph.make_step_graph uses, so the checked graph is the one that would run.
 _OPSET = 17
@@ -83,57 +84,43 @@ def check_gradient_health(
     :param rel_tol: a gradient is imprecise when its roundoff bound is at least this fraction of
         its magnitude bound.
     """
-    if precision not in _NORMAL_MIN:
-        raise ValueError(f"unknown precision {precision!r}")
-    res = _interval.propagate(model, input_ranges)
-    rounding = _fp_error.roundoff_bound(
-        model, input_ranges, precision=precision, input_exact=False
-    )
-    names = list(grads) if grads else [o.name for o in model.graph.output]
-    normal_min, subnormal_min = _NORMAL_MIN[precision], _SUBNORMAL_MIN[precision]
-    findings: List[GradFinding] = []
-    unanalysed: List[str] = []
-    for g in names:
-        if g not in res.intervals or g not in rounding.errors:
-            unanalysed.append(g)
-            continue
-        mag = _magnitude(res.intervals[g])
-        err = rounding.bound(g)
-        if mag == 0.0:
-            findings.append(
-                GradFinding(g, "dead", 0.0, err, "gradient is zero over the box")
-            )
-        elif mag <= subnormal_min / 2:
-            findings.append(
-                GradFinding(
-                    g,
-                    "flushed",
-                    mag,
-                    err,
-                    f"|g| <= {mag:.3g} rounds to zero in {precision}",
-                )
-            )
-        elif mag < normal_min:
-            findings.append(
-                GradFinding(
-                    g,
-                    "subnormal",
-                    mag,
-                    err,
-                    f"|g| <= {mag:.3g} is subnormal in {precision}",
-                )
-            )
-        if mag > 0.0 and (not np.isfinite(err) or err >= rel_tol * mag):
-            findings.append(
-                GradFinding(
-                    g,
-                    "imprecise",
-                    mag,
-                    err,
-                    f"roundoff {err:.3g} against magnitude {mag:.3g} in {precision}",
-                )
-            )
-    return GradHealthReport(precision, findings, unanalysed)
+    model = _with_ranges(model, input_ranges)
+    info = run_pass(
+        "grad_health_check",
+        model,
+        grads=[str(g) for g in grads] if grads else [],
+        precision=str(precision),
+        rel_tol=float(rel_tol),
+    ).info
+    findings = [
+        GradFinding(
+            f["tensor"],
+            f["kind"],
+            float(f["magnitude"]),
+            float(f["error"]),
+            f["detail"],
+        )
+        for f in info["findings"]
+    ]
+    return GradHealthReport(info["precision"], findings, list(info["unanalysed"]))
+
+
+def _with_ranges(
+    model: onnx.ModelProto, input_ranges: Optional[dict]
+) -> onnx.ModelProto:
+    """``model`` with ``input_ranges`` appended as range annotations (the last annotation of
+    a name wins, so explicit ranges override the model's own)."""
+    if not input_ranges:
+        return model
+    m = onnx.ModelProto()
+    m.CopyFrom(model)
+    for k, (lo, hi) in input_ranges.items():
+        entry = m.metadata_props.add()
+        entry.key = _ranges.KEY_PREFIX + k
+        entry.value = json.dumps(
+            {"min": _ranges._json_bound(lo), "max": _ranges._json_bound(hi)}
+        )
+    return m
 
 
 def check_backward_health(
@@ -205,10 +192,3 @@ def _builder_model(
     if b.functions:
         model = onnx.inliner.inline_local_functions(model)
     return model
-
-
-def _magnitude(iv: Tuple[np.ndarray, np.ndarray]) -> float:
-    lo, hi = iv
-    if np.size(lo) == 0:
-        return 0.0
-    return float(np.max(np.maximum(np.abs(lo), np.abs(hi))))

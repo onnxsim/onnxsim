@@ -47,16 +47,25 @@ one) expects it:
   two modes, just how the original distinguishes its ablation baseline
   from its main encoding.
 
+The encoder itself (shape inference included) lives in C++
+(``onnxsim/ported_graph_misc.cpp``, registered as the ``onnxnet_chain_slim``
+pass so every binding reaches it); :func:`chain_slim`/:func:`chain_slim_base`
+delegate to it. :func:`_attribute_to_str`/:func:`_format_attrs` stay here as
+the readable reference for the attribute rendering it reproduces. As
+upstream, a symbolic (``dim_param``) dimension reads as ``"0"`` in a shape
+string. One deliberate deviation: where upstream indexes a branch point's
+output shape unguarded, a tensor shape inference could not resolve renders as
+an empty shape here rather than raising.
+
 See ``tests/test_onnxnet_encoder.py`` for golden-string tests against the
 same simplified MLP fixture ``test_onnxnet_integration.py`` builds.
 """
 
 from __future__ import annotations
 
-from typing import Dict, List
-
 import onnx
-from onnx import shape_inference
+
+from onnxsim.passes import run_pass
 
 
 def _attribute_to_str(attr: onnx.AttributeProto) -> str:
@@ -108,25 +117,6 @@ def _format_attrs(node: onnx.NodeProto) -> str:
     )
 
 
-def _output_shapes(model: onnx.ModelProto) -> Dict[str, str]:
-    """``{tensor name: "x"-joined shape}`` for every intermediate value and
-    graph output ``model`` has static shape info for (needs
-    ``shape_inference.infer_shapes`` to have populated ``graph.value_info``
-    first -- see :func:`chain_slim`/:func:`chain_slim_base`, which both call
-    it before this). A symbolic (``dim_param``) dimension reads as ``"0"``
-    here, same as upstream: neither this port nor the original special-cases
-    a dynamic shape in this particular string.
-    """
-    shapes: Dict[str, str] = {}
-    for value_info in model.graph.value_info:
-        dims = [d.dim_value for d in value_info.type.tensor_type.shape.dim]
-        shapes[value_info.name] = "x".join(str(d) for d in dims)
-    for output in model.graph.output:
-        dims = [d.dim_value for d in output.type.tensor_type.shape.dim]
-        shapes[output.name] = "x".join(str(d) for d in dims)
-    return shapes
-
-
 def chain_slim(model: onnx.ModelProto) -> str:
     """ONNX-Net's primary text encoding -- the one the paper's own predictor
     is trained on. A faithful port of
@@ -144,106 +134,7 @@ def chain_slim(model: onnx.ModelProto) -> str:
     ends the current chain and is printed with its own inputs named
     explicitly instead.
     """
-    model = shape_inference.infer_shapes(model)
-    shapes = _output_shapes(model)
-    graph_inputs = {i.name for i in model.graph.input}
-    params = {i.name for i in model.graph.initializer}
-
-    name_map: Dict[str, str] = {}
-    for input_ in model.graph.input:
-        dims = [d.dim_value for d in input_.type.tensor_type.shape.dim]
-        name_map[input_.name] = "x".join(str(d) for d in dims)
-    for init in model.graph.initializer:
-        name_map[init.name] = f"Param{list(init.dims)!s}".replace(" ", "")
-    for out in model.graph.output:
-        name_map[out.name] = "Out"
-
-    value_index = 1
-    text = ""
-    open_output: str | None = None
-    for node in model.graph.node:
-        node_inputs: List[str] = [
-            i for i in node.input if i not in graph_inputs and i not in params
-        ]
-        other_inputs = [
-            name_map[i] for i in node.input if i in graph_inputs or i in params
-        ]
-        attrs = _format_attrs(node)
-        op_type = node.op_type
-
-        if len(node_inputs) == 1 and len(node.output) == 1:
-            if open_output is None:
-                # Starts a fresh chain from nothing open yet: name the one
-                # real input if we have a name for it.
-                text += f"{op_type}("
-                if other_inputs:
-                    head = name_map.get(node_inputs[0], "prev")
-                    text += f"{head}, {', '.join(other_inputs)})"
-                else:
-                    text += (
-                        f"{name_map[node_inputs[0]]})"
-                        if node_inputs[0] in name_map
-                        else "prev)"
-                    )
-            elif open_output in node_inputs:
-                # Continues the open chain.
-                text += f"{op_type}("
-                text += f"prev, {', '.join(other_inputs)})" if other_inputs else "prev)"
-            else:
-                # A single-input/output node, but not a continuation of the
-                # currently open chain (its one input comes from somewhere
-                # else entirely) -- close the open chain first, then start a
-                # new one. Deliberately asymmetric with the "nothing open
-                # yet" case above when there are no other_inputs: upstream's
-                # own fresh-chain-after-a-close case omits the input name
-                # entirely rather than falling back to "prev" the way the
-                # very first chain of the graph does -- reproduced here
-                # rather than smoothed over, since the two are byte-different
-                # in the original.
-                name_map[open_output] = f"Value{value_index}"
-                value_index += 1
-                text += (
-                    f"{name_map[open_output]}:{shapes[open_output]}\n"
-                    if open_output in shapes
-                    else f"{name_map[open_output]}\n"
-                )
-                text += f"{op_type}("
-                if other_inputs:
-                    head = name_map.get(node_inputs[0], "prev")
-                    text += f"{head}, {', '.join(other_inputs)})"
-                else:
-                    text += ")"
-            text += f"({attrs}) --> " if attrs else " --> "
-            open_output = node.output[0]
-        else:
-            # A branch point: more than one node-produced input (e.g. a
-            # residual Add) or more than one output. Close whatever chain
-            # was open, then print this node with every input named
-            # explicitly rather than folding it into a chain. Upstream
-            # indexes `shapes[...]` unguarded at both spots below, assuming
-            # shape inference always reached these tensors; this port uses
-            # `.get(..., "")` instead so a tensor shape inference could not
-            # resolve renders as an empty shape rather than raising.
-            if open_output is not None:
-                name_map[open_output] = f"Value{value_index}"
-                value_index += 1
-                text += f"{name_map[open_output]}:{shapes.get(open_output, '')}\n"
-
-            text += f"{op_type}("
-            text += ", ".join(name_map.get(i, "prev") for i in node.input)
-            text += f")({attrs}) --> " if attrs else ") --> "
-
-            for out in node.output:
-                if out not in name_map:
-                    name_map[out] = f"Value{value_index}"
-                    value_index += 1
-            text += ", ".join(name_map[o] for o in node.output)
-            text += f":{shapes.get(node.output[0], '')}\n"
-            open_output = None
-
-    if open_output is not None:
-        text += name_map[open_output]
-    return text
+    return _encode(model, "chain_slim")
 
 
 def chain_slim_base(model: onnx.ModelProto) -> str:
@@ -255,46 +146,8 @@ def chain_slim_base(model: onnx.ModelProto) -> str:
     is named the literal ``"Value"`` here (no index), unlike
     :func:`chain_slim`'s numbered ``Value1``, ``Value2``, ....
     """
-    model = shape_inference.infer_shapes(model)
-    graph_inputs = {i.name for i in model.graph.input}
-    params = {i.name for i in model.graph.initializer}
+    return _encode(model, "chain_slim_base")
 
-    # Upstream also seeds name_map with an input-shape string per graph
-    # input and a "Param[...]" string per initializer here, same as
-    # chain_slim -- but this mode's bare "op_type --> op_type" text never
-    # looks a node's *input* up in name_map (only a branch point's own
-    # *outputs*, and the closing tensor at the very end), so those entries
-    # are dead weight in the original and are not reproduced here.
-    name_map: Dict[str, str] = {}
-    for out in model.graph.output:
-        name_map[out.name] = "Out"
 
-    text = ""
-    open_output: str | None = None
-    for node in model.graph.node:
-        node_inputs = [
-            i for i in node.input if i not in graph_inputs and i not in params
-        ]
-        op_type = node.op_type
-
-        if len(node_inputs) == 1 and len(node.output) == 1:
-            if open_output is not None and open_output not in node_inputs:
-                name_map[open_output] = "Value"
-                text += f"{name_map[open_output]}\n"
-            text += f"{op_type} --> "
-            open_output = node.output[0]
-        else:
-            if open_output is not None:
-                name_map[open_output] = "Value"
-                text += f"{name_map[open_output]}\n"
-
-            text += f"{op_type} --> "
-            for out in node.output:
-                if out not in name_map:
-                    name_map[out] = "Value"
-            text += ", ".join(name_map[o] for o in node.output) + "\n"
-            open_output = None
-
-    if open_output is not None:
-        text += name_map[open_output]
-    return text
+def _encode(model: onnx.ModelProto, mode: str) -> str:
+    return str(run_pass("onnxnet_chain_slim", model, mode=mode).info["text"])

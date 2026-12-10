@@ -20,11 +20,8 @@
 // module now delegates here; tests/test_ported_qdq_graph.py covers the
 // registry passes.
 //
-// onnxsim/local_function_fusion.py (outline_residual_add_norm) is NOT ported:
-// its gate is the Python-only per-kernel traffic model
-// (model_info.kernel_traffic_breakdown, with sympy-symbolic sizes and an
-// optional third-party symbolic shape inference), which has no C++
-// counterpart.
+// onnxsim/local_function_fusion.py (outline_residual_add_norm) is ported
+// separately, in ported_fusion.{h,cpp}.
 
 #pragma once
 

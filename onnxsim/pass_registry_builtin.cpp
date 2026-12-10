@@ -22,12 +22,16 @@
 #include "ported_calib_correction.h"
 #include "ported_fp_error.h"
 #include "ported_full_qdq.h"
+#include "ported_fusion.h"
 #include "ported_gguf_reconstruct.h"
 #include "ported_graph_grad.h"
+#include "ported_graph_misc.h"
 #include "ported_interval.h"
+#include "ported_numeric_analysis.h"
 #include "ported_partition.h"
 #include "ported_passes.h"
 #include "ported_qdq_graph.h"
+#include "ported_quark_calib.h"
 #include "ported_quark_compat.h"
 #include "ported_quark_equalization.h"
 #include "ported_quark_fusions.h"
@@ -36,6 +40,8 @@
 #include "ported_quark_qdq.h"
 #include "ported_quark_rotation.h"
 #include "ported_quark_tools.h"
+#include "ported_qwen_drive_perception.h"
+#include "ported_qwen_drive_planning.h"
 #include "ported_range_opt.h"
 #include "ported_reconstruct.h"
 #include "ported_shape_cost.h"
@@ -3890,6 +3896,12 @@ void RegisterEntryPointPasses() {
 void RegisterBuiltinPasses() {
   RegisterEntryPointPasses();
   RegisterPortedPasses();
+  RegisterQuarkCalibPasses();
+  RegisterNumericAnalysisPasses();
+  RegisterQwenDrivePerceptionPasses();
+  RegisterFusionPasses();
+  RegisterGraphMiscPasses();
+  RegisterQwenDrivePlanningPasses();
   RegisterZonotopePasses();
   RegisterRangeOptPasses();
   RegisterShapeCostPasses();

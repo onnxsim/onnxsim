@@ -20,14 +20,24 @@ two lookalike reimplementations that can drift apart.
 Everything here is computed on the host because the exporters' target ops carry
 static shapes: the gather indices and the corner weights are compile-time
 constants of the emitted graph, not runtime tensors.
+
+The arithmetic itself lives in C++ (``onnxsim/ported_graph_misc.cpp``,
+registered as the ``grid_sample_plan`` pass so every binding reaches it): the
+pass plans a model's ``GridSample`` node, and :func:`grid_sample_plan` wraps
+its arguments in a one-node model for it. The float32 arithmetic is numpy's,
+bit for bit.
 """
 
 from __future__ import annotations
 
-import itertools
 from typing import List, NamedTuple, Sequence
 
 import numpy as np
+import onnx
+import onnx.helper
+import onnx.numpy_helper
+
+from onnxsim.passes import run_pass
 
 __all__ = ["grid_sample_plan", "GridSampleTap"]
 
@@ -50,54 +60,6 @@ class GridSampleTap(NamedTuple):
     valid: np.ndarray
 
 
-def _source_coordinates(
-    grid: np.ndarray, dims: Sequence[int], xd: int, align_corners: bool
-) -> List[np.ndarray]:
-    """Normalized ``[-1, 1]`` grid coordinates as source-space floats.
-
-    The grid's last axis is ``(x, y[, z])``, i.e. reversed with respect to the
-    tensor layout, so spatial axis ``j`` reads coordinate ``xd - 1 - j``. Output
-    axis order is ``(N, *out)`` per spatial axis.
-    """
-    scoord = []
-    for j in range(xd):
-        c = grid[..., xd - 1 - j]
-        dim = dims[j]
-        if align_corners:
-            scoord.append((c + 1) / 2 * (dim - 1))
-        else:
-            scoord.append(((c + 1) * dim - 1) / 2)
-    return scoord
-
-
-def _build_tap(
-    corners_flat: Sequence[np.ndarray],
-    dims: Sequence[int],
-    xd: int,
-    n: int,
-    flat: int,
-    padding_mode: str,
-    gather_weight: np.ndarray,
-    valid: np.ndarray,
-) -> GridSampleTap:
-    """Build one tap's gather indices, weight and mask.
-
-    ``corners_flat`` are the integer corner coordinates already flattened to the
-    ``(N, flat)`` row layout every emitted constant uses.
-    """
-    idx = np.zeros((n, flat, xd + 1), dtype=np.int32)
-    idx[..., 0] = np.broadcast_to(np.arange(n, dtype=np.int32).reshape(n, 1), (n, flat))
-    if padding_mode == "zeros":
-        # Validity is decided by the *raw* coordinate; the gather below reads a
-        # clamped one, so an out-of-range corner contributes a real (clamped)
-        # value that the exporter multiplies by this zero mask.
-        for ix, dim in zip(corners_flat, dims):
-            valid = valid & (ix >= 0) & (ix < dim)
-    for j, dim in enumerate(dims):
-        idx[..., j + 1] = np.clip(corners_flat[j], 0, dim - 1).astype(np.int32)
-    return GridSampleTap(idx, gather_weight, valid)
-
-
 def grid_sample_plan(
     x_shape: Sequence[int],
     grid_shape: Sequence[int],
@@ -118,55 +80,42 @@ def grid_sample_plan(
     """
     x_shape = [int(d) for d in x_shape]
     grid_shape = [int(d) for d in grid_shape]
-    xd = len(x_shape) - 2
-    if xd not in (2, 3):
-        raise ValueError(f"GridSample supports 2-D/3-D only, got rank {len(x_shape)}")
-    if grid_shape[-1] != xd or len(grid_shape) != xd + 2:
-        raise ValueError(
-            f"GridSample grid shape {grid_shape} does not match "
-            f"{xd}-D input of shape {x_shape}"
-        )
-    if padding_mode not in ("zeros", "border"):
-        raise ValueError(f"unsupported GridSample padding_mode {padding_mode!r}")
-    if mode not in ("bilinear", "linear", "nearest"):
-        raise ValueError(f"unsupported GridSample mode {mode!r}")
-
-    n = x_shape[0]
-    dims = x_shape[2:]
-    out_shape = grid_shape[1:-1]
-    flat = int(np.prod(out_shape)) if out_shape else 1
-    grid = np.asarray(grid, dtype=np.float32).reshape([n] + out_shape + [xd])
-    scoord = _source_coordinates(grid, dims, xd, align_corners)
-
-    bilinear = mode in ("bilinear", "linear")
-    # Only a bilinear tap weighs its corner, so `frac` stays empty for nearest.
-    frac: List[np.ndarray] = []
-    if bilinear:
-        base = [np.floor(c) for c in scoord]
-        frac = [c - b for c, b in zip(scoord, base)]
-        combos = list(itertools.product([0, 1], repeat=xd))
+    grid = np.asarray(grid, dtype=np.float32)
+    if grid.size == int(np.prod(grid_shape)):
+        grid = grid.reshape(grid_shape)
     else:
-        # nearest: a single tap at the rounded coordinate (ties-to-even, per ONNX).
-        base = [np.rint(c) for c in scoord]
-        combos = [()]
-
-    plan: List[GridSampleTap] = []
-    for combo in combos:
-        # `combo` is empty for nearest, where `base` already holds the single
-        # (rounded) corner and there is nothing to add to it.
-        corners = base if not combo else [b + c for b, c in zip(base, combo)]
-        corners_flat = [c.reshape(n, flat) for c in corners]
-        # A single tap (nearest) carries no bilinear weighting; a corner of a
-        # bilinear tap weighs the product of, per axis, `frac` (upper corner) or
-        # `1 - frac` (lower corner).
-        weight = np.ones((n, flat), dtype=np.float32)
-        if bilinear:
-            for j in range(xd):
-                weight = weight * (frac[j] if combo[j] else 1 - frac[j]).reshape(
-                    n, flat
-                )
-        valid = np.ones((n, flat), dtype=bool)
-        plan.append(
-            _build_tap(corners_flat, dims, xd, n, flat, padding_mode, weight, valid)
+        # The pass rejects it: the grid's own shape is not grid_shape.
+        grid = grid.reshape(-1)
+    # The one-node model the `grid_sample_plan` pass plans.
+    graph = onnx.helper.make_graph(
+        [
+            onnx.helper.make_node(
+                "GridSample",
+                ["x", "grid"],
+                ["y"],
+                mode=mode,
+                padding_mode=padding_mode,
+                align_corners=int(bool(align_corners)),
+            )
+        ],
+        "grid_sample_plan",
+        [onnx.helper.make_tensor_value_info("x", onnx.TensorProto.FLOAT, x_shape)],
+        [onnx.helper.make_tensor_value_info("y", onnx.TensorProto.FLOAT, None)],
+        [onnx.numpy_helper.from_array(grid, "grid")],
+    )
+    model = onnx.helper.make_model(
+        graph, opset_imports=[onnx.helper.make_opsetid("", 16)]
+    )
+    result = run_pass("grid_sample_plan", model)
+    assert result.model is not None
+    tensors = {
+        t.name: onnx.numpy_helper.to_array(t) for t in result.model.graph.initializer
+    }
+    return [
+        GridSampleTap(
+            tensors[f"tap{i}_indices"],
+            tensors[f"tap{i}_gather_weight"],
+            tensors[f"tap{i}_valid"],
         )
-    return plan
+        for i in range(int(result.info["num_taps"]))
+    ]

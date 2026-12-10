@@ -27,73 +27,91 @@ CLI: ``python -m onnxsim.ranges model.onnx --show`` or
 
 import argparse
 import json
-from typing import Dict, List, Optional, Tuple
+import math
+from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 import onnx
+from onnx import numpy_helper
+
+from .passes import run_pass
 
 KEY_PREFIX = "onnxsim.range."
 
 Bound = Optional[object]  # number, array-like, or None for unbounded
 Range = Tuple[np.ndarray, np.ndarray]
 
+# The annotation logic (decoding, validation, the JSON payload) is the C++ ``ranges_*`` passes
+# of :func:`onnxsim.run_pass` (onnxsim/ported_numeric_analysis.cpp). Only the model's
+# ``metadata_props`` cross the boundary: a carrier model holding nothing else.
 
-def _encode(b: Bound):
-    if b is None:
-        return None
+
+def _json_number(v: float) -> Any:
+    """A float for JSON; non-finite values as the strings the C++ side parses back."""
+    v = float(v)
+    if math.isfinite(v):
+        return v
+    return "nan" if math.isnan(v) else ("inf" if v > 0 else "-inf")
+
+
+def _json_bound(b: Any) -> Any:
+    """``np.asarray(b, float64)`` as (nested) JSON lists, non-finite values as strings."""
     a = np.asarray(b, dtype=np.float64)
-    if not np.all(np.isfinite(a)):
-        raise ValueError("use None for an unbounded side, not inf/nan")
-    return a.item() if a.ndim == 0 else a.tolist()
+    if a.ndim == 0:
+        return _json_number(a.item())
+    return [_json_bound(x) for x in a]
 
 
-def _decode(v, default: float) -> np.ndarray:
-    if v is None:
-        return np.asarray(default, dtype=np.float64)
-    return np.asarray(v, dtype=np.float64)
+def _carrier(model: onnx.ModelProto) -> onnx.ModelProto:
+    m = onnx.ModelProto()
+    m.metadata_props.extend(model.metadata_props)
+    return m
+
+
+def _has_ranges(model: onnx.ModelProto) -> bool:
+    return any(p.key.startswith(KEY_PREFIX) for p in model.metadata_props)
+
+
+def _replace_metadata(model: onnx.ModelProto, res: Any) -> None:
+    assert res.model is not None
+    del model.metadata_props[:]
+    model.metadata_props.extend(res.model.metadata_props)
 
 
 def set_range(model: onnx.ModelProto, name: str, lo: Bound, hi: Bound) -> None:
     """Annotate tensor ``name`` with ``[lo, hi]`` (``None`` = unbounded), in place."""
-    if lo is not None and hi is not None and np.any(np.asarray(lo) > np.asarray(hi)):
-        raise ValueError(f"empty range for {name!r}: min > max")
-    payload = json.dumps({"min": _encode(lo), "max": _encode(hi)})
-    clear_range(model, name)
-    entry = model.metadata_props.add()
-    entry.key, entry.value = KEY_PREFIX + name, payload
+    res = run_pass(
+        "ranges_set",
+        _carrier(model),
+        tensor=name,
+        min="null" if lo is None else json.dumps(_json_bound(lo)),
+        max="null" if hi is None else json.dumps(_json_bound(hi)),
+    )
+    _replace_metadata(model, res)
 
 
 def clear_range(model: onnx.ModelProto, name: Optional[str] = None) -> None:
     """Remove the annotation for ``name``, or every range annotation when ``None``."""
-    keep = [
-        (p.key, p.value)
-        for p in model.metadata_props
-        if not p.key.startswith(KEY_PREFIX)
-        or (name is not None and p.key != KEY_PREFIX + name)
-    ]
-    del model.metadata_props[:]
-    for k, v in keep:
-        entry = model.metadata_props.add()
-        entry.key, entry.value = k, v
+    if not _has_ranges(model):
+        return
+    options: Dict[str, Any] = {} if name is None else {"tensor": name}
+    _replace_metadata(model, run_pass("ranges_clear", _carrier(model), **options))
 
 
 def get_ranges(model: onnx.ModelProto) -> Dict[str, Range]:
     """All annotated ranges as ``{name: (lo, hi)}`` float64 arrays; unbounded sides are +-inf."""
-    out: Dict[str, Range] = {}
-    for p in model.metadata_props:
-        if not p.key.startswith(KEY_PREFIX):
-            continue
-        try:
-            d = json.loads(p.value)
-            out[p.key[len(KEY_PREFIX) :]] = (
-                _decode(d.get("min"), -np.inf),
-                _decode(d.get("max"), np.inf),
-            )
-        except (ValueError, TypeError, AttributeError) as e:
-            raise ValueError(
-                f"malformed range annotation {p.key!r}: {p.value!r}"
-            ) from e
-    return out
+    if not _has_ranges(model):
+        return {}
+    res = run_pass("ranges_get", _carrier(model))
+    assert res.model is not None
+    packed = {t.name: t for t in res.model.graph.initializer}
+    return {
+        name: (
+            numpy_helper.to_array(packed["lo:" + name]),
+            numpy_helper.to_array(packed["hi:" + name]),
+        )
+        for name in res.info["names"]
+    }
 
 
 def sample(
@@ -120,23 +138,31 @@ def check_outputs(
     atol: float = 1e-6,
 ) -> List[str]:
     """Describe every annotated tensor in ``outputs`` that leaves its range."""
-    problems = []
-    for name, value in outputs.items():
-        if name not in ranges or not np.issubdtype(
-            np.asarray(value).dtype, np.floating
-        ):
-            continue
+    checked = {
+        name: np.asarray(value, dtype=np.float64)
+        for name, value in outputs.items()
+        if name in ranges and np.issubdtype(np.asarray(value).dtype, np.floating)
+    }
+    if not checked:
+        return []
+    annotated = onnx.ModelProto()
+    for name in checked:
         lo, hi = ranges[name]
-        v = np.asarray(value, dtype=np.float64)
-        slack = atol + rtol * np.abs(v)
-        below = v < np.broadcast_to(lo, v.shape) - slack
-        above = v > np.broadcast_to(hi, v.shape) + slack
-        if below.any() or above.any():
-            problems.append(
-                f"{name}: observed [{np.nanmin(v):.6g}, {np.nanmax(v):.6g}] leaves the "
-                f"annotated range ({int(below.sum() + above.sum())} of {v.size} elements)"
-            )
-    return problems
+        entry = annotated.metadata_props.add()
+        entry.key = KEY_PREFIX + name
+        entry.value = json.dumps({"min": _json_bound(lo), "max": _json_bound(hi)})
+    values = onnx.ModelProto()
+    values.graph.initializer.extend(
+        numpy_helper.from_array(v, name) for name, v in checked.items()
+    )
+    res = run_pass(
+        "ranges_check_outputs",
+        annotated,
+        values,
+        rtol=float(rtol),
+        atol=float(atol),
+    )
+    return list(res.info["problems"])
 
 
 def _parse_set(spec: str):
