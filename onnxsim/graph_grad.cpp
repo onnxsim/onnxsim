@@ -135,12 +135,12 @@ Shape BroadcastShapes(const Shape& a, const Shape& b) {
 // _Backward: build-time state shared by the rules
 // ---------------------------------------------------------------------------
 
-class Backward {
+class Backward : public BackwardContext {
  public:
   Backward(GraphBuilder& b, const std::map<std::string, Shape>& shapes)
       : b_(b), shapes_(shapes) {}
 
-  GraphBuilder& b() { return b_; }
+  GraphBuilder& b() override { return b_; }
 
   // The "value" tensor of every Constant node of the forward graph, by output
   // name. The first Constant of a name wins, as the first initializer does.
@@ -161,7 +161,17 @@ class Backward {
     return constants_;
   }
 
-  const Shape& ShapeOf(const std::string& name) const {
+  // An initializer of the builder, else a Constant node's value -- the same
+  // lookup FindConstantTensor below does, for the extra rules.
+  const onnx::TensorProto* Constant(const std::string& name) override {
+    for (const onnx::TensorProto& tensor : b_.initializer()) {
+      if (tensor.name() == name) return &tensor;
+    }
+    const auto it = constants_.find(name);
+    return it == constants_.end() ? nullptr : it->second;
+  }
+
+  const Shape& ShapeOf(const std::string& name) const override {
     const auto it = shapes_.find(name);
     if (it == shapes_.end()) {
       throw std::invalid_argument(
@@ -174,7 +184,7 @@ class Backward {
   // Sums `grad` back down to `target_shape`, undoing a numpy-style
   // broadcast. See _Backward.reduce_to in graph_grad.py.
   std::string ReduceTo(const std::string& grad, const Shape& grad_shape,
-                       const Shape& target_shape) {
+                       const Shape& target_shape) override {
     if (grad_shape == target_shape) return grad;
 
     const int64_t offset = static_cast<int64_t>(grad_shape.size()) -
@@ -2017,17 +2027,21 @@ std::vector<OptStr> GradBatchNormalizationTemplated(Backward& ctx,
 
   Shape bshape{1, channels};
   for (int64_t i = 2; i < rank; ++i) bshape.push_back(1);
+
+  // The Python names channel_axes *before* the three broadcasts (it is bound
+  // ahead of the call whose argument list emits them), so it is emitted
+  // first here too -- otherwise every later name is off by one.
+  Shape channel_axes{0};
+  for (int64_t i = 2; i < rank; ++i) channel_axes.push_back(i);
+  const std::string channel_axes_const =
+      ctx.b().ConstInt64(channel_axes, "axes");
+
   const std::string mean_b = ctx.b().Op(
       "Reshape", {mean, ctx.b().ConstInt64(bshape, "shape")}, "reshape");
   const std::string var_b = ctx.b().Op(
       "Reshape", {var, ctx.b().ConstInt64(bshape, "shape")}, "reshape");
   const std::string scale_b = ctx.b().Op(
       "Reshape", {scale, ctx.b().ConstInt64(bshape, "shape")}, "reshape");
-
-  Shape channel_axes{0};
-  for (int64_t i = 2; i < rank; ++i) channel_axes.push_back(i);
-  const std::string channel_axes_const =
-      ctx.b().ConstInt64(channel_axes, "axes");
   const std::string eps_const = ctx.b().Const(eps);
   const std::string one_const = ctx.b().Const(1.0f);
   const std::string neg_half_const = ctx.b().Const(-0.5f);
@@ -2713,13 +2727,25 @@ const std::map<std::string, Rule>& Rules() {
 // its refusal message. `rules` rather than the global Rules()/SupportedOps()
 // so a caller with a different rule table (BuildBackwardWithTemplatedRules)
 // gets an accurate list too; std::map already iterates in key order.
-std::string SupportedOpsList(const std::map<std::string, Rule>& rules) {
+// With `extra`, the Python's sorted(rules) + sorted(_MULTI_OUTPUT_RULES):
+// the single-output extras merged into the sorted run, the multi-output ones
+// appended after it.
+std::string SupportedOpsList(const std::map<std::string, Rule>& rules,
+                             const ExtraGradRules* extra = nullptr) {
+  std::set<std::string> single;
+  for (const auto& entry : rules) single.insert(entry.first);
+  std::vector<std::string> names(single.begin(), single.end());
+  if (extra != nullptr) {
+    for (const auto& entry : extra->single_output) single.insert(entry.first);
+    names.assign(single.begin(), single.end());
+    for (const auto& entry : extra->multi_output) names.push_back(entry.first);
+  }
   std::string out = "[";
   bool first = true;
-  for (const auto& entry : rules) {
+  for (const std::string& name : names) {
     if (!first) out += ", ";
     first = false;
-    out += Quoted(entry.first);
+    out += Quoted(name);
   }
   return out + "]";
 }
@@ -2741,54 +2767,14 @@ std::map<std::string, std::string> BuildBackwardImpl(
     const std::map<std::string, Shape>& shapes,
     const std::map<std::string, std::string>& grad_outputs,
     const std::vector<std::string>& targets,
-    const std::map<std::string, Rule>& rules) {
+    const std::map<std::string, Rule>& rules,
+    const ExtraGradRules* extra = nullptr) {
   Backward ctx(b, shapes);
   ctx.AddConstants(nodes);
   std::map<std::string, std::string> grads(grad_outputs);
 
-  // Reverse topological order, which is what makes the accumulation below
-  // correct: every reader of a tensor is visited before its producer, so by
-  // the time a producer asks for its output gradient the sum is complete.
-  for (auto it = nodes.rbegin(); it != nodes.rend(); ++it) {
-    const onnx::NodeProto& node = *it;
-    // A Constant has no inputs, so it passes no gradient on; the rules that use
-    // its value read it through the context.
-    if (node.op_type() == "Constant") continue;
-    const auto rule = rules.find(node.op_type());
-    if (rule == rules.end()) {
-      // The name a refusal points at: the node's own name where it has one,
-      // its output otherwise. The Python indexes output[0] unconditionally;
-      // a node with no outputs at all would make that an IndexError, so this
-      // falls back to the empty string rather than reading past the end.
-      const std::string where =
-          !node.name().empty()
-              ? node.name()
-              : (node.output_size() > 0 ? node.output(0) : std::string());
-      const std::string hint =
-          IsControlFlowOp(node.op_type())
-              ? " -- if its condition/trip-count is actually static, "
-                "onnx_simplifier's simplify() may eliminate it before this "
-                "module ever sees it (see IsControlFlowOp's own comment)"
-              : "";
-      throw UnsupportedOpError(
-          "no gradient rule for op type " + Quoted(node.op_type()) + " (node " +
-          Quoted(where) + ")" + hint + "; graph_grad differentiates " +
-          SupportedOpsList(rules));
-    }
-    if (node.output_size() != 1) {
-      throw UnsupportedOpError(
-          node.op_type() + " has " + std::to_string(node.output_size()) +
-          " outputs; only single-output nodes are differentiated here");
-    }
-    const auto seed = grads.find(node.output(0));
-    if (seed == grads.end()) {
-      // Nothing downstream depends on this node, so every gradient it would
-      // produce is zero. Emitting those zeros would be correct and pure
-      // waste.
-      continue;
-    }
-    const std::string g = seed->second;
-    const std::vector<OptStr> contributions = rule->second(ctx, node, g);
+  const auto accumulate = [&](const onnx::NodeProto& node,
+                              const std::vector<OptStr>& contributions) {
     if (contributions.size() != static_cast<size_t>(node.input_size())) {
       throw std::logic_error("the " + node.op_type() + " rule returned " +
                              std::to_string(contributions.size()) +
@@ -2810,6 +2796,78 @@ std::map<std::string, std::string> BuildBackwardImpl(
         existing->second = b.Add(existing->second, contribution);
       }
     }
+  };
+
+  // Reverse topological order, which is what makes the accumulation below
+  // correct: every reader of a tensor is visited before its producer, so by
+  // the time a producer asks for its output gradient the sum is complete.
+  for (auto it = nodes.rbegin(); it != nodes.rend(); ++it) {
+    const onnx::NodeProto& node = *it;
+    // A Constant has no inputs, so it passes no gradient on; the rules that use
+    // its value read it through the context.
+    if (node.op_type() == "Constant") continue;
+    if (extra != nullptr) {
+      // Multi-output rules first, as build_backward checks
+      // _MULTI_OUTPUT_RULES before its single-output table.
+      const auto multi = extra->multi_output.find(node.op_type());
+      if (multi != extra->multi_output.end()) {
+        GradList gs;
+        bool any = false;
+        for (const std::string& out : node.output()) {
+          const auto found = grads.find(out);
+          if (found == grads.end()) {
+            gs.emplace_back(std::nullopt);
+          } else {
+            gs.emplace_back(found->second);
+            any = true;
+          }
+        }
+        if (!any) continue;
+        accumulate(node, multi->second(ctx, node, gs));
+        continue;
+      }
+    }
+    const auto rule = rules.find(node.op_type());
+    const ExtraGradRule* extra_rule = nullptr;
+    if (rule == rules.end() && extra != nullptr) {
+      const auto found = extra->single_output.find(node.op_type());
+      if (found != extra->single_output.end()) extra_rule = &found->second;
+    }
+    if (rule == rules.end() && extra_rule == nullptr) {
+      // The name a refusal points at: the node's own name where it has one,
+      // its output otherwise. The Python indexes output[0] unconditionally;
+      // a node with no outputs at all would make that an IndexError, so this
+      // falls back to the empty string rather than reading past the end.
+      const std::string where =
+          !node.name().empty()
+              ? node.name()
+              : (node.output_size() > 0 ? node.output(0) : std::string());
+      const std::string hint =
+          IsControlFlowOp(node.op_type())
+              ? " -- if its condition/trip-count is actually static, "
+                "onnx_simplifier's simplify() may eliminate it before this "
+                "module ever sees it (see IsControlFlowOp's own comment)"
+              : "";
+      throw UnsupportedOpError(
+          "no gradient rule for op type " + Quoted(node.op_type()) + " (node " +
+          Quoted(where) + ")" + hint + "; graph_grad differentiates " +
+          SupportedOpsList(rules, extra));
+    }
+    if (node.output_size() != 1) {
+      throw UnsupportedOpError(
+          node.op_type() + " has " + std::to_string(node.output_size()) +
+          " outputs; only single-output nodes are differentiated here");
+    }
+    const auto seed = grads.find(node.output(0));
+    if (seed == grads.end()) {
+      // Nothing downstream depends on this node, so every gradient it would
+      // produce is zero. Emitting those zeros would be correct and pure
+      // waste.
+      continue;
+    }
+    const std::string g = seed->second;
+    accumulate(node, extra_rule != nullptr ? (*extra_rule)(ctx, node, {g})
+                                           : rule->second(ctx, node, g));
   }
 
   std::map<std::string, std::string> result;
@@ -2917,4 +2975,13 @@ std::map<std::string, std::string> BuildBackwardWithHandWrittenRules(
   rules["Mul"] = &GradMul;
   rules["Div"] = &GradDiv;
   return BuildBackwardImpl(b, nodes, shapes, grad_outputs, targets, rules);
+}
+
+std::map<std::string, std::string> BuildBackwardWithExtraRules(
+    GraphBuilder& b, const std::vector<onnx::NodeProto>& nodes,
+    const std::map<std::string, std::vector<int64_t>>& shapes,
+    const std::map<std::string, std::string>& grad_outputs,
+    const std::vector<std::string>& targets, const ExtraGradRules& extra) {
+  return BuildBackwardImpl(b, nodes, shapes, grad_outputs, targets, Rules(),
+                           &extra);
 }

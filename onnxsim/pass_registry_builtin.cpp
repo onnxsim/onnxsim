@@ -22,11 +22,15 @@
 #include "ported_calib_correction.h"
 #include "ported_full_qdq.h"
 #include "ported_gguf_reconstruct.h"
+#include "ported_graph_grad.h"
+#include "ported_interval.h"
 #include "ported_partition.h"
 #include "ported_passes.h"
 #include "ported_qdq_graph.h"
+#include "ported_quark_compat.h"
 #include "ported_quark_equalization.h"
 #include "ported_quark_fusions.h"
+#include "ported_quark_graphs.h"
 #include "ported_quark_misc.h"
 #include "ported_quark_qdq.h"
 #include "ported_quark_rotation.h"
@@ -3882,6 +3886,10 @@ void RegisterEntryPointPasses() {
 void RegisterBuiltinPasses() {
   RegisterEntryPointPasses();
   RegisterPortedPasses();
+  RegisterQuarkCompatPasses();
+  RegisterGraphGradPasses();
+  RegisterIntervalPasses();
+  RegisterQuarkGraphsPasses();
   RegisterReconstructPasses();
   RegisterGgufReconstructPasses();
   RegisterFullQdqPasses();

@@ -16,6 +16,12 @@ Soundness contract: every rule returns dimensions that contain the dimension of
 every *valid* execution consistent with its inputs. Where a rule cannot say, the
 dimension is ``[0, unbounded)``; ``None`` is returned only when no output shape can
 be stated at all (for example an unknown output rank).
+
+The same arithmetic exists in C++ as ``onnxsim::sr`` (``ported_interval.h``), which the
+``interval_propagate`` pass uses. This Python copy stays because callers such as
+``index_facts`` and ``shape_cost`` use :class:`Dim` per node in Python loops, where a
+call across the binding per dimension would cost more than the arithmetic itself.
+Keep the two in sync.
 """
 
 import dataclasses
