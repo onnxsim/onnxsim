@@ -810,7 +810,7 @@ MatMulNBits allows) falls back to dequantizing.
 
 ## Jetson Orin Nano with JetPack 7.2.1: flashing, Edge-LLM, INT4
 
-[`docs/jetson-orin-nano-sdk-manager-flash.md`](../../docs/jetson-orin-nano-sdk-manager-flash.md)
+`nfcxx docs/notes/jetson-orin-nano-sdk-manager-flash.md`
 covers flashing the board headlessly from an SDK Manager container (with a pre-created user,
 since the first-boot wizard needs a display), building TensorRT Edge-LLM on the board, and
 measured Qwen3 0.6B/4B/8B decode and prefill against the memory-bandwidth and compute

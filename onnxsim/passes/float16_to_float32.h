@@ -10,8 +10,8 @@
 // scripts/axera/legalize.py's float16_to_float32 (the "port scripts/axera/
 // legalize.py rules to onnxsim core" migration this project has been
 // running, alongside pow2_to_mul.h/explicit_conv_padding.h/neg_to_mul.h;
-// see docs/axera-legalize-onnxsim-core-migration.md). It exists for the
-// Axera AX650N Pulsar2 compiler, which takes float32 only: an fp16 export
+// see nfcxx docs/notes/axera-legalize-onnxsim-core-migration.md). It exists for
+// the Axera AX650N Pulsar2 compiler, which takes float32 only: an fp16 export
 // has its constants in three places, and converting only one leaves a graph
 // that mixes precisions, which onnxruntime rejects outright at load time.
 //
