@@ -4,9 +4,9 @@ Scope: assess which of TransformerEngine's (github.com/NVIDIA/TransformerEngine,
 real, open-source FP8 low-precision training library for CUDA tensor cores)
 techniques are separable from its CUDA-specific mechanism and portable to
 Pulsar2/AX650N, given what this project has already confirmed about this
-specific hardware's constraints (`docs/axera-on-device-training-handoff.md`'s
+specific hardware's constraints (`nfcxx docs/notes/axera-on-device-training-handoff.md`'s
 ceiling/multi-phase/Whisper sections, PRs #1353-#1362;
-`docs/axera-quantizer-reverse-engineering.md`, PR #1354). None of TE's own
+`nfcxx docs/notes/axera-quantizer-reverse-engineering.md`, PR #1354). None of TE's own
 techniques turned out to be directly portable as designed. **Reading
 Pulsar2's own build config schema while checking why, one real, working,
 previously-untried config field was found that solves the underlying problem
@@ -78,7 +78,7 @@ against the standard build's **0.266ms min / 0.286ms avg** -- indistinguishable,
 if anything marginally faster. **This does not settle the real question.**
 At this tiny scale, both numbers are dominated by fixed per-call dispatch
 overhead, not arithmetic -- exactly the same "not enough arithmetic to see
-the real cost" trap `docs/axera-on-device-training-handoff.md`'s own batching
+the real cost" trap `nfcxx docs/notes/axera-on-device-training-handoff.md`'s own batching
 section already documents for a different measurement. Whether an all-FP32
 build costs meaningfully more step time on a real, arithmetic-heavy graph
 (resnet18's real trainable tail, or Whisper's real transformer block) is

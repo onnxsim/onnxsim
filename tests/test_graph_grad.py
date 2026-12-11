@@ -1072,7 +1072,7 @@ _CASES = {
     # condition depends on the very value being perturbed would put the
     # decision boundary itself in the differentiated path, which is not what
     # this rule's gradient (a *fixed* mask multiplied in) means to test --
-    # `docs/axera-audio-speech-op-coverage.md`'s wav2vec2 finding this rule
+    # `nfcxx docs/notes/axera-audio-speech-op-coverage.md`'s wav2vec2 finding this rule
     # exists for is exactly this shape: a condition computed once, reused as
     # a constant selector against the branch tensors.
     "where_branch_select": (
@@ -1099,7 +1099,7 @@ _CASES = {
         None,
     ),
     # The real shape this pair of rules exists for (see
-    # `docs/axera-audio-speech-op-coverage.md`'s wav2vec2 finding):
+    # `nfcxx docs/notes/axera-audio-speech-op-coverage.md`'s wav2vec2 finding):
     # numerical-stability cleanup sitting inline in a forward slice,
     # `Y = Where(IsNaN(X), 0, X)`. `X` is ordinary random data and so never
     # actually NaN, which is the point of this case -- it exercises
@@ -1185,7 +1185,7 @@ _CASES = {
         {"A": lambda rng, shape: np.array([[0.5, -3.0, 2.0], [0.5, -1.0, -4.0]])},
     ),
     # Found real and load-bearing, not theoretical: a real NVIDIA Parakeet
-    # decoder export (docs/axera-audio-speech-op-coverage.md's LSTM/GRU
+    # decoder export (nfcxx docs/notes/axera-audio-speech-op-coverage.md's LSTM/GRU
     # section) has a bare `Squeeze` between its two LSTM layers that
     # `build_backward` refused to walk over at all before `_grad_
     # squeeze_or_unsqueeze` existed.
@@ -1211,7 +1211,7 @@ _CASES = {
     ),
     # `nn.PixelShuffle`'s ONNX form -- the sub-pixel convolution upsampler
     # every real super-resolution architecture surveyed
-    # (docs/axera-super-resolution-op-coverage.md) uses. `CRD` is
+    # (nfcxx docs/notes/axera-super-resolution-op-coverage.md) uses. `CRD` is
     # what `torch.onnx.export` always emits for `nn.PixelShuffle`; `DCR`
     # (TensorFlow's own convention) is covered too since `_grad_depth_to_
     # space` branches on `mode` and a wrong branch would fail silently, not

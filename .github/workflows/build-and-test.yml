@@ -281,7 +281,7 @@ jobs:
           # TINYGRAD_FORK_SHA (scripts/axera/tinygrad_ax_backend.py) -- PyPI
           # tinygrad has neither Ops.ALLOC nor tinygrad.device.BufferStorage,
           # so a plain `pip install tinygrad` would just move the 15 failures
-          # to different errors. Same pin docs/axera-tinygrad-backend-skeleton.md
+          # to different errors. Same pin nfcxx docs/notes/axera-tinygrad-backend-skeleton.md
           # records.
           python -m pip install "tinygrad@https://github.com/onnxsim/tinygrad/archive/ba00cbb3c6b8a6bcbee04c22cb4a0b0b9cee216e.tar.gz"
       - name: Build and install onnxsim

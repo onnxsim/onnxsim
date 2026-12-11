@@ -2817,7 +2817,7 @@ def _grad_inference_dropout(
 # hardcoded C++ rule table -- see :data:`SUPPORTED_OPS`'s own comment. A rule
 # for an op with more than one *output* (``Split`` and inference-mode
 # ``Dropout`` today; GLU gating in a Conformer-style audio-model block, see
-# ``docs/axera-audio-speech-op-coverage.md``) genuinely needs a different
+# ``nfcxx docs/notes/axera-audio-speech-op-coverage.md``) genuinely needs a different
 # argument shape (one gradient per output, not one), so it is kept in this
 # separate table rather than forced into :data:`_RULES`'s contract or
 # :data:`_CUSTOM_RULES`'s (which promises the *single-output* :data:`Rule`
@@ -3099,7 +3099,7 @@ _RULES: Dict[str, Rule] = {
 #: :data:`_MULTI_OUTPUT_RULES`, every rule here is an ordinary
 #: single-``g`` :data:`Rule` -- ``IsNaN`` (numerical-stability
 #: masking in wav2vec2's own attention output, see
-#: ``docs/axera-audio-speech-op-coverage.md``), and ``DepthToSpace``
+#: ``nfcxx docs/notes/axera-audio-speech-op-coverage.md``), and ``DepthToSpace``
 #: (`nn.PixelShuffle`'s ONNX form -- the sub-pixel convolution upsampler
 #: every super-resolution architecture surveyed here uses) each have exactly
 #: one output -- so the *only* reason they are not simply in :data:`_RULES`
