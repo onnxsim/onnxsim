@@ -260,7 +260,6 @@ def _difference(a, b):
 def _child_simplify(path, tool, tmp):
     import resource
 
-    import numpy as np
     import onnx
 
     _limit_memory(11)
@@ -285,14 +284,30 @@ def _child_simplify(path, tool, tmp):
         result["ops"] = sum(ops.values())
         result["histogram"] = dict(ops)
 
+        large = simplified.ByteSize() >= 2**31 - 2**20
+        onnx.save(
+            simplified,
+            f"{tmp}.sim.onnx",
+            save_as_external_data=large,
+            location=f"{Path(tmp).name}.sim.onnx.data",
+        )
+        result["status"] = "saved"
+    except Exception as e:  # noqa: BLE001
+        result["error"] = f"{type(e).__name__}: {e}"[:400]
+    return result
+
+
+def _child_check(path, tmp):
+    """Run what ``_child_simplify`` saved, without the memory that one took."""
+    import numpy as np
+
+    _limit_memory(11)
+    result = {"status": "error"}
+    try:
         names = json.loads(Path(f"{tmp}.names").read_text())
         saved = np.load(f"{tmp}.in.npz")
         feeds = {n: saved[f"arr_{i}"] for i, n in enumerate(names)}
-        if simplified.ByteSize() < 2**31 - 2**20:
-            session = _session(simplified.SerializeToString())
-        else:
-            onnx.save(simplified, f"{tmp}.sim.onnx", save_as_external_data=True)
-            session = _session(f"{tmp}.sim.onnx")
+        session = _session(f"{tmp}.sim.onnx")
         outputs = session.run(None, feeds)
         saved = np.load(f"{tmp}.out.npz", allow_pickle=True)
         expected = [saved[k] for k in saved.files]
@@ -305,6 +320,7 @@ def _child_simplify(path, tool, tmp):
         else:
             # Rounding alone can pick another of two equal scores. That is so if
             # turning ONNX Runtime's own optimizer off changes as much.
+            del session
             outputs = _session(path, optimize=False).run(None, feeds)
             usual = [_difference(a, b) for a, b in zip(outputs, expected)]
             result["difference"], result["usual"] = difference, usual
@@ -312,6 +328,16 @@ def _child_simplify(path, tool, tmp):
             result["status"] = "rounding" if harmless else "mismatch"
     except Exception as e:  # noqa: BLE001
         result["error"] = f"{type(e).__name__}: {e}"[:400]
+    return result
+
+
+def _simplify(path, tool, tmp):
+    """Simplify a model and compare its outputs, returning both results."""
+    result = _call("simplify", path, tool, tmp, timeout=200)
+    if result["status"] == "saved":
+        result.update(_call("check", path, tmp, timeout=300))
+    for left in Path(tmp).parent.glob(f"{Path(tmp).name}.sim.onnx*"):
+        left.unlink()
     return result
 
 
@@ -408,9 +434,7 @@ def _run_folder(folder, url, size, args, gate):
             if model["original"].get("ok"):
                 for tool in ("onnxsim", "onnxslim") if args.slim else ("onnxsim",):
                     with gate:
-                        model[tool] = _call(
-                            "simplify", path, tool, f"{tmp}/io", timeout=200
-                        )
+                        model[tool] = _simplify(path, tool, f"{tmp}/io")
             result["models"].append(model)
     # Says nothing about the models, so the archive is to be tried again.
     if "No space left on device" in json.dumps(result["models"]):
@@ -530,6 +554,8 @@ def main():
             result = _child_stream(folder, int(count), float(megabytes))
         elif function == "original":
             result = _child_original(*arguments)
+        elif function == "check":
+            result = _child_check(*arguments)
         else:
             result = _child_simplify(*arguments)
         print("\n" + MARK + json.dumps(result), flush=True)
