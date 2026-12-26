@@ -319,12 +319,19 @@ def _child_check(path, tmp):
             result["status"] = "ok"
         else:
             # Rounding alone can pick another of two equal scores. That is so if
-            # turning ONNX Runtime's own optimizer off changes as much.
+            # turning ONNX Runtime's own optimizer off changes as much, or if
+            # there is no difference without it, as it may fuse other nodes.
             del session
-            outputs = _session(path, optimize=False).run(None, feeds)
-            usual = [_difference(a, b) for a, b in zip(outputs, expected)]
+            plain = _session(path, optimize=False).run(None, feeds)
+            usual = [_difference(a, b) for a, b in zip(plain, expected)]
             result["difference"], result["usual"] = difference, usual
             harmless = all(a <= 2 * b for a, b in zip(difference, usual))
+            if not harmless:
+                session = _session(f"{tmp}.sim.onnx", optimize=False)
+                outputs = session.run(None, feeds)
+                exact = [_difference(a, b) for a, b in zip(outputs, plain)]
+                result["unoptimized"] = exact
+                harmless = not any(exact)
             result["status"] = "rounding" if harmless else "mismatch"
     except Exception as e:  # noqa: BLE001
         result["error"] = f"{type(e).__name__}: {e}"[:400]
