@@ -330,6 +330,59 @@ def test_opset23_attention_op():
     np.testing.assert_allclose(got.numpy(), want, rtol=1e-5, atol=1e-5)
 
 
+@pytest.mark.parametrize("three_d", [False, True])
+@pytest.mark.parametrize("mask_type", [None, "bool", "float"])
+def test_exact_attention_with_causal_cache(three_d, mask_type):
+    shape = "1, 2, 4" if three_d else "1, 1, 2, 4"
+    heads = ", q_num_heads = 1, kv_num_heads = 1" if three_d else ""
+    mask_arg = f", {mask_type}[1, 4] mask" if mask_type else ""
+    model = parser.parse_model(
+        f"""
+        <ir_version: 10, opset_import: ["": 23]>
+        g (float[{shape}] q, float[{shape}] k, float[{shape}] v,
+           float[1, 1, 2, 4] pk, float[1, 1, 2, 4] pv{mask_arg})
+          => (float[{shape}] y, float[1, 1, 4, 4] present_k, float[1, 1, 4, 4] present_v)
+        {{
+          y, present_k, present_v = Attention<is_causal = 1{heads}>(q, k, v, {"mask" if mask_type else ""}, pk, pv)
+        }}
+        """
+    )
+    mod = onnx_to_torch(
+        model,
+        inputs=[i.name for i in model.graph.input],
+        outputs=[o.name for o in model.graph.output],
+        strip_kv_cache=False,
+        attention="exact",
+    )
+    # Zero queries give uniform scores. With two cached tokens, the first
+    # query sees values [1, 3, 5] and the second sees [1, 3, 5, 7].
+    values = torch.tensor([1.0, 3.0, 5.0, 7.0]).view(1, 1, 4, 1).expand(1, 1, 4, 4)
+    keys = -values
+    current = (1, 2, 4) if three_d else (1, 1, 2, 4)
+    mask = []
+    expected = [3.0, 4.0]
+    if mask_type == "bool":
+        mask = [torch.tensor([[False, True, True, True]])]
+        expected = [4.0, 5.0]
+    elif mask_type == "float":
+        # Double the weight of the first cached value.
+        mask = [torch.tensor([[2.0, 1.0, 1.0, 1.0]]).log()]
+        expected = [2.5, 3.4]
+    y, present_k, present_v = mod(
+        torch.zeros(current),
+        keys[:, :, 2:].reshape(current),
+        values[:, :, 2:].reshape(current),
+        keys[:, :, :2],
+        values[:, :, :2],
+        *mask,
+    )
+    torch.testing.assert_close(
+        y, torch.tensor(expected).view(2, 1).expand(2, 4).reshape(current)
+    )
+    torch.testing.assert_close(present_k, keys)
+    torch.testing.assert_close(present_v, values)
+
+
 def test_unsupported_op_is_named():
     model = parser.parse_model(
         """
