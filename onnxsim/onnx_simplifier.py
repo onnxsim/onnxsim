@@ -8703,11 +8703,22 @@ def _certify_verdict(orig, simplified, kwargs):
     if report.ok:
         return "proved", ", ".join(sorted(set(report.outputs.values())))
     refuted = [w for w in report.windows if w.status == _certify.REFUTED]
-    if (
+    only_huge = (
         refuted
         and not annotated
         and all(_certify.NEEDS_RANGES_HINT in w.detail for w in refuted)
-    ):
+    )
+    left = [o for o, s in report.outputs.items() if not s.startswith("proved")]
+    if (only_huge or not refuted) and all(o in report.rounding for o in left):
+        ratio = max(report.rounding[o] for o in left)
+        detail = _certify._rounded_text(ratio)
+        if not annotated:
+            detail += (
+                "; annotate input ranges with onnxsim.ranges.set_range to bound the "
+                "difference of the outputs"
+            )
+        return "rounded", detail
+    if only_huge:
         return (
             "unproven-no-ranges",
             "differs only for very large inputs (rounding of re-computed constants?); "

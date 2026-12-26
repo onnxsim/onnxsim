@@ -271,3 +271,31 @@ def test_reach_layer_against_the_corners_of_the_box():
             assert answer == (worst <= Fraction(tolerance))
             seen.add(answer)
     assert seen == {True, False}
+
+
+def test_only_rounded_agrees_with_exact_arithmetic():
+    rng = np.random.default_rng(3)
+    answers = []
+    for trial in range(60):
+        weights, bias = rng.standard_normal((3, 4)), rng.standard_normal(3)
+        s, t = rng.uniform(-2, 2, 3), rng.standard_normal(3)
+        fused = (weights * s[:, None]).astype(np.float32).astype(np.float64)
+        shift = (bias * s + t).astype(np.float32).astype(np.float64)
+        ratio = float(rng.choice([1e-8, 3e-8, 2.0**-24, 1e-6]))
+        ok = True
+        for c in range(3):
+            sc, off = Fraction(s[c]), Fraction(ratio)
+            for w, v in zip(weights[c], fused[c]):
+                ok &= abs(Fraction(w) * sc - Fraction(v)) <= off * abs(Fraction(w) * sc)
+            made_of = abs(Fraction(bias[c]) * sc) + abs(Fraction(t[c]))
+            exact = Fraction(bias[c]) * sc + Fraction(t[c])
+            ok &= abs(exact - Fraction(shift[c])) <= off * made_of
+        assert ok == proved_arith.only_rounded(
+            (weights, bias, [(s, t)]), (fused, shift, []), ratio
+        )
+        answers.append(ok)
+    assert any(answers) and not all(answers)
+    with pytest.raises(ValueError):
+        proved_arith.only_rounded(
+            (np.zeros((0, 1)), np.zeros(0), []), (np.zeros((0, 1)), np.zeros(0), []), 1
+        )

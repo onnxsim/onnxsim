@@ -14,8 +14,11 @@ works in four layers, cheapest first:
    A local function is expanded first. The k-th random draw of one model is matched
    with the k-th of the other: such a proof says the outputs have the same distribution.
 2. **Congruence peeling.** If two differing tensors come from the same op with
-   the same attributes, it is enough to prove their inputs pairwise equal. This
-   keeps nonlinear ops that onnxsim did not touch (``Relu`` after a fused
+   the same attributes, and their inputs are pairwise equal, so are they. Inputs that are only
+   equal within the tolerance are enough for an op that picks or moves elements or takes the
+   greatest or least of some (``Relu``, ``Clip``, ``MaxPool``, ``Concat``, ...): machine-checked
+   for ``rtol <= 1``. Any other op can make the difference greater, and then this step proves
+   nothing. It keeps nonlinear ops that onnxsim did not touch (``Relu`` after a fused
    ``Conv``) out of the solver.
    **Bounded difference.** Before that, machine-checked rules (``docs/proved-arith.md``) carry
    the range of each tensor and the greatest difference between the models from operator to
@@ -68,6 +71,14 @@ works in four layers, cheapest first:
    shapes alone (the zonotope code is not interruptible), by the overall time budget, and it
    never raises.
 
+   **Rounding alone.** For an output that is not proved, there may be more to say than "skipped".
+   If the models are operator for operator the same, except that the constants of some float32
+   layers (``Conv``, ``MatMul``, ``Gemm``, with what is folded into them) differ by a few
+   roundings, the verdict is ``rounded``: ``CertifyReport.rounding`` has the greatest ratio, and
+   machine-checked code confirms it for each layer. It needs no input range and holds at
+   any depth, because it is a statement about each layer on its own input and not a bound on the
+   difference of the outputs. So it does NOT count as proved (``CertifyReport.ok``).
+
 6. **Certified fp32 tolerance** (opt-in: ``certify(..., atol="certified")``). Steps 1-5 prove
    closeness in *real* arithmetic against the fixed tolerance ``atol=1e-5, rtol=1e-4`` (the
    tolerances ``simplify(check_atol=, check_rtol=)`` uses). That is not a statement about the
@@ -87,12 +98,8 @@ works in four layers, cheapest first:
    the library-function error model and execution-as-written), and ``fp_error`` is loose on
    deep networks: read ``X`` as a safe upper bound, not an estimate.
 
-   Why congruence is excluded from ``t``: congruence peeling proves that two *inputs* of the
-   same op are within the tolerance and concludes the outputs are too, which is exact for
-   ``tolerance == 0`` and for 1-Lipschitz ops but not for an op with gain above 1 (a
-   ``MatMul`` by large weights turns an input gap of ``atol`` into a larger output gap). The
-   default real-arithmetic mode keeps that behaviour unchanged; the certified mode does not
-   build a guarantee on it.
+   A congruence proof is not used for ``t``: what it says about the outputs is relative to
+   ``rtol * |simplified|``, for which there is no bound here.
 
 What a proof means, so it is not over-read:
 
@@ -139,6 +146,8 @@ PROVED_AFFINE = "proved-affine"
 PROVED_FP32 = "proved-fp32"
 REFUTED = "refuted"
 SKIPPED = "skipped"
+# Not proved within the tolerance, but only constants differ, and only by a few roundings.
+ROUNDED = "rounded"
 
 # ``certify(atol=CERTIFIED)`` asks for a certified fp32 tolerance (step 6 of the module notes).
 CERTIFIED = "certified"
@@ -164,6 +173,8 @@ class Window:
     status: str
     detail: str = ""
     counterexample: Optional[Dict[str, np.ndarray]] = None
+    # Proved equal, and not only within the tolerance.
+    exact: bool = dataclasses.field(default=False, repr=False, compare=False)
     # Sub-obligations a congruence proof rests on (not part of repr/eq).
     children: List["Window"] = dataclasses.field(
         default_factory=list, repr=False, compare=False
@@ -194,6 +205,10 @@ class CertifyReport:
     # holds ``proved-fp32`` where a certified fp32 tolerance exists) and that tolerance.
     real_outputs: Optional[Dict[str, str]] = None
     tolerance: Optional[CertifiedTolerance] = None
+    # Outputs that are not proved, but computed by the same operators with constants that are
+    # off by at most this ratio in each layer (step 5, "Rounding alone"). A refuted output can be
+    # here too: rounding alone can exceed the tolerance.
+    rounding: Dict[str, float] = dataclasses.field(default_factory=dict)
 
     @property
     def ok(self) -> bool:
@@ -907,6 +922,10 @@ class _Encoder:
 
 _LAYER_MAX_WEIGHTS = 4_000_000
 _LAYER_CHUNK = 200_000
+# Constants that differ by more than this many roundings are not called rounded.
+_ROUNDINGS = 16
+_FLOAT32_ROUNDING = 2.0**-24
+_SECONDS_PER_WEIGHT = 8e-6  # to confirm them, a little more than measured
 # How many weights the rules that bound the difference of the models may read in all.
 _FACTS_MAX_WEIGHTS = 30_000_000
 _REAL = (
@@ -936,6 +955,18 @@ _CHOOSE = {
 }  # weights in one call
 
 
+# Functions that never make a difference greater, and the range of their outputs. This is
+# known, not machine-checked.
+_GENTLE = {
+    "Sigmoid": (0.0, 1.0),
+    "Softmax": (0.0, 1.0),
+    "Tanh": (-1.0, 1.0),
+    "Softsign": (-1.0, 1.0),
+    "Sin": (-1.0, 1.0),
+    "Cos": (-1.0, 1.0),
+}
+
+
 @dataclasses.dataclass
 class _Layer:
     """``sum_k w[c, k] * x_k + bias[c]`` for each element of output channel ``c``, and then
@@ -955,6 +986,16 @@ class _Layer:
             self.bias[part],
             [(s[part], t[part]) for s, t in self.after],
         )
+
+
+def _same_operator(da: "_Def", db: "_Def") -> bool:
+    return (da.domain, da.name, da.attrs, da.out_index, len(da.inputs)) == (
+        db.domain,
+        db.name,
+        db.attrs,
+        db.out_index,
+        len(db.inputs),
+    )
 
 
 def _elementwise(space: _Space, i: int, after: List[tuple]) -> Optional[_Layer]:
@@ -1008,6 +1049,33 @@ _Step = Tuple[
 ]
 
 
+def _keeps_close(d: "_Def") -> set:
+    """The inputs of an operator that may be equal within the tolerance only, for its output to
+    be so too: each element of the output is one of theirs, or the greatest or least of some
+    (``Close.lean`` in nfcxx). For any other operator the inputs must be equal."""
+    if d.domain not in ("", "ai.onnx"):
+        return set()
+    if d.name in _CHOOSE:
+        return {0}
+    if d.out_index != 0:  # the indices of a MaxPool
+        return set()
+    if d.name in (
+        "Relu",
+        "Clip",
+        "Neg",
+        "MaxPool",
+        "GlobalMaxPool",
+        "ReduceMax",
+        "ReduceMin",
+    ):
+        return {0}
+    if d.name in ("Concat", "Max", "Min"):
+        return set(range(len(d.inputs)))
+    if d.name == "Where":
+        return {1, 2}
+    return set()
+
+
 def _steps(space: _Space, d: "_Def") -> Optional[_Step]:
     """An operator whose inputs may differ between the models; those not listed may not."""
     attrs, ins = _node_attrs(d), d.inputs
@@ -1043,6 +1111,9 @@ def _steps(space: _Space, d: "_Def") -> Optional[_Step]:
         return None if lo is None or hi is None else limits(lo, hi)
     if d.name == "Neg":
         return [0], lambda facts: proved_arith.reach("negate", facts[0])
+    if d.name in _GENTLE:
+        ends = _GENTLE[d.name]
+        return [0], lambda facts: proved_arith.reach_gentle(facts[0], *ends)
     if d.name in ("Add", "Sum"):
         return list(range(len(ins))), lambda facts: proved_arith.reach("add", *facts)
     if d.name == "Sub":
@@ -1530,7 +1601,7 @@ class _Prover:
         replay=None,
     ):
         self.space, self.names = space, names
-        self.input_ranges, self.atol, self.rtol = input_ranges, atol, rtol
+        self.input_ranges, self.atol, self.rtol = input_ranges or {}, atol, rtol
         self.max_work, self.timeout_ms = max_work, timeout_ms
         self.deadline = deadline
         # ``replay(a, b, leaf_values) -> Optional[bool]``: re-run the window on the
@@ -1560,10 +1631,14 @@ class _Prover:
             return Window(self.label(a), self.label(b), status, detail, cex)
 
         if a == b:
-            return mk(PROVED_STRUCTURAL)
+            w = mk(PROVED_STRUCTURAL)
+            w.exact = True
+            return w
         fact = self.fact(a, b)
         if fact is not None and proved_arith.within(fact, self.atol):
-            return mk(PROVED_BOUND, f"differs by at most {fact.difference:.3g}")
+            w = mk(PROVED_BOUND, f"differs by at most {fact.difference:.3g}")
+            w.exact = fact.equal
+            return w
         da, db = self.space.defs[a], self.space.defs[b]
         if (
             da.kind == db.kind == "op"
@@ -1572,17 +1647,21 @@ class _Prover:
             and da.name not in _NONDETERMINISTIC
             and len(da.inputs) == len(db.inputs)
         ):
-            subs = [
-                self.prove(x, y)
-                for x, y in zip(da.inputs, db.inputs)
+            present = [
+                k
+                for k, (x, y) in enumerate(zip(da.inputs, db.inputs))
                 if x >= 0 and y >= 0
             ]
+            subs = [self.prove(da.inputs[k], db.inputs[k]) for k in present]
             if all(s.status.startswith("proved") for s in subs) and all(
                 (x < 0) == (y < 0) for x, y in zip(da.inputs, db.inputs)
             ):
-                w = mk(PROVED_CONGRUENCE, f"same {da.name}, inputs proved equal")
-                w.children = subs
-                return w
+                near = {k for k, s in zip(present, subs) if not s.exact}
+                if not near or (self.rtol <= 1 and near <= _keeps_close(da)):
+                    equal = "equal" if not near else "equal within the tolerance"
+                    w = mk(PROVED_CONGRUENCE, f"same {da.name}, inputs proved {equal}")
+                    w.children, w.exact = subs, not near
+                    return w
             if not any(x.status == REFUTED for x in subs):
                 # Nothing refuted, nothing proved: the whole-window encoding
                 # contains the failed sub-window, so retrying it only repeats it.
@@ -2060,6 +2139,151 @@ def _without_range_annotations(model: onnx.ModelProto) -> onnx.ModelProto:
     return out
 
 
+class _Rounding:
+    """Whether two tensors are computed by the same operators, except for layers whose
+    constants differ by a few float32 roundings."""
+
+    def __init__(self, space: _Space):
+        self.space = space
+        # For a pair of tensors: the pairs it rests on and the layer that differs, if any.
+        # None if the tensors are not related this way.
+        self.found: Dict[Tuple[int, int], Optional[tuple]] = {}
+        self.confirmed: Dict[Tuple[int, int], bool] = {}
+
+    def _choices(self, a: int, b: int) -> List[tuple]:
+        space = self.space
+        da, db = space.defs[a], space.defs[b]
+        if a == b:
+            return [((), None)]
+        if da.kind != "op" or db.kind != "op":
+            return []
+        choices: List[tuple] = []
+        if (
+            _same_operator(da, db)
+            and da.name not in _NONDETERMINISTIC
+            and all((x < 0) == (y < 0) for x, y in zip(da.inputs, db.inputs))
+        ):
+            pairs = [p for p in zip(da.inputs, db.inputs) if p[0] != p[1]]
+            choices.append((tuple(pairs), None))
+        float32 = onnx.TensorProto.FLOAT
+        if space.dtype.get(a) == float32 and space.dtype.get(b) == float32:
+            for whole in (True, False):
+                la = _layer(space, a, whole)
+                lb = la and _layer(space, b, whole)
+                if la is None or lb is None or la.key != lb.key:
+                    continue
+                ratio = _rounding_ratio(la, lb)
+                if ratio <= _ROUNDINGS * _FLOAT32_ROUNDING:
+                    choices.append((((la.data, lb.data),), (whole, ratio)))
+        return choices
+
+    def related(self, a: int, b: int) -> bool:
+        stack: List[tuple] = [((a, b), None)]
+        while stack:
+            pair, choices = stack.pop()
+            if pair in self.found:
+                continue
+            if choices is None:
+                choices = self._choices(*pair)
+            while choices:
+                needs = choices[0][0]
+                if any(p in self.found and self.found[p] is None for p in needs):
+                    choices = choices[1:]
+                    continue
+                missing = [p for p in needs if p not in self.found]
+                if missing:
+                    stack.append((pair, choices))
+                    stack.append((missing[0], None))
+                else:
+                    self.found[pair] = choices[0]
+                break
+            else:
+                self.found[pair] = None
+        return self.found[(a, b)] is not None
+
+    def layers(self, a: int, b: int) -> Dict[Tuple[int, int], tuple]:
+        """The layers that differ below two related tensors."""
+        seen, stack, layers = set(), [(a, b)], {}
+        while stack:
+            pair = stack.pop()
+            if pair in seen:
+                continue
+            seen.add(pair)
+            choice = self.found[pair]
+            assert choice is not None
+            if choice[1] is not None:
+                layers[pair] = choice[1]
+            stack.extend(choice[0])
+        return layers
+
+    def seconds(self, pairs: List[Tuple[int, int]]) -> float:
+        """About how long it takes to confirm them."""
+        layers = {k: v for a, b in pairs for k, v in self.layers(a, b).items()}
+        found = (_layer(self.space, a, v[0]) for (a, _), v in layers.items())
+        # Each channel also has two biases and what comes after them.
+        sizes = (
+            la.weights.size + len(la.weights) * (2 + 2 * len(la.after))
+            for la in found
+            if la
+        )
+        return sum(sizes) * _SECONDS_PER_WEIGHT
+
+    def confirm(self, a: int, b: int, deadline: Optional[float]) -> Optional[float]:
+        """The greatest ratio, if the machine-checked code confirms that of every layer."""
+        worst = 0.0
+        for pair, (whole, ratio) in self.layers(a, b).items():
+            if pair not in self.confirmed:
+                la, lb = (_layer(self.space, i, whole) for i in pair)
+                assert la is not None and lb is not None
+                rows = max(1, _LAYER_CHUNK // la.weights.shape[1])
+                for at in range(0, len(la.weights), rows):
+                    if deadline is not None and time.monotonic() > deadline:
+                        return None
+                    part = slice(at, at + rows)
+                    if not proved_arith.only_rounded(
+                        la.rows(part), lb.rows(part), ratio
+                    ):
+                        self.confirmed[pair] = False
+                        break
+                else:
+                    self.confirmed[pair] = True
+            if not self.confirmed[pair]:
+                return None
+            worst = max(worst, ratio)
+        return worst
+
+
+def _rounded_text(ratio: float) -> str:
+    return (
+        "the same operators, and constants off by at most "
+        f"{max(ratio / _FLOAT32_ROUNDING, 0.01):.2g} float32 roundings in each layer"
+    )
+
+
+def _rounding_ratio(la: _Layer, lb: _Layer) -> float:
+    """The least ratio for ``proved_arith.only_rounded``, a little more to be safe."""
+
+    def composed(after, bias):
+        s, t = np.ones_like(bias), bias
+        for scale, shift in after:
+            s, t = s * scale, t * scale + shift
+        return s, t
+
+    with np.errstate(all="ignore"):
+        s, t = composed(la.after, la.bias)
+        s_b, t_b = composed(lb.after, lb.bias)
+        s_abs, t_abs = composed(
+            [(np.abs(x), np.abs(y)) for x, y in la.after], np.abs(la.bias)
+        )
+        off = np.abs(la.weights * s[:, None] - lb.weights * s_b[:, None])
+        size = np.abs(la.weights) * s_abs[:, None]
+        off = np.append(off.reshape(-1), np.abs(t - t_b))
+        size = np.append(size.reshape(-1), t_abs)
+        ratio = np.where(off == 0, 0.0, off / size)
+    worst = float(np.max(ratio)) if ratio.size else float("inf")
+    return float("inf") if np.isnan(worst) else worst * (1 + 1e-6) + 1e-14
+
+
 def _zonotope_cost(
     orig: onnx.ModelProto, simplified: onnx.ModelProto, n_in: int, cap: int
 ) -> int:
@@ -2227,6 +2451,15 @@ def certify(
     names: Dict[int, str] = {}
     for name, i in list(tb.items()) + list(ta.items()):
         names.setdefault(i, name)
+    # Whatever the tolerance decides, constants that are only rounded can be confirmed. Keep the
+    # time for it, up to half of what there is.
+    rounding = _Rounding(space)
+    related = [o for o in out_a if ta[o] != tb[o] and rounding.related(ta[o], tb[o])]
+    prover_deadline = deadline
+    if deadline is not None and related:
+        left = deadline - time.monotonic()
+        need = rounding.seconds([(ta[o], tb[o]) for o in related])
+        prover_deadline = deadline - max(0.0, min(need, left / 2))
     prover = _Prover(
         space,
         names,
@@ -2235,7 +2468,7 @@ def certify(
         rtol,
         max_work,
         timeout_ms,
-        deadline,
+        prover_deadline,
         replay=_make_replay(orig, simplified, ta, tb, space, atol, rtol),
     )
     outputs, windows, seen = {}, [], set()
@@ -2246,7 +2479,7 @@ def certify(
     skipped = [o for o in out_a if outputs[o] == SKIPPED]
     if skipped:
         for o, (proved, detail) in _zonotope_check(
-            orig, simplified, input_ranges, atol, rtol, skipped, deadline
+            orig, simplified, input_ranges, atol, rtol, skipped, prover_deadline
         ).items():
             old = tops[o]
             if proved:
@@ -2256,6 +2489,21 @@ def certify(
                 outputs[o] = PROVED_AFFINE
             else:
                 old.detail = f"{old.detail}; {detail}" if old.detail else detail
+
+    ratios: Dict[str, float] = {}
+    for o in related:
+        if outputs[o] in (SKIPPED, REFUTED):
+            ratio = rounding.confirm(ta[o], tb[o], deadline)
+            if ratio is None:
+                continue
+            ratios[o] = ratio
+            if outputs[o] == SKIPPED:
+                outputs[o] = ROUNDED
+                tops[o] = dataclasses.replace(
+                    tops[o],
+                    status=ROUNDED,
+                    detail=f"{_rounded_text(ratio)}; not proved: {tops[o].detail}",
+                )
 
     def collect(w: Window):
         # Only obligations the final verdict actually rests on -- not sub-proofs
@@ -2277,9 +2525,9 @@ def certify(
         if (fact := prover.facts.get((ta[o], tb[o]))) is not None
     }
     for o in out_a:
-        if outputs[o] == SKIPPED and o in bounds:
+        if outputs[o] in (SKIPPED, ROUNDED) and o in bounds:
             tops[o].detail += f"; differs by at most {bounds[o]:.3g}"
-    report = CertifyReport(outputs, windows)
+    report = CertifyReport(outputs, windows, rounding=ratios)
     if certified:
         _apply_certified_tolerance(
             report,

@@ -49,13 +49,13 @@ def _meta(model, key):
     return next((p.value for p in model.metadata_props if p.key == key), None)
 
 
-def test_default_is_silent_and_records_unproven_without_ranges(capsys):
+def test_default_is_silent_and_records_rounding_without_ranges(capsys):
     sim, _ = onnxsim.simplify(_conv_bn_relu())
     out = capsys.readouterr().out
     assert "WARNING" not in out and "Certify" not in out
     # No range annotated: a folded BN differs by float rounding for huge inputs, which is
-    # not a bug -- so it is "unproven", not "refuted".
-    assert _meta(sim, "onnxsim.certify") == "unproven-no-ranges"
+    # not a bug -- so it is "rounded", not "refuted".
+    assert _meta(sim, "onnxsim.certify") == "rounded"
     assert "annotate input ranges" in _meta(sim, "onnxsim.certify.detail")
 
 

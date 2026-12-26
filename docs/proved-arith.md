@@ -75,6 +75,7 @@ of its elements, if known, and the greatest difference. What each rule gives hol
 | `floorAt_holds`, `ceilAt_holds` | Relu, Clip |
 | `add_holds`, `negate_holds` | Add, Sub, Sum, Neg |
 | `max_holds`, `mean_holds` | MaxPool, AveragePool, their global forms, ReduceMax, ReduceMean |
+| `gentle_holds`, for functions that never make a difference greater; that these do not is known, not proved here | Sigmoid, Softmax, Tanh, Softsign, Sin, Cos |
 | `join_holds`: each element comes from one of the inputs | Concat, Where, padding; and one input alone: Reshape, Transpose, Slice, Gather, ... |
 
 `certify` tries this before Z3. When the difference of an output is at most `atol` (`within_holds`), the verdict is
@@ -93,6 +94,33 @@ Not proved is the Python that picks the rule for an operator (`_layer`, `_steps`
 which elements a window reads, and `scale / sqrt(var + eps)`, which is computed as a 64-bit float and taken from there.
 `tests/test_certify.py` runs random networks with every operator above and compares. The bound is about real numbers,
 like the rest of `certify`: the rounding of the runtime comes on top. `atol="certified"` adds that, and uses this bound.
+
+### Equal within the tolerance, before and after an operator
+
+Z3 may prove the inputs of an operator equal within the tolerance, `|a - b| <= atol + rtol * |b|`. That says nothing about
+its outputs in general: a `MatMul` with weights of 10,000 makes the difference as much greater. `Close.lean` proves it for
+the greatest and the least of some elements, for an `rtol` of at most 1 (`greatest_close`, `least_close`). So
+`proved-congruence` goes through Relu, Clip, Max, Min, MaxPool, ReduceMax, ReduceMin, Neg and operators that only pick or
+move elements. For any other operator the inputs must be exactly equal.
+
+Before, `certify` took close inputs as enough for every operator, and could call a wrong model proved.
+`scripts/certify_fuzz.py` searches for such wrong proofs: it runs `certify` on random networks and slightly wrong copies of
+them, and evaluates the two wherever the answer is `proved`. It finds the old rule wrong within 100 cases.
+
+### Rounding alone, at any depth
+
+`Rounded.lean` compares one layer of each model on the **same input**, whatever it is. For a ratio `r`, `rounded` checks
+that no weight, with the scales after it, is further from the original's than `r` times its magnitude, and the constant
+added no further than `r` times the magnitudes of the numbers it is made of. Then (`rounded_holds`) the two outputs
+differ by at most `r` times the sum of the magnitudes of all terms the original layer adds up.
+
+`certify` gives the verdict `rounded` when an output is not proved, every operator on the way to it is the same in both
+models, and this holds for each float32 layer whose constants differ, for an `r` of at most 16 roundings (`16 * 2^-24`).
+A folded BatchNormalization gives about 3. No range is needed, and the depth does not matter, because nothing is carried
+from layer to layer. For the same reason it does not bound the difference of the outputs, and is not counted as proved.
+
+Not proved is that the operators are the same (`_Rounding` in `certify.py` walks both models), besides what is listed
+above.
 
 ## Loops
 
@@ -139,7 +167,7 @@ elements.
 - Two plain numbers, and `x + 0` or `x * 1`, are computed in C++ without a call, with a check for overflow.
 - That every edit onnxsim makes keeps the computation: `certify` looks at the result, for each model. What is neither
   structural nor within the bound above goes to its other steps (Z3, zonotopes), which are not machine-checked.
-  Nor is the step of `proved-congruence`: from inputs of an operator that are close to outputs that are.
+  For `proved-congruence`, the choice of the operators that keep close inputs close (`_keeps_close`) is not proved.
 - The rest of `quant_int_verify`: which input reaches an accumulator; the model of saturating AVX2 kernels; and that the
   runtime sums and rescales the way described here at all. `tests/test_quant_int_verify.py` compares that with
   onnxruntime.

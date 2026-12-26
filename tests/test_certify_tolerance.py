@@ -238,7 +238,7 @@ def test_congruence_is_not_used_to_build_the_real_bound():
 
 def test_a_skipped_output_still_reports_its_tolerance_for_information_only():
     # two folded layers: the zonotope's real-arithmetic bound is a few 1e-5, above the default
-    # threshold, so the real-arithmetic proof is not available and the verdict stays skipped.
+    # threshold, so the real-arithmetic proof is not available, only that constants were rounded.
     # The certified tolerance is still finite and is reported -- as information, not as a proof:
     # a bound X is not an equality (a wrong rewrite has a finite X too).
     model = _two_conv_bn_relu()
@@ -251,8 +251,8 @@ def test_a_skipped_output_still_reports_its_tolerance_for_information_only():
         rtol=0.0,
         max_work=10,  # keep the SMT step out of it: this is about the verdict wording
     )
-    assert report.real_outputs == {"y": C.SKIPPED}
-    assert report.outputs == {"y": C.SKIPPED} and not report.ok
+    assert report.real_outputs == {"y": C.ROUNDED}
+    assert report.outputs == {"y": C.ROUNDED} and not report.ok
     assert report.tolerance is not None and np.isfinite(report.tolerance.atol["y"])
     assert not report.within(1.0)  # never "within": the output is not proved
     info = [w.detail for w in report.windows if "for information" in w.detail]

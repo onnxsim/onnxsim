@@ -232,14 +232,14 @@ def test_unsupported_op_is_skipped_not_proved():
 
 
 @pytest.mark.usefixtures("solver_only")
-def test_large_window_is_skipped(monkeypatch):
+def test_large_window_is_not_proved(monkeypatch):
     rng = np.random.default_rng(7)
     model = _conv_bn_relu(rng, relu=False)
     sim, _ = onnxsim.simplify(model)
     # Z3 steps only: the zonotope fallback (below) would otherwise prove this linear fold.
     monkeypatch.setattr(C, "_ZONOTOPE_MAX_ELEMENTS", 0)
     report = C.certify(model, sim, input_ranges=_BOX, max_work=100)
-    assert report.outputs["y"] == C.SKIPPED and "too large" in report.windows[0].detail
+    assert report.outputs["y"] == C.ROUNDED and "too large" in report.windows[0].detail
 
 
 @pytest.mark.usefixtures("solver_only")
@@ -458,9 +458,9 @@ def test_shrink_without_a_replay_still_refutes_but_says_so(monkeypatch):
     assert "not replayed" in report.windows[0].detail
 
 
-def _skipped_with_reason(a, b, reason):
+def _skipped_with_reason(a, b, reason, status=C.SKIPPED):
     report = C.certify(a, b, max_work=500)
-    assert not report.ok and report.outputs["y"] == C.SKIPPED, str(report)
+    assert not report.ok and report.outputs["y"] == status, str(report)
     detail = report.windows[0].detail
     assert "not shrinkable" in detail and reason in detail, detail
 
@@ -512,7 +512,8 @@ def test_shrink_refuses_a_positional_constant():
         dict(conv, N=-pos),
         opset=15,
     )
-    _skipped_with_reason(a, b, "varies over space")
+    # the same numbers, so nothing is off at all, and yet not proved
+    _skipped_with_reason(a, b, "varies over space", C.ROUNDED)
 
 
 @pytest.mark.usefixtures("solver_only")
@@ -522,7 +523,7 @@ def test_shrink_refuses_an_input_range_that_varies_over_space():
     lo = -np.ones((1, 3, 64, 64), dtype=np.float32)
     hi = np.ones((1, 3, 64, 64), dtype=np.float32)
     report = C.certify(model, sim, input_ranges={"x": (lo, hi)})
-    assert report.outputs["y"] == C.SKIPPED and not report.ok
+    assert report.outputs["y"] == C.ROUNDED and not report.ok
     assert "input range" in report.windows[0].detail
 
 
@@ -581,7 +582,8 @@ def test_total_budget_holds_inside_one_window():
         orig, simplified, input_ranges={"x": (-1.0, 1.0)}, total_timeout_ms=1000
     )
     assert time.monotonic() - start < 10
-    assert report.outputs == {"y": C.SKIPPED}
+    # Whether the time left is enough to confirm the rounding depends on the machine.
+    assert report.outputs["y"] in (C.SKIPPED, C.ROUNDED) and not report.ok
     assert "budget exhausted" in report.windows[0].detail
 
 
@@ -896,3 +898,212 @@ def test_a_batch_of_any_size():
     before = "m = MatMul(x, W) n = Mul(m, s) r = Relu(n) y = MatMul(r, V)"
     after = "n = MatMul(x, Ws) r = Relu(n) y = MatMul(r, V)"
     assert _layers(before, after, c, ranges=_BOX, shape="[N,3]") == C.PROVED_BOUND
+
+
+# -- constants that differ by rounding alone --------------------------------
+
+
+def _deep(rng, blocks, k=6):
+    """Conv+BN+Relu blocks with a skip connection now and then."""
+    body, consts, x, channels = [], {}, "x", 3
+    for i in range(blocks):
+        body.append(f"c{i} = Conv<pads=[1,1,1,1]>({x}, W{i}, B{i})")
+        body.append(f"n{i} = BatchNormalization(c{i}, s{i}, o{i}, m{i}, v{i})")
+        body.append(f"r{i} = Relu(n{i})")
+        x = f"r{i}"
+        if i % 3 == 2:
+            body.append(f"a{i} = Add(r{i}, r{i - 1})")
+            x = f"a{i}"
+        consts.update(
+            {
+                f"W{i}": _f32(rng, k, channels, 3, 3),
+                f"B{i}": _f32(rng, k),
+                f"s{i}": rng.uniform(0.5, 1.5, k).astype(np.float32),
+                f"o{i}": _f32(rng, k),
+                f"m{i}": _f32(rng, k),
+                f"v{i}": rng.uniform(0.5, 2, k).astype(np.float32),
+            }
+        )
+        channels = k
+    body.append(f"y = Softmax<axis=1>({x})")
+    lines = " ".join(body)
+    return _model(f"m (float[1,3,8,8] x) => (float[1,{k},8,8] y) {{ {lines} }}", consts)
+
+
+def _change(model, name, edit):
+    out = onnx.ModelProto()
+    out.CopyFrom(model)
+    tensor = next(t for t in out.graph.initializer if t.name == name)
+    value = numpy_helper.to_array(tensor).copy()
+    edit(value)
+    tensor.CopyFrom(numpy_helper.from_array(value, name))
+    return out
+
+
+_FAST = dict(max_work=10)  # keep Z3 out of it
+
+
+@pytest.mark.parametrize("blocks", [1, 3, 20])
+@pytest.mark.parametrize("ranges", [None, _BOX])
+def test_folds_are_rounded_at_any_depth(blocks, ranges):
+    model = _deep(np.random.default_rng(blocks), blocks)
+    simplified, _ = onnxsim.simplify(model, certify=False)
+    assert "BatchNormalization" not in {n.op_type for n in simplified.graph.node}
+    report = C.certify(model, simplified, input_ranges=ranges, **_FAST)
+    if ranges and blocks == 1:
+        assert report.outputs == {"y": C.PROVED_BOUND} and not report.rounding
+        return
+    assert report.outputs == {"y": C.ROUNDED}
+    assert not report.ok  # it does not bound the difference of the outputs
+    assert 0 < report.rounding["y"] <= 5 * 2.0**-24
+
+
+def test_a_constant_that_is_off_by_more_is_not_rounded():
+    model = _deep(np.random.default_rng(0), 6)
+    simplified, _ = onnxsim.simplify(model, certify=False)
+    names = [t.name for t in simplified.graph.initializer]
+    assert len(names) >= 12
+    for name in names:
+
+        def off(value):
+            if value.ndim == 4:
+                value.reshape(-1)[-1] *= np.float32(1 + 3e-6)
+            else:  # a bias: a sum, off relative to its terms
+                value[-1] += np.float32(1e-4)
+
+        report = C.certify(model, _change(simplified, name, off), **_FAST)
+        assert report.outputs == {"y": C.SKIPPED} and not report.rounding, name
+
+
+def test_a_weight_that_was_zero_must_stay_zero():
+    def model(w):
+        text = "m (float[1,2] x) => (float[1,1] y) { a = MatMul(x, W) y = Relu(a) }"
+        return _model(text, {"W": np.array([[1.0], [w]], np.float32)})
+
+    assert not C.certify(model(0.0), model(1e-30), **_FAST).rounding
+
+
+def test_other_operators_are_not_rounding():
+    model = _deep(np.random.default_rng(1), 4)
+    simplified, _ = onnxsim.simplify(model, certify=False)
+    assert C.certify(model, simplified, **_FAST).rounding
+    relu = next(n for n in simplified.graph.node if n.op_type == "Relu")
+    relu.op_type = "Abs"
+    assert not C.certify(model, simplified, **_FAST).rounding
+
+
+def test_rounding_that_exceeds_the_tolerance_stays_refuted():
+    rng = np.random.default_rng(2)
+    model = _conv_bn_model(rng, 4, 4, pads=(0, 0, 0, 0))
+    simplified, _ = onnxsim.simplify(model, certify=False)
+    report = C.certify(model, simplified, input_ranges={"x": (-1e6, 1e6)}, rtol=0.0)
+    assert set(report.outputs.values()) == {C.REFUTED}
+    assert set(report.rounding) == set(report.outputs)
+
+
+def test_rounding_keeps_to_the_time_limit():
+    model = _deep(np.random.default_rng(3), 12, k=32)
+    simplified, _ = onnxsim.simplify(model, certify=False)
+    start = time.monotonic()
+    report = C.certify(model, simplified, total_timeout_ms=0, **_FAST)
+    assert time.monotonic() - start < 5
+    assert report.outputs == {"y": C.SKIPPED} and not report.rounding
+
+
+# -- operators that make a small difference greater --------------------------
+
+
+def _off_by(tail, delta, consts=None, output="float[1,4]"):
+    """Two biases, and one that should be their sum but is off by ``delta``; then ``tail``."""
+    rng = np.random.default_rng(0)
+    b, d = _f32(rng, 4), _f32(rng, 4)
+    consts = dict(W=_f32(rng, 3, 4), **(consts or {}))
+    head = f"m (float[1,3] x) => ({output} y) {{ c = MatMul(x, W)"
+    two = _model(
+        f"{head} e = Add(c, B) d = Add(e, D) {tail} }}", dict(consts, B=b, D=d)
+    )
+    one = _model(
+        f"{head} d = Add(c, B) {tail} }}", dict(consts, B=b + d + np.float32(delta))
+    )
+    return two, one
+
+
+_GROWING = {
+    "MatMul": "r = Relu(d) y = MatMul(r, V)",
+    "Mul": "y = Mul(d, S)",
+    "Div": "o = Constant<value_float=1.0>() y = Div(o, d)",
+    "Exp": "y = Exp(d)",
+    "Pow": "p = Constant<value_float=3.0>() y = Pow(d, p)",
+    "Floor": "y = Floor(d)",
+    "Add": "y = Add(d, d)",
+    "ReduceSum": "y = ReduceSum<keepdims=1>(d)",
+    "Mean": "y = GlobalAveragePool(d)",
+}
+
+
+@pytest.mark.parametrize("name", _GROWING)
+def test_close_inputs_do_not_prove_close_outputs(name, monkeypatch):
+    # The two models are 8e-6 apart before the operator, which is within the tolerance of 1e-5.
+    consts = {"V": np.eye(4, dtype=np.float32) * 1e4, "S": np.float32([1e4])}
+    a, b = _off_by(_GROWING[name], 8e-6, consts)
+    for bounds in (True, False):
+        if not bounds:  # leave the tolerance to Z3
+            monkeypatch.setattr(C._Prover, "fact", lambda self, a, b: None)
+        report = C.certify(a, b, input_ranges=_BOX, timeout_ms=5000)
+        assert C.PROVED_CONGRUENCE not in report.outputs.values(), str(report)
+        if name in ("MatMul", "Mul", "Div", "Floor"):
+            assert not report.ok, str(report)
+
+
+@pytest.mark.parametrize(
+    "tail, status",
+    [
+        ("y = Relu(d)", C.PROVED_CONGRUENCE),
+        ("y = Clip(d, L, H)", C.PROVED_CONGRUENCE),
+        ("t = Transpose(d) y = Transpose(t)", C.PROVED_CONGRUENCE),
+        ("y = Max(d, c)", C.PROVED_CONGRUENCE),
+        ("t = Relu(d) y = Concat<axis=0>(t, c)", C.PROVED_CONGRUENCE),
+        ("q = Greater(c, d) y = Where(q, d, c)", C.SKIPPED),  # q can differ
+        ("q = Greater(c, L) y = Where(q, d, c)", C.PROVED_CONGRUENCE),
+        ("i = ArgMax(d) y = Cast<to=1>(i)", C.SKIPPED),
+    ],
+)
+def test_operators_that_keep_inputs_close(tail, status, monkeypatch):
+    monkeypatch.setattr(C._Prover, "fact", lambda self, a, b: None)
+    consts = {"L": np.float32(-0.5), "H": np.float32(0.5)}
+    a, b = _off_by(tail, 8e-6, consts)
+    assert C.certify(a, b, input_ranges=_BOX).outputs == {"y": status}
+    # A relative tolerance above 1 is not kept: 0 and -1 are then close to each other.
+    report = C.certify(a, b, input_ranges=_BOX, rtol=1.5)
+    assert C.PROVED_CONGRUENCE not in report.outputs.values()
+
+
+def test_equal_inputs_prove_any_operator():
+    a, b = _off_by("p = Exp(d) y = Div(p, d)", 0.0)
+    c = _f32(np.random.default_rng(1), 4)
+    # B + D without rounding, so that the inputs of Exp and Div are equal
+    for model, value in ((a, {"B": c, "D": c}), (b, {"B": c + c})):
+        for tensor in model.graph.initializer:
+            if tensor.name in value:
+                tensor.CopyFrom(
+                    numpy_helper.from_array(value[tensor.name], tensor.name)
+                )
+    report = C.certify(a, b)  # no range: there is no tolerance that would be enough
+    assert report.outputs == {"y": C.PROVED_BOUND}
+    assert "at most 0" in report.windows[0].detail
+
+
+@pytest.mark.parametrize("name", sorted(C._GENTLE))
+def test_functions_that_never_make_a_difference_greater(name):
+    lo, hi = C._GENTLE[name]
+    a, b = _off_by(f"y = {name}(d)", 8e-6)
+    assert C.certify(a, b, input_ranges=_BOX).outputs == {"y": C.PROVED_BOUND}
+    # What is assumed of the function, on numbers near and far.
+    model = _model(f"m (double[N,4] x) => (double[N,4] y) {{ y = {name}(x) }}")
+    run = ReferenceEvaluator(model)
+    rng = np.random.default_rng(5)
+    x = rng.standard_normal((20000, 4)) * rng.choice([0.1, 1, 10], (20000, 1))
+    step = rng.uniform(-1, 1, x.shape) * rng.choice([1e-3, 1, 5], (20000, 1))
+    y, z = (run.run(None, {"x": v})[0] for v in (x, x + step))
+    assert np.all((lo <= y) & (y <= hi))
+    assert np.all(np.abs(y - z).max(1) <= np.abs(step).max(1) + 1e-12)

@@ -219,6 +219,7 @@ when certification ran; nothing is written when it was skipped. The values are:
 |---|---|
 | `proved` | Every output was proved equal within `check_atol`/`check_rtol`. The detail names what proved each one: `proved-structural`, `proved-congruence`, `proved-bound`, `proved-smt`, `proved-reduced` or `proved-affine` (see below). |
 | `refuted` | Z3 found an input in the range where the two models differ. Always printed. |
+| `rounded` | Not proved within the tolerance, but the models are operator for operator the same, except that constants of some layers are off by a few float32 roundings. See "Rounding alone" below. |
 | `unproven-no-ranges` | Z3 found a difference, but only for huge inputs and no range was annotated; see below. |
 | `skipped` | Some window was too large for the encoder, used an unsupported op, or timed out, and the zonotope fallback (below) did not prove it either. |
 | `not-run` | The original and simplified models do not have the same inputs/outputs (for example `unused_output`), so they cannot be compared. |
@@ -243,28 +244,49 @@ bare.CopyFrom(model)
 ranges.clear_range(bare)
 sim, _ = onnxsim.simplify(bare, certify=True)
 verdict = {p.key: p.value for p in sim.metadata_props}["onnxsim.certify"]
-assert verdict == "unproven-no-ranges"
+assert verdict == "rounded"
 ```
 
 ```
 Certify: proved (proved-bound)
-Certify: unproven-no-ranges (differs only for very large inputs (rounding of re-computed constants?); annotate input ranges with onnxsim.ranges.set_range to decide)
+Certify: rounded (the same operators, and constants off by at most 1.5 float32 roundings in each layer; annotate input ranges with onnxsim.ranges.set_range to bound the difference of the outputs)
 ```
 
 Folding a BatchNorm into the preceding Conv recomputes the weights as
 `scale / sqrt(var + eps)` times the old ones, which rounds. The folded model therefore
 differs from the original by a tiny amount that grows with the input. Over *unbounded*
 real inputs no fixed tolerance holds, so Z3 correctly finds a counterexample (for the
-model above, at an input of magnitude about `1.2e8`). That is not a bug in the fold, but
-without a range it cannot be told apart from one. When the model carries no range
-annotation at all and every counterexample needs that kind of huge input, the verdict is
-downgraded from `refuted` to `unproven-no-ranges` and nothing is printed. Annotate the
-input and the same fold is `proved`.
+model above, at an input of magnitude about `1.2e8`). That is not a bug in the fold.
+Annotate the input and the same fold is `proved`.
+
+Without a range the verdict is `rounded` when only constants differ, and by no more than a
+few roundings. When that does not apply, no input has a range, and every
+counterexample needs that kind of huge input, the verdict is `unproven-no-ranges` instead of
+`refuted`, and nothing is printed.
 
 The downgrade looks only at annotations on graph **inputs**, because only those bound
 anything certification can use. A model whose only annotation is on an output still has an
-unbounded input, so the same fold is `unproven-no-ranges` (and nothing is printed), not
-`refuted`. An annotation on an output never counts as a range for the input box.
+unbounded input, so the same fold is `rounded` (and nothing is printed), not
+`proved`. An annotation on an output never counts as a range for the input box.
+
+#### Rounding alone: deep networks
+
+A bound on the difference of the outputs grows with every layer, because each layer can in
+theory multiply it by the sum of its weights' magnitudes. For small Conv + BatchNorm + Relu
+blocks it passes the default `check_atol` of 1e-5 after about two of them, and none of the
+tighter methods tried (a bound for each channel or element, linear forms) reaches a third. The difference that inputs chosen to make it large really reach stays near 1e-6.
+
+The verdict `rounded` says something else, which does not depend on the depth or on a range:
+every operator is the same in both models, and in each layer whose constants differ, they are
+off by at most the ratio given, relative to what they are made of. Take one such layer and
+its input in the simplified model. The original layer gives the same output on it up to that
+ratio times the sum of the magnitudes of the terms it adds up. A float32 evaluation of the
+original is allowed errors of that kind too. Machine-checked code confirms each
+layer ([proved-arith.md](proved-arith.md)). More than 16 roundings are not called `rounded`.
+
+It is not `proved`: it does not say how far apart the outputs are. `CertifyReport.rounding`
+has the ratio for each output, also for one that is `refuted`: then rounding alone exceeds the
+tolerance somewhere in the range.
 
 #### When Z3 gives up: the zonotope fallback
 

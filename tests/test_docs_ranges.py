@@ -52,7 +52,7 @@ def test_doc_snippets_run_and_quoted_output_is_real(capsys):
     out = capsys.readouterr().out
     # lines the page shows as output
     assert "Certify: proved (proved-bound)" in out
-    assert "Certify: unproven-no-ranges (differs only for very large inputs" in out
+    assert "Certify: rounded (the same operators, and constants off by at most" in out
     assert "leaves the annotated range" in out
     assert "MatMul_0" in out and "1625600" in out
     assert '{"min": [[[[0.0]], [[-1.0]], [[0.5]]]], "max": 1.0}' in out

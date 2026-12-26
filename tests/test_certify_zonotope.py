@@ -229,7 +229,7 @@ def test_not_attempted_without_ranges(smt_gives_up):
     model = _conv_bn_relu()
     sim, _ = onnxsim.simplify(model, certify=False)
     report = C.certify(model, sim)  # no input_ranges
-    assert report.outputs["y"] == C.SKIPPED
+    assert report.outputs["y"] == C.ROUNDED
     assert "zonotope not used: input 'x' has no range" in report.windows[0].detail
 
 
@@ -241,7 +241,7 @@ def test_model_annotations_do_not_leak_into_the_fallback(smt_gives_up):
     sim, _ = onnxsim.simplify(model, certify=False)
     assert "x" in R.get_ranges(sim)
     report = C.certify(model, sim)
-    assert report.outputs["y"] == C.SKIPPED
+    assert report.outputs["y"] == C.ROUNDED
     assert "has no range" in report.windows[0].detail
 
 
@@ -267,7 +267,7 @@ def test_respects_the_cost_cap(smt_gives_up, monkeypatch):
     sim, _ = onnxsim.simplify(model, certify=False)
     monkeypatch.setattr(C, "_ZONOTOPE_MAX_ELEMENTS", 1)
     report = C.certify(model, sim, input_ranges=_BOX)
-    assert report.outputs["y"] == C.SKIPPED
+    assert report.outputs["y"] == C.ROUNDED
     assert "zonotope not used: too large" in report.windows[0].detail
 
 
@@ -281,7 +281,7 @@ def test_a_failure_inside_the_fallback_never_raises(smt_gives_up, monkeypatch):
     model = _conv_bn_relu()
     sim, _ = onnxsim.simplify(model, certify=False)
     report = C.certify(model, sim, input_ranges=_BOX)
-    assert report.outputs["y"] == C.SKIPPED
+    assert report.outputs["y"] == C.ROUNDED
     assert "failed (RuntimeError: zonotope exploded)" in report.windows[0].detail
 
 
@@ -316,6 +316,12 @@ def test_range_annotations_are_stripped_from_the_models_given_to_zonotope():
 # ---- the unproven-no-ranges fix ---------------------------------------------------------
 
 
+@pytest.fixture
+def no_rounding(monkeypatch):
+    """Without the ``rounded`` verdict, which a folded BatchNorm would have here."""
+    monkeypatch.setattr(onnxsim.certify, "_ROUNDINGS", 0)
+
+
 def _verdict(model, **kw):
     buf = io.StringIO()
     with redirect_stdout(buf):
@@ -324,7 +330,7 @@ def _verdict(model, **kw):
     return meta.get("onnxsim.certify"), buf.getvalue()
 
 
-def test_output_only_annotation_still_downgrades_to_unproven():
+def test_output_only_annotation_still_downgrades_to_unproven(no_rounding):
     model = _conv_bn_relu(layers=1, relu=False)  # a folded BatchNorm, input unbounded
     R.set_range(model, "y", -100.0, 100.0)  # annotated, but only on the OUTPUT
     status, out = _verdict(model)
@@ -332,7 +338,7 @@ def test_output_only_annotation_still_downgrades_to_unproven():
     assert "WARNING" not in out  # not printed as a refutation
 
 
-def test_no_annotation_at_all_is_unchanged():
+def test_no_annotation_at_all_is_unchanged(no_rounding):
     status, out = _verdict(_conv_bn_relu(layers=1, relu=False))
     assert status == "unproven-no-ranges" and "WARNING" not in out
 
@@ -344,7 +350,7 @@ def test_input_annotation_still_proves_it_even_with_an_output_annotation():
     assert _verdict(model)[0] == "proved"
 
 
-def test_output_annotation_does_not_count_as_an_input_range():
+def test_output_annotation_does_not_count_as_an_input_range(no_rounding):
     model = _conv_bn_relu(layers=1, relu=False)
     R.set_range(model, "y", -100.0, 100.0)
     sim, _ = onnxsim.simplify(model, certify=False)
