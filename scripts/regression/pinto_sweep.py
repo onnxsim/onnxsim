@@ -66,9 +66,13 @@ def _session(model, optimize=True):
 
 
 def _random_feeds(session, fill):
-    """Inputs with ``fill`` for each dynamic size that has no better guess."""
+    """Inputs with ``fill`` for each dynamic size that has no better guess.
+
+    ``fill`` is a height and a width, the width being for the last axis.
+    """
     import numpy as np
 
+    height, width = fill
     rng = np.random.default_rng(0)
     types = {"float": "f4", "double": "f8", "float16": "f2", "bool": "?"}
     feeds = {}
@@ -82,7 +86,7 @@ def _random_feeds(session, fill):
             elif axis == 1 and len(i.shape) == 4:
                 shape.append(3)
             else:
-                shape.append(fill)
+                shape.append(width if axis == len(i.shape) - 1 else height)
         kind = i.type[len("tensor(") : -1]
         scale = 255 if kind == "uint8" else 1
         value = np.asarray(rng.random(shape) * scale)
@@ -220,7 +224,10 @@ def _child_original(path, tmp):
         result["producer"] = f"{model.producer_name} {model.producer_version}"
         session = _session(path)
         error = None
-        for fill in (256, 64, 8, 1, 128, 224, 320, 512, 640):
+        # Some models only take the size they were exported for, and may crash
+        # with a small one, so 480x640 comes before those.
+        square = [(n, n) for n in (64, 8, 1, 128, 224, 320, 512, 640)]
+        for fill in ((256, 256), (480, 640), *square):
             feeds = _random_feeds(session, fill)
             try:
                 outputs = session.run(None, feeds)
@@ -405,6 +412,9 @@ def _run_folder(folder, url, size, args, gate):
                             "simplify", path, tool, f"{tmp}/io", timeout=200
                         )
             result["models"].append(model)
+    # Says nothing about the models, so the archive is to be tried again.
+    if "No space left on device" in json.dumps(result["models"]):
+        result.setdefault("error", "No space left on device")
     return result
 
 
