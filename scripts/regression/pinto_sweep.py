@@ -5,8 +5,9 @@
     python pinto_sweep.py report results.jsonl
 
 For every folder of the zoo, this downloads its smallest archive (with
-``--all-archives``, each of them), if that is no larger than ``--max-mb``, and keeps only the ONNX files. Of those it takes up to
-``--models`` whose graphs differ, as most are one graph at many resolutions.
+``--all-archives``, each of them), if that is no larger than ``--max-mb``, and
+keeps only the ONNX files. Of those it takes up to ``--models`` whose graphs
+differ, as most are one graph at many resolutions.
 ``--sizes`` takes each graph twice, with its smallest and its largest inputs.
 Each must give the same outputs in ONNX Runtime before and after
 ``onnxsim.simplify()``; "rounding" stands for a difference no larger than what
@@ -123,8 +124,8 @@ def _input_size(path):
     )
 
 
-def _missing_data(path):
-    """The files with weights of a model that are not there."""
+def _data(path):
+    """The files with weights that a model refers to."""
     import onnx
     from onnx.external_data_helper import ExternalDataInfo, uses_external_data
 
@@ -132,24 +133,36 @@ def _missing_data(path):
         graph = onnx.load(path, load_external_data=False).graph
     except Exception:  # noqa: BLE001 - reported when the model is run
         return set()
-    names = {
-        ExternalDataInfo(t).location for t in graph.initializer if uses_external_data(t)
+    return {
+        Path(path).with_name(ExternalDataInfo(t).location)
+        for t in graph.initializer
+        if uses_external_data(t)
     }
-    return {n for n in names if not Path(path).with_name(n).exists()}
+
+
+def _missing_data(path):
+    return {f for f in _data(path) if not f.exists()}
+
+
+class _Input:
+    """Standard input, counting what is read."""
+
+    size = 0
+
+    def read(self, n=-1):
+        data = sys.stdin.buffer.read(n)
+        self.size += len(data)
+        return data
+
+
+def _is_model(member):
+    name = Path(member.name).name
+    return member.isfile() and name.endswith(".onnx") and not name.startswith("._")
 
 
 def _child_stream(folder, count, megabytes):
     """Unpack an archive from stdin until ``count`` distinct graphs are found."""
-
-    class Input:
-        size = 0
-
-        def read(self, n=-1):
-            data = sys.stdin.buffer.read(n)
-            self.size += len(data)
-            return data
-
-    source = Input()
+    source = _Input()
     result = {"files": 0, "picked": [], "complete": False}
     seen = set()
     try:
@@ -159,15 +172,10 @@ def _child_stream(folder, count, megabytes):
                     break
                 if len(seen) == count and not any(map(_missing_data, result["picked"])):
                     break
-                name = Path(member.name).name
-                if name.endswith(DATA) and member.isfile():
+                if member.name.endswith(DATA) and member.isfile():
                     archive.extract(member, folder, filter="data")
                     continue
-                if len(seen) == count:
-                    continue
-                if not name.endswith(".onnx") or name.startswith("._"):
-                    continue
-                if not member.isfile():
+                if len(seen) == count or not _is_model(member):
                     continue
                 result["files"] += 1
                 archive.extract(member, folder, filter="data")
@@ -184,6 +192,49 @@ def _child_stream(folder, count, megabytes):
         result["error"] = f"{type(e).__name__}: {e}"[:300]
     result["graphs"] = len(seen)
     result["read_mb"] = round(source.size / 1e6)
+    return result
+
+
+def _child_ends(folder):
+    """Unpack from stdin each distinct graph with its smallest and largest inputs.
+
+    Others are deleted at once, as a whole archive may not fit on the disk.
+    """
+    source = _Input()
+    result = {"files": 0, "complete": False}
+    kept = {}  # The smallest and the largest (input size, file size, path) of a graph.
+    data = {}  # The files with weights of each of those.
+    unwanted = set()  # The weights of deleted models, which may come after those.
+    try:
+        with tarfile.open(fileobj=source, mode="r|gz") as archive:
+            for member in archive:
+                path = Path(folder, member.name)
+                if member.name.endswith(DATA) and member.isfile():
+                    if path not in unwanted:
+                        archive.extract(member, folder, filter="data")
+                    continue
+                if not _is_model(member):
+                    continue
+                result["files"] += 1
+                archive.extract(member, folder, filter="data")
+                model = (_input_size(path), path.stat().st_size, str(path))
+                data[model] = _data(path)
+                graph = _graph(path)
+                same = {model, *kept.get(graph, ())}
+                kept[graph] = (min(same), max(same))
+                gone = same - {*kept[graph]}
+                for other in gone:
+                    unwanted |= data.pop(other)
+                    Path(other[2]).unlink()
+                used = {file for files in data.values() for file in files}
+                unwanted -= used
+                for file in unwanted:
+                    file.unlink(missing_ok=True)
+        result["complete"] = True
+    except Exception as e:  # noqa: BLE001
+        result["error"] = f"{type(e).__name__}: {e}"[:300]
+    result["graphs"] = len(kept)
+    result["picked"] = [m[2] for k in kept.values() for m in dict.fromkeys(k)]
     return result
 
 
@@ -391,20 +442,17 @@ def _size(url):
 def _run_folder(folder, url, size, args, gate):
     result = {"folder": folder, "url": url, "mb": round(size / 1e6), "models": []}
     with tempfile.TemporaryDirectory(dir=args.work) as tmp:
-        if args.read_mb:
+        if args.read_mb or (args.sizes and not args.models):
             curl = subprocess.Popen(
                 ["curl", "-sSfL", "--retry", "3", "-m", "7200", url],
                 stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL,
             )
-            listing = _call(
-                "stream",
-                tmp,
-                args.models,
-                args.read_mb,
-                timeout=7200,
-                stdin=curl.stdout,
-            )
+            if args.read_mb:
+                child = ("stream", tmp, args.models, args.read_mb)
+            else:
+                child = ("ends", tmp)
+            listing = _call(*child, timeout=7200, stdin=curl.stdout)
             curl.kill()
             curl.wait()
             result["complete"] = listing.get("complete")
@@ -559,6 +607,8 @@ def main():
         elif function == "stream":
             folder, count, megabytes = arguments
             result = _child_stream(folder, int(count), float(megabytes))
+        elif function == "ends":
+            result = _child_ends(*arguments)
         elif function == "original":
             result = _child_original(*arguments)
         elif function == "check":
