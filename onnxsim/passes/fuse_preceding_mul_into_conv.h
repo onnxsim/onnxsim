@@ -34,12 +34,15 @@
 // group count since a uniform scale is group-agnostic. Only Conv (not
 // ConvTranspose) is handled: ConvTranspose's weight layout puts the input
 // channel on axis 0 with a different broadcast shape.
+//
+// The Mul by 0.5 that ends a GELU stays, see IsLastNodeOfErfGelu.
 
 #include <vector>
 
 #include "onnx/common/assertions.h"
 #include "onnxoptimizer/pass.h"
 #include "onnxoptimizer/passes/pass_util.h"
+#include "passes/fuse_gelu.h"
 
 namespace ONNX_NAMESPACE {
 namespace optimization {
@@ -85,7 +88,7 @@ struct FusePrecedingMulIntoConv final : public PredicateBasedPass {
         !IsConstantTensor(use.user, 1)) {
       return false;
     }
-    return ScaleOperandIndex(n) >= 0;
+    return ScaleOperandIndex(n) >= 0 && !IsLastNodeOfErfGelu(n);
   }
 
   bool runTransform(Node* n, Graph& graph,

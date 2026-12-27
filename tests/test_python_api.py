@@ -806,6 +806,45 @@ def test_custom_trt_op_does_not_block_surrounding_simplification():
     assert op_types.count("BatchedNMS_TRT") == 1
 
 
+@pytest.mark.parametrize("check_n", [0, 1])
+def test_layer_normalization_before_its_opset_is_simplified(check_n):
+    # ONNX has LayerNormalization since opset 17, but ONNX Runtime accepts it at
+    # any opset, and its transformer optimizer inserts it into older models.
+    pytest.importorskip("onnxruntime")
+    model = parser.parse_model(
+        """
+        <
+          ir_version: 6,
+          opset_import: ["": 11]
+        >
+        g (float[2,4] x) => (float[2,4] y)
+        <float[4] scale = {1.0, 2.0, 3.0, 4.0}, float[4] bias = {0.0, 1.0, 0.0, 1.0}>
+        {
+          x_id = Identity(x)
+          norm = LayerNormalization<axis = -1>(x_id, scale, bias)
+          y = Relu(norm)
+        }
+        """
+    )
+    sim_model, check_ok = onnxsim.simplify(model, check_n=check_n)
+    assert check_ok
+    assert [n.op_type for n in sim_model.graph.node] == ["LayerNormalization", "Relu"]
+
+
+def test_other_operators_before_their_opset_are_rejected():
+    model = parser.parse_model(
+        """
+        <
+          ir_version: 6,
+          opset_import: ["": 11]
+        >
+        g (float[2,4] x) => (float[2,4] y) { y = Gelu(x) }
+        """
+    )
+    with pytest.raises(onnx.checker.ValidationError, match="Gelu"):
+        onnxsim.simplify(model)
+
+
 def _register_custom_onnx_schema(op_type, domain, since_version=1):
     # Register a custom operator schema in the Python ``onnx`` module the same
     # way a user would to teach onnx about their custom operator (GitHub issue

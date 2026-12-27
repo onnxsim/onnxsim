@@ -30,6 +30,7 @@
 #include "onnx/common/assertions.h"
 #include "onnxoptimizer/pass.h"
 #include "onnxoptimizer/passes/pass_util.h"
+#include "passes/fuse_gelu.h"
 
 namespace ONNX_NAMESPACE {
 namespace optimization {
@@ -176,7 +177,9 @@ struct FuseConsecutiveMul final : public PredicateBasedPass {
     if (other->uses().size() != 1) {
       return false;
     }
-    return SoleConstantInput(other->node()) >= 0;
+    // The Mul by 0.5 that ends a GELU stays, for the GELU to be recognized.
+    return SoleConstantInput(other->node()) >= 0 &&
+           !IsLastNodeOfErfGelu(other->node());
   }
 
   bool runTransform(Node* n, Graph& graph,

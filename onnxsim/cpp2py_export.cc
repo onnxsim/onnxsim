@@ -18,6 +18,7 @@
 #include <cctype>
 #include <cmath>
 #include <cstdint>
+#include <limits>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -53,16 +54,51 @@ using namespace nanobind::literals;
 // onnx_simplifier.py's external-data fallback relies on this being a
 // ValueError.
 template <typename Proto>
+[[noreturn]] static void ThrowNotSerializable(const Proto& proto) {
+  throw py::value_error(("failed to serialize the resulting " +
+                         std::string(proto.GetTypeName()) + " (" +
+                         std::to_string(proto.ByteSizeLong()) +
+                         " bytes; protobuf's limit is 2 GiB)")
+                            .c_str());
+}
+
+template <typename Proto>
 static std::string Serialize(const Proto& proto) {
   std::string bytes;
-  if (!proto.SerializeToString(&bytes)) {
-    throw py::value_error(("failed to serialize the resulting " +
-                           std::string(proto.GetTypeName()) + " (" +
-                           std::to_string(proto.ByteSizeLong()) +
-                           " bytes; protobuf's limit is 2 GiB)")
-                              .c_str());
+  if (!proto.SerializeToString(&bytes)) ThrowNotSerializable(proto);
+  return bytes;
+}
+
+// Like ``Serialize``, but straight into a Python ``bytes``, which a large model
+// would otherwise need the memory for twice.
+template <typename Proto>
+static py::bytes SerializeToPyBytes(const Proto& proto) {
+  const size_t size = proto.ByteSizeLong();
+  if (size > static_cast<size_t>(std::numeric_limits<int>::max())) {
+    ThrowNotSerializable(proto);
+  }
+  PyObject* raw =
+      PyBytes_FromStringAndSize(nullptr, static_cast<Py_ssize_t>(size));
+  if (raw == nullptr) throw py::python_error();
+  py::bytes bytes = py::steal<py::bytes>(raw);
+  if (!proto.SerializeToArray(PyBytes_AsString(raw), static_cast<int>(size))) {
+    ThrowNotSerializable(proto);
   }
   return bytes;
+}
+
+// Parses ``source``, a Python ``onnx.ModelProto`` or one serialized to
+// ``bytes``. The bytes made from the former are gone when this returns, while a
+// caller that passes them itself holds them until its call is over.
+static void ParseModel(onnx::ModelProto* model, py::handle source) {
+  const py::bytes bytes =
+      py::isinstance<py::bytes>(source)
+          ? py::borrow<py::bytes>(source)
+          : py::cast<py::bytes>(source.attr("SerializeToString")());
+  if (bytes.size() > static_cast<size_t>(std::numeric_limits<int>::max())) {
+    throw py::value_error("Message larger than 2GiB");
+  }
+  onnx::ParseProtoFromBytes(model, bytes.c_str(), bytes.size());
 }
 
 // nanobind type casters converting Python ``onnx`` protobuf messages (any
@@ -4392,8 +4428,7 @@ NB_MODULE(onnxsim_cpp2py_export, m) {
 
   m.def(
        "simplify",
-       [](std::shared_ptr<PyModelExecutor> executor,
-          const py::bytes& model_proto_bytes,
+       [](std::shared_ptr<PyModelExecutor> executor, py::handle model_proto,
           std::optional<std::vector<std::string>> skip_optimizers,
           bool constant_folding, bool shape_inference,
           size_t tensor_size_threshold, std::optional<int> target_opset_version,
@@ -4408,10 +4443,9 @@ NB_MODULE(onnxsim_cpp2py_export, m) {
          // force env initialization to register opset
          InitEnv();
          ONNX_NAMESPACE::ModelProto model;
-         ParseProtoFromBytes(&model, model_proto_bytes.c_str(),
-                             model_proto_bytes.size());
+         ParseModel(&model, model_proto);
          // ``model`` is this lambda's own local, parsed fresh from
-         // ``model_proto_bytes`` and never read again after this call --
+         // ``model_proto`` and never read again after this call --
          // exactly the case SimplifyConsumeInput's doc comment calls out as
          // safe, and it does not touch the caller's own Python object (which
          // was only ever serialized *from*, not aliased). See
@@ -4423,11 +4457,9 @@ NB_MODULE(onnxsim_cpp2py_export, m) {
              include_inline_functions, mutable_initializer,
              overwrite_input_shapes, unused_output, extra_optimizers,
              include_subgraph);
-         std::string out;
-         out = Serialize(result);
-         return py::bytes(out.data(), out.size());
+         return SerializeToPyBytes(result);
        },
-       "executor"_a, "model_bytes"_a, "skip_optimizers"_a.none(),
+       "executor"_a, "model"_a, "skip_optimizers"_a.none(),
        "constant_folding"_a = true, "shape_inference"_a = true,
        "tensor_size_threshold"_a, "target_opset_version"_a.none(),
        "rewriter"_a.none(), "initializers_as_constants"_a = true,

@@ -33,6 +33,35 @@ namespace ONNX_NAMESPACE {
 namespace optimization {
 namespace onnxsim_passes {
 
+// Whether `n` is the last node of the exact-erf GELU, ``(X * (Erf(..) + 1)) *
+// 0.5``, going by its operators only: runtimes accept constants that are off by
+// a rounding, which TryMatch below does not. Merging that constant into a
+// later node would leave a graph in which neither fuse_gelu nor the runtime
+// (e.g. ONNX Runtime's GeluFusion) finds the GELU, which costs far more than
+// the Mul saves.
+inline bool IsLastNodeOfErfGelu(const Node* n) {
+  if (n->kind() != kMul || n->inputs().size() != 2) {
+    return false;
+  }
+  for (int half = 0; half < 2; ++half) {
+    const Node* product = n->input(1 - half)->node();
+    if (!IsConstantTensor(n->input(half)) || product->kind() != kMul) {
+      continue;
+    }
+    for (const Value* sum : product->inputs()) {
+      if (sum->node()->kind() != kAdd) {
+        continue;
+      }
+      for (const Value* erf : sum->node()->inputs()) {
+        if (erf->node()->kind() == Symbol("Erf")) {
+          return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
 struct FuseGelu final : public PredicateBasedPass {
   explicit FuseGelu()
       : PredicateBasedPass(PassType::Fuse, PassEfficiency::Complete,

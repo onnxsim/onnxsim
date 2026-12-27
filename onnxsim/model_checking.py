@@ -103,13 +103,17 @@ def _with_fixed_random_seeds(
 
 
 def _custom_default_domain_ops(model: onnx.ModelProto) -> Set[str]:
-    """Return op types in the default ONNX domain that have no ONNX schema.
+    """Return op types in the default ONNX domain without a schema at its opset.
 
     These are custom operators such as TensorRT plugins (e.g. ``BatchedNMS_TRT``)
     that were exported into the default domain. ``onnx.checker.check_model``
     rejects such a model with "No Op registered for <op> with domain_version of
     <n>" (GitHub issues #107, #220). onnxsim preserves these ops unchanged, so
     the checker error about them is expected and tolerated.
+
+    ``LayerNormalization`` counts as one before opset 17, which added it to ONNX:
+    ONNX Runtime accepts it at any opset, and its transformer optimizer inserts it
+    without raising a model's opset. Other operators that are too new stay errors.
     """
     try:
         known = {
@@ -118,6 +122,8 @@ def _custom_default_domain_ops(model: onnx.ModelProto) -> Set[str]:
         }
     except Exception:
         known = set()
+    if any(o.domain in ("", "ai.onnx") and o.version < 17 for o in model.opset_import):
+        known.discard(("", "LayerNormalization"))
     custom_ops = set()
     for node in _iter_graph_nodes(model.graph):
         if node.domain in ("", "ai.onnx") and ("", node.op_type) not in known:
@@ -328,7 +334,7 @@ def compare(
         if custom_ops and any(op in message for op in custom_ops):
             print(
                 "The model contains custom operator(s) {} in the default ONNX "
-                "domain (e.g. a TensorRT plugin). They are preserved unchanged "
+                "domain (e.g. a TensorRT plugin) or its opset. They are preserved unchanged "
                 "and skipped during model checking.".format(sorted(custom_ops))
             )
         else:
