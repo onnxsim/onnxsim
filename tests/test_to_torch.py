@@ -383,6 +383,48 @@ def test_exact_attention_with_causal_cache(three_d, mask_type):
     torch.testing.assert_close(present_v, values)
 
 
+@pytest.mark.parametrize(
+    "causal, mask_type, expected",
+    [
+        (1, None, [[2.0, 3.0], [4.0, 5.0], [0.0, 1.0]]),
+        (0, None, [[3.0, 3.0], [5.0, 5.0], [1.0, 1.0]]),
+        (1, "bool", [[3.0, 4.0], [5.0, 6.0], [0.0, 0.0]]),
+        (0, "float", [[2.5, 2.5], [13 / 3, 13 / 3], [1.0, 1.0]]),
+    ],
+)
+def test_exact_attention_external_cache(causal, mask_type, expected):
+    # A mask may stop at the last valid key, before the end of the cache.
+    arg = f", {mask_type}[2, 5] mask" if mask_type else ""
+    model = parser.parse_model(
+        f"""
+        <ir_version: 10, opset_import: ["": 24]>
+        g (float[3, 2, 2, 8] q, float[3, 1, 6, 8] k, float[3, 1, 6, 8] v{arg}, int64[3] valid)
+          => (float[3, 2, 2, 8] y)
+        {{
+          y = Attention<is_causal = {causal}>(q, k, v, {"mask" if mask_type else ""}, , , valid)
+        }}
+        """
+    )
+    mod = onnx_to_torch(
+        model,
+        inputs=[i.name for i in model.graph.input],
+        outputs=["y"],
+        attention="exact",
+        strip_kv_cache=False,
+    )
+    # Zero scores average the visible odd numbers. For the last sequence,
+    # the first causal query has no visible key and must return zero.
+    q = torch.zeros(3, 2, 2, 8)
+    v = torch.arange(1.0, 12.0, 2.0).view(1, 1, 6, 1).expand(3, 1, 6, 8)
+    mask = []
+    if mask_type == "bool":
+        mask = [torch.tensor([[False, True, True, True, True]]).expand(2, 5)]
+    elif mask_type == "float":
+        mask = [torch.tensor([[2.0, 1.0, 1.0, 1.0, 1.0]]).log().expand(2, 5)]
+    (y,) = mod(q, torch.zeros_like(v), v, *mask, torch.tensor([3, 5, 1]))
+    torch.testing.assert_close(y, torch.tensor(expected)[:, None, :, None].expand_as(q))
+
+
 def test_unsupported_op_is_named():
     model = parser.parse_model(
         """
