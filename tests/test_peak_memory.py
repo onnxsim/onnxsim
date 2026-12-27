@@ -25,7 +25,7 @@ def peak():  # Unlike ru_maxrss, this does not start from that of the parent.
 size = os.path.getsize(sys.argv[1])
 before = peak()
 model = onnx.load(sys.argv[1])
-_, ok = onnxsim.simplify(model)
+_, ok = onnxsim.simplify(model, check_n=int(sys.argv[2]))
 assert ok
 print((peak() - before) / size)
 """
@@ -67,24 +67,29 @@ def _simplify_binding(source):
     reason="free-threaded Python keeps freed memory, so a process's memory does "
     "not show it; test_binding_frees_the_serialized_model covers it there",
 )
-def test_simplify_holds_few_copies_of_the_weights(tmp_path):
+@pytest.mark.parametrize("check_n, copies", [(0, 4), (1, 4.5)])
+def test_simplify_holds_few_copies_of_the_weights(tmp_path, check_n, copies):
     """The caller's model, the simplified one and its serialized form: 3 copies.
 
     The serialized original and a second copy of the result used to add two.
+    Checking serializes a model once more (two copies while it does); giving
+    onnxruntime those bytes instead of a file used to add a fifth.
     """
+    if check_n:
+        pytest.importorskip("onnxruntime")
     path = tmp_path / "model.onnx"
     onnx.save(_matmuls(layers=32, width=1000), path)
     # AddressSanitizer, if this runs under it, must not hold on to freed memory.
     asan = "quarantine_size_mb=0:thread_local_quarantine_size_kb=0"
     options = [o for o in (os.environ.get("ASAN_OPTIONS"), asan) if o]
     run = subprocess.run(
-        [sys.executable, "-c", _CHILD, str(path)],
+        [sys.executable, "-c", _CHILD, str(path), str(check_n)],
         capture_output=True,
         text=True,
         env={**os.environ, "ASAN_OPTIONS": ":".join(options)},
     )
     assert run.returncode == 0, run.stderr
-    assert float(run.stdout.split()[-1]) < 4
+    assert float(run.stdout.split()[-1]) < copies
 
 
 def test_binding_frees_the_serialized_model():

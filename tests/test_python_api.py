@@ -2447,3 +2447,23 @@ def test_simplify_preserves_graph_io_metadata_props():
             "onnxsim.pytree": "out/1",
             "onnxsim.note": "dropped",
         }
+
+
+def test_check_passes_large_models_as_files(monkeypatch):
+    ort = pytest.importorskip("onnxruntime")
+    model = onnx.parser.parse_model(
+        """<ir_version: 8, opset_import: ["": 17]>
+        g (float[2] x) => (float[2] y) { a = Identity(x) y = Relu(a) }"""
+    )
+    sources = []
+    real = ort.InferenceSession
+
+    def session(source, *args, **kwargs):
+        sources.append(type(source))
+        return real(source, *args, **kwargs)
+
+    monkeypatch.setattr(ort, "InferenceSession", session)
+    monkeypatch.setattr(onnxsim.backend, "FILE_BACKED_MODEL_BYTES", 0)
+    _, ok = onnxsim.simplify(model, check_n=1)
+    assert ok
+    assert sources[-2:] == [str, str]

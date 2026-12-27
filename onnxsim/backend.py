@@ -6,9 +6,21 @@ onnxruntime becomes an optional dependency (installing onnxruntime is
 sometimes harmful, see https://github.com/onnxsim/onnxsim/issues/441).
 """
 
+import contextlib
 import os
+import tempfile
 from collections import OrderedDict
-from typing import Any, Dict, List, Optional, Sequence, Tuple, Union, cast
+from typing import (
+    Any,
+    Dict,
+    Iterator,
+    List,
+    Optional,
+    Sequence,
+    Tuple,
+    Union,
+    cast,
+)
 
 import numpy as np
 import onnx
@@ -33,6 +45,46 @@ Provider = Union[str, Tuple[str, Dict[str, object]]]
 # available and deterministic, which keeps folding results stable regardless of
 # the machine onnxsim happens to run on.
 DEFAULT_PROVIDERS: List[str] = ["CPUExecutionProvider"]
+
+
+# From this size on, a ModelProto reaches onnxruntime and onnx's checker as a file.
+FILE_BACKED_MODEL_BYTES = 64 * 1024 * 1024
+
+
+@contextlib.contextmanager
+def file_if_large(
+    model: Union[str, bytes, onnx.ModelProto],
+) -> Iterator[Union[str, bytes, onnx.ModelProto]]:
+    """Yield a large ``model`` as the path of a temporary file, to save memory.
+
+    onnxruntime's session keeps the bytes it is given next to its own copy of
+    the weights, and ``onnx.checker`` serializes a ModelProto and then parses
+    it while still holding the bytes. A file avoids both. Anything else is
+    yielded unchanged: a small model, one that is not a ModelProto, one whose
+    external data is found relative to the working directory, or one that there
+    is no room to write out.
+    """
+    if (
+        not _HAS_ONNXRUNTIME  # The reference evaluator would load the file again.
+        or not isinstance(model, onnx.ModelProto)
+        or model.ByteSize() < FILE_BACKED_MODEL_BYTES
+        or any(
+            t.data_location == onnx.TensorProto.EXTERNAL
+            for t in model.graph.initializer
+        )
+    ):
+        yield model
+        return
+    with contextlib.ExitStack() as stack:
+        try:
+            directory = stack.enter_context(tempfile.TemporaryDirectory())
+            path = os.path.join(directory, "model.onnx")
+            with open(path, "wb") as f:
+                f.write(model.SerializeToString())
+        except OSError:
+            yield model
+        else:
+            yield path
 
 
 def has_onnxruntime() -> bool:
@@ -293,13 +345,14 @@ def _run_with_onnxruntime(
         # default prefix ("onnxruntime_profile_") is used instead.
         if hasattr(sess_options, "profile_file_prefix"):
             sess_options.profile_file_prefix = ort_profile_prefix
-    if isinstance(model, onnx.ModelProto):
-        model = model.SerializeToString()
-    sess = rt.InferenceSession(
-        model,
-        sess_options=sess_options,
-        providers=list(providers),
-    )
+    with file_if_large(model) as source:
+        if isinstance(source, onnx.ModelProto):
+            source = source.SerializeToString()
+        sess = rt.InferenceSession(
+            source,
+            sess_options=sess_options,
+            providers=list(providers),
+        )
     if output_names is None:
         output_names = [x.name for x in sess.get_outputs()]
     run_options = rt.RunOptions()

@@ -310,103 +310,109 @@ def compare(
 
     if input_shapes is None:
         input_shapes = {}
-    try:
-        onnx.checker.check_model(model_opt)
-    except onnx.checker.ValidationError as e:
-        # A model containing a custom op in the default ONNX domain (e.g. a
-        # TensorRT plugin like BatchedNMS_TRT) fails validation with "No Op
-        # registered for <op> ...". onnxsim preserves such ops unchanged, so
-        # tolerate that specific error instead of failing (GitHub issues #107,
-        # #220). Any other validation error is a genuine problem and re-raised.
-        # This is the one spot that needs a real ModelProto to walk the graph --
-        # rare enough (only reached on a validation failure) that materializing
-        # one here, if the caller instead handed us bytes/a path to save the
-        # checker a re-serialize on the common (no-error) path, costs nothing
-        # that matters.
-        if isinstance(model_opt, onnx.ModelProto):
-            model_opt_proto = model_opt
-        elif isinstance(model_opt, bytes):
-            model_opt_proto = onnx.load_from_string(model_opt)
-        else:
-            model_opt_proto = onnx.load(model_opt)
-        custom_ops = _custom_default_domain_ops(model_opt_proto)
-        message = str(e)
-        if custom_ops and any(op in message for op in custom_ops):
-            print(
-                "The model contains custom operator(s) {} in the default ONNX "
-                "domain (e.g. a TensorRT plugin) or its opset. They are preserved unchanged "
-                "and skipped during model checking.".format(sorted(custom_ops))
-            )
-        else:
-            raise
-    # Only models with Random* ops pay for the extra per-trial copy below; the
-    # overwhelming majority of models have none and this check is a cheap,
-    # structure-only scan. Skipped entirely when n_times == 0: the loop below
-    # never runs, and model_ori may already be None at that point (the caller
-    # frees it once check_n == 0 makes it unnecessary).
-    needs_seeding = n_times > 0 and (
-        _has_unseeded_random_ops(model_opt) or _has_unseeded_random_ops(model_ori)
-    )
-    warned_ranges: set = set()
-    for i in range(n_times):
-        print(f"Checking {i}/{n_times}...")
-        if input_data is None:
-            inputs = generate_rand_input(model_opt, input_shapes=input_shapes)
-        else:
-            inputs = input_data
-        if needs_seeding:
-            trial_ori = _with_fixed_random_seeds(model_ori, float(i))
-            trial_opt = _with_fixed_random_seeds(model_opt, float(i))
-        else:
-            trial_ori = model_ori
-            trial_opt = model_opt
-        res_ori = forward(trial_ori, inputs, custom_lib)
-        res_opt = forward(trial_opt, inputs, custom_lib)
-        if verbose:
-            # An annotated output range is a promise about real use: say so when a
-            # model leaves it. Reported once per tensor and side; never fails the check.
-            for side, res, mdl in (
-                ("original", res_ori, model_ori),
-                ("simplified", res_opt, model_opt),
-            ):
-                if isinstance(mdl, onnx.ModelProto):
-                    for msg in _ranges.check_outputs(_ranges.get_ranges(mdl), res):
-                        if (side, msg.split(":")[0]) not in warned_ranges:
-                            warned_ranges.add((side, msg.split(":")[0]))
-                            print(f"WARNING: {side} model output {msg}")
+    # Large models are written out once, here, before any session exists: memory
+    # that a finished session leaves behind would add to that of serializing.
+    with (
+        backend.file_if_large(model_opt) as source_opt,
+        backend.file_if_large(model_ori if n_times > 0 else None) as source_ori,
+    ):
+        try:
+            onnx.checker.check_model(source_opt)
+        except onnx.checker.ValidationError as e:
+            # A model containing a custom op in the default ONNX domain (e.g. a
+            # TensorRT plugin like BatchedNMS_TRT) fails validation with "No Op
+            # registered for <op> ...". onnxsim preserves such ops unchanged, so
+            # tolerate that specific error instead of failing (GitHub issues #107,
+            # #220). Any other validation error is a genuine problem and re-raised.
+            # This is the one spot that needs a real ModelProto to walk the graph --
+            # rare enough (only reached on a validation failure) that materializing
+            # one here, if the caller instead handed us bytes/a path to save the
+            # checker a re-serialize on the common (no-error) path, costs nothing
+            # that matters.
+            if isinstance(model_opt, onnx.ModelProto):
+                model_opt_proto = model_opt
+            elif isinstance(model_opt, bytes):
+                model_opt_proto = onnx.load_from_string(model_opt)
+            else:
+                model_opt_proto = onnx.load(model_opt)
+            custom_ops = _custom_default_domain_ops(model_opt_proto)
+            message = str(e)
+            if custom_ops and any(op in message for op in custom_ops):
+                print(
+                    "The model contains custom operator(s) {} in the default ONNX "
+                    "domain (e.g. a TensorRT plugin) or its opset. They are preserved unchanged "
+                    "and skipped during model checking.".format(sorted(custom_ops))
+                )
+            else:
+                raise
+        # Only models with Random* ops pay for the extra per-trial copy below; the
+        # overwhelming majority of models have none and this check is a cheap,
+        # structure-only scan. Skipped entirely when n_times == 0: the loop below
+        # never runs, and model_ori may already be None at that point (the caller
+        # frees it once check_n == 0 makes it unnecessary).
+        needs_seeding = n_times > 0 and (
+            _has_unseeded_random_ops(model_opt) or _has_unseeded_random_ops(model_ori)
+        )
+        warned_ranges: set = set()
+        for i in range(n_times):
+            print(f"Checking {i}/{n_times}...")
+            if input_data is None:
+                inputs = generate_rand_input(model_opt, input_shapes=input_shapes)
+            else:
+                inputs = input_data
+            if needs_seeding:
+                trial_ori = _with_fixed_random_seeds(model_ori, float(i))
+                trial_opt = _with_fixed_random_seeds(model_opt, float(i))
+            else:
+                trial_ori = source_ori
+                trial_opt = source_opt
+            res_ori = forward(trial_ori, inputs, custom_lib)
+            res_opt = forward(trial_opt, inputs, custom_lib)
+            if verbose:
+                # An annotated output range is a promise about real use: say so when a
+                # model leaves it. Reported once per tensor and side; never fails the check.
+                for side, res, mdl in (
+                    ("original", res_ori, model_ori),
+                    ("simplified", res_opt, model_opt),
+                ):
+                    if isinstance(mdl, onnx.ModelProto):
+                        for msg in _ranges.check_outputs(_ranges.get_ranges(mdl), res):
+                            if (side, msg.split(":")[0]) not in warned_ranges:
+                                warned_ranges.add((side, msg.split(":")[0]))
+                                print(f"WARNING: {side} model output {msg}")
 
-        for name in res_opt.keys():
-            # equal_nan=True: a NaN produced at the same position by *both*
-            # models is not evidence that anything changed -- it just means the
-            # model itself is undefined at this (random) input, e.g. a Div by
-            # zero. Without it, NaN != NaN made such inputs report a bogus
-            # "changes after optimization" (GitHub issue #1285). It only ever
-            # equates NaN with NaN: a NaN in one output where the other holds a
-            # number is still a mismatch, and so is +Inf vs -Inf or Inf vs any
-            # finite value (np.allclose compares infinities exactly by default,
-            # which is already the behaviour we want for them).
-            if not np.allclose(
-                res_opt[name], res_ori[name], rtol=rtol, atol=atol, equal_nan=True
-            ):
-                if verbose:
-                    print(
-                        "Tensor {} changes after optimization. The max diff is {}.".format(
-                            name, np.max(np.abs(res_opt[name] - res_ori[name]))
-                        )
-                    )
-                    if _has_one_sided_nan(res_opt[name], res_ori[name]):
-                        # The max diff is NaN in this case, which reads exactly
-                        # like the (now tolerated) both-sides-NaN case. Say
-                        # which one it actually is.
+            for name in res_opt.keys():
+                # equal_nan=True: a NaN produced at the same position by *both*
+                # models is not evidence that anything changed -- it just means the
+                # model itself is undefined at this (random) input, e.g. a Div by
+                # zero. Without it, NaN != NaN made such inputs report a bogus
+                # "changes after optimization" (GitHub issue #1285). It only ever
+                # equates NaN with NaN: a NaN in one output where the other holds a
+                # number is still a mismatch, and so is +Inf vs -Inf or Inf vs any
+                # finite value (np.allclose compares infinities exactly by default,
+                # which is already the behaviour we want for them).
+                if not np.allclose(
+                    res_opt[name], res_ori[name], rtol=rtol, atol=atol, equal_nan=True
+                ):
+                    if verbose:
                         print(
-                            "(The max diff is NaN because NaN appears in one "
-                            "model's output where the other's is a number. "
-                            "Matching NaNs on both sides are not reported.)"
+                            "Tensor {} changes after optimization. The max diff is {}.".format(
+                                name, np.max(np.abs(res_opt[name] - res_ori[name]))
+                            )
                         )
-                    print("After optimization:")
-                    print(res_opt[name])
-                    print("Before optimization:")
-                    print(res_ori[name])
-                    print("----------------")
-                return False
-    return True
+                        if _has_one_sided_nan(res_opt[name], res_ori[name]):
+                            # The max diff is NaN in this case, which reads exactly
+                            # like the (now tolerated) both-sides-NaN case. Say
+                            # which one it actually is.
+                            print(
+                                "(The max diff is NaN because NaN appears in one "
+                                "model's output where the other's is a number. "
+                                "Matching NaNs on both sides are not reported.)"
+                            )
+                        print("After optimization:")
+                        print(res_opt[name])
+                        print("Before optimization:")
+                        print(res_ori[name])
+                        print("----------------")
+                    return False
+        return True
