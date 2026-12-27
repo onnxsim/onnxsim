@@ -1370,12 +1370,13 @@ def _build_module_class():
             return x * cos + rot * sin
 
         @staticmethod
-        def _cached_causal_mask(q, k, past_length, mask):
-            # SDPA aligns its causal mask at the top left. With an ONNX
-            # past_key cache, query i can see keys through past_length + i.
-            query = torch.arange(q.shape[2], device=q.device)
+        def _cached_mask(q, k, end, mask, *, causal):
+            # The last query sees the first "end" keys. With a causal mask,
+            # each earlier query in the block sees one fewer key.
             key = torch.arange(k.shape[2], device=q.device)
-            allowed = key <= query[:, None] + past_length
+            if causal:
+                end = end + torch.arange(1 - q.shape[2], 1, device=q.device)[:, None]
+            allowed = key < end
             if mask is None:
                 return allowed
             mask = _tensor(mask, q)
@@ -1384,7 +1385,7 @@ def _build_module_class():
             return torch.where(allowed, mask, -torch.inf)
 
         def _op_Attention(self, ins, a, n):
-            # Opset-23 Attention. "sdpa" mode: causal, mask and past ignored (the cache-
+            # ONNX Attention. "sdpa" mode: causal, mask and past ignored (the cache-
             # inserting runtime supplies both). "exact" mode: honor mask, past and is_causal.
             q, k, v = ins[0], ins[1], ins[2]
             mask = ins[3] if len(ins) > 3 else None
@@ -1398,12 +1399,24 @@ def _build_module_class():
                 k = k.reshape(b, k.shape[1], hk, -1).transpose(1, 2)
                 v = v.reshape(b, v.shape[1], hk, -1).transpose(1, 2)
             # The cache is always [B, Hkv, P, D], even when Q/K/V are 3-D.
+            end = None
             if exact and len(ins) > 5 and ins[4] is not None:
                 past_length = ins[4].shape[2]
                 k, v = torch.cat([ins[4], k], 2), torch.cat([ins[5], v], 2)
                 if causal and (past_length > 0 or mask is not None):
-                    mask = self._cached_causal_mask(q, k, past_length, mask)
-                    causal = False
+                    end = past_length + q.shape[2]
+            elif exact and len(ins) > 6 and ins[6] is not None:
+                # External cache (opset 24): K/V include unused capacity.
+                # nonpad_kv_seqlen counts valid keys separately for each batch row.
+                end = _tensor(ins[6], q)[:, None, None, None]
+                if mask is not None:
+                    mask = _tensor(mask, q)
+                    if mask.ndim and mask.shape[-1] < k.shape[2]:
+                        # The mask can end at the longest valid prefix.
+                        mask = F.pad(mask, (0, k.shape[2] - mask.shape[-1]))
+            if end is not None:
+                mask = self._cached_mask(q, k, end, mask, causal=causal)
+                causal = False
             present_k, present_v = k, v
             if k.shape[1] != q.shape[1]:
                 rep = q.shape[1] // k.shape[1]
