@@ -563,7 +563,12 @@ onnxsim::ShapesAndValues EvaluateModelSymbolicValues(
 
   std::map<std::string, onnxsim::SymTensor> initializers;
   std::map<std::string, onnxsim::SymShape> shapes_seed;
+  // An initializer that is also a graph input is only a default value, so its
+  // data is not known.
+  std::unordered_set<std::string> input_names;
+  for (const auto& vi : model.graph().input()) input_names.insert(vi.name());
   for (const auto& init : model.graph().initializer()) {
+    if (input_names.count(init.name()) > 0) continue;
     if (auto t = IntTensorToSymTensor(init)) initializers[init.name()] = *t;
     onnxsim::SymShape s;  // an initializer's own shape is fully static
     for (int64_t d : init.dims()) s.emplace_back(d);
@@ -756,7 +761,10 @@ onnxsim::ShapesAndValues EvaluateGraphSymbolicValues(
   std::map<std::string, onnxsim::SymShape> shapes_seed;
   const auto& inits = g.initializers();
   const auto& init_names = g.initializer_names();
+  std::unordered_set<std::string> input_names;
+  for (const onnx::Value* v : g.inputs()) input_names.insert(v->uniqueName());
   for (size_t i = 0; i < inits.size(); ++i) {
+    if (input_names.count(init_names[i]) > 0) continue;
     if (auto t = IntTensorToSymTensor(*inits[i]))
       initializers[init_names[i]] = *t;
     onnxsim::SymShape s;
@@ -1878,7 +1886,13 @@ void EliminateZeroRnnInitialState(onnx::Graph& graph) {
   const auto& initializers = graph.initializers();
   const auto& initializer_names = graph.initializer_names();
   initializer_by_name.reserve(initializers.size());
+  // Skip default values of graph inputs: the caller can override them.
+  std::unordered_set<std::string> input_names;
+  for (const onnx::Value* v : graph.inputs()) {
+    input_names.insert(v->uniqueName());
+  }
   for (size_t i = 0; i < initializers.size(); ++i) {
+    if (input_names.count(initializer_names[i]) > 0) continue;
     initializer_by_name[initializer_names[i]] = initializers[i].get();
   }
   std::unordered_map<const onnx::Value*, bool> memo;
