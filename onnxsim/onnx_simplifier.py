@@ -9514,12 +9514,11 @@ def _simplify(
                         model_opt = onnx.load(fast_out_path)
                     return model_opt, check_ok
                 else:
-                    model_bytes = model.SerializeToString()
-                    if len(model_bytes) >= 2 * 1024 * 1024 * 1024:
-                        raise EncodeError("Message larger than 2GiB")
+                    # C++ serializes the model itself, to free the bytes (~1x
+                    # model) once it has parsed them.
                     model_opt_bytes = C.simplify(
                         _get_model_executor(providers),
-                        model_bytes,
+                        model,
                         skipped_optimizers,
                         not skip_constant_folding,
                         not skip_shape_inference,
@@ -9661,13 +9660,11 @@ def _simplify(
         os.environ["ONNXSIM_ORT_PROFILE"] = _ort_env_prefix
 
     try:
-        model_bytes = model.SerializeToString()
-        if len(model_bytes) >= 2 * 1024 * 1024 * 1024:
-            model_bytes = None
-            raise EncodeError("Message larger than 2GiB")
+        # C++ serializes the model itself, to free the bytes (~1x model) once it
+        # has parsed them. A model over 2GB raises an EncodeError or ValueError.
         model_opt_bytes = C.simplify(
             _get_model_executor(providers),
-            model_bytes,
+            model,
             skipped_optimizers,
             not skip_constant_folding,
             not skip_shape_inference,
@@ -9682,12 +9679,6 @@ def _simplify(
             extra_optimizers,
             include_subgraph,
         )
-        # The serialized original (~1x model) is not needed once the C++
-        # simplifier has consumed it -- the large-model fallback below
-        # re-serializes from ``model`` rather than reusing these bytes. Free it
-        # now so it is not held alive while the simplified result is
-        # deserialized, which would otherwise inflate peak memory for no reason.
-        del model_bytes
         if len(model_opt_bytes) == 0:
             raise ValueError("Simplified model larger than 2GB")
         # With ``check_n == 0`` the original model is never read again:
@@ -9702,6 +9693,10 @@ def _simplify(
         if check_n == 0 and model_owned:
             model = None
         model_opt = onnx.load_from_string(model_opt_bytes)
+        if check_n > 0:
+            # Only the checker below reads the bytes (~1x model), when it does
+            # not get ``model_opt`` instead. Do not hold them while running both.
+            model_opt_bytes = None
         check_ok = model_checking.compare(
             # At check_n == 0, compare() only feeds this to the checker (see the
             # comment above), which accepts bytes directly -- pass the bytes we
