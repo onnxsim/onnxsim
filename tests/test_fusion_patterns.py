@@ -1771,6 +1771,60 @@ def test_fuse_gelu_declines_nearby_formula_constant():
     )
 
 
+@pytest.mark.parametrize("sqrt2", ["1.4142135623730951", "1.41420996"])
+@pytest.mark.parametrize("opset", [17, 20])
+@pytest.mark.parametrize(
+    "consumer",
+    [
+        "Y = Conv(gelu, W)",
+        "Y = Mul(gelu, gamma)",
+        "s = Mul(gelu, gamma) Y = Conv(s, W)",
+    ],
+    ids=["conv", "mul", "mul_conv"],
+)
+def test_gelu_stays_whole_before_a_scaling_consumer(consumer, opset, sqrt2):
+    # Merging the GELU's 0.5 into the next Mul or Conv saves a Mul, but then
+    # neither fuse_gelu nor ONNX Runtime recognizes the GELU anymore.
+    weights = np.random.default_rng(23).standard_normal((4, 4, 1, 1))
+    model = _model(
+        f"""
+        g (float[1,4,8,8] X) => (float[1,4,8,8] Y)
+        <float half = {{0.5}}, float one = {{1.0}}, float sqrt2 = {{{sqrt2}}},
+         float gamma = {{0.3}}>
+        {{
+          t0 = Div(X, sqrt2)
+          t1 = Erf(t0)
+          t2 = Add(t1, one)
+          t3 = Mul(X, t2)
+          gelu = Mul(t3, half)
+          {consumer}
+        }}
+        """,
+        initializer=[onnx.numpy_helper.from_array(weights.astype(np.float32), "W")],
+        opset=opset,
+    )
+    simplified, ops = _simplify(model)
+    if opset >= 20 and sqrt2.startswith("1.41421"):
+        assert ops["Gelu"] == 1
+        assert ops["Erf"] == 0
+    else:
+        product = next(
+            n.output[0]
+            for n in simplified.graph.node
+            if n.op_type == "Mul" and "X" in n.input
+        )
+        (last,) = [n for n in simplified.graph.node if product in n.input]
+        half = next(
+            onnx.numpy_helper.to_array(t)
+            for t in simplified.graph.initializer
+            if t.name in last.input
+        )
+        assert last.op_type == "Mul"
+        assert half == 0.5
+    if "Conv" in consumer:  # A scale after the GELU still merges.
+        assert ops["Mul"] == (0 if ops["Gelu"] else 2)
+
+
 # --------------------------------------------------------------------------- #
 # LayerNorm subgraph fusion: onnxsim recognizes the textbook last-axis
 # decomposition (mean/var via ReduceMean, either Mul(diff,diff) or
