@@ -876,9 +876,16 @@ ConstantNodePartition GetConstantNodes(const onnx::ModelProto& model) {
   // for initializers to be treated as non-constant. In that case a node whose
   // inputs are (only) initializers is not foldable, so its weights are left in
   // the graph untouched; a node fed by a Constant node still folds because ""
-  // and Constant outputs remain in the constant set.
+  // and Constant outputs remain in the constant set. An initializer that is
+  // also a graph input is only a default value the caller can override, so it
+  // is never constant.
   if (config.initializers_as_constants) {
+    std::unordered_set<std::string> input_names;
+    for (const auto& x : model.graph().input()) {
+      input_names.insert(x.name());
+    }
     for (const auto& x : model.graph().initializer()) {
+      if (input_names.count(x.name()) > 0) continue;
       const_names.insert(x.name());
       pure_names.insert(x.name());
     }
@@ -1474,7 +1481,12 @@ ConstantNodePartitionGraph GetConstantNodesOnGraph(
   std::unordered_set<std::string> pure_names{""};
   ConstantNodePartitionGraph partition;
   if (config.initializers_as_constants) {
+    std::unordered_set<std::string> input_names;
+    for (const onnx::Value* v : g.inputs()) {
+      input_names.insert(v->uniqueName());
+    }
     for (const auto& name : g.initializer_names()) {
+      if (input_names.count(name) > 0) continue;
       const_names.insert(name);
       pure_names.insert(name);
     }
