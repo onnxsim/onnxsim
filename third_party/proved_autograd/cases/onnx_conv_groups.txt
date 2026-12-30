@@ -1,0 +1,10 @@
+# A convolution in two groups
+prefix bw_proved_1_
+fresh bw_pvin_1_
+tensor X 1 4 3 3
+tensor V 6 2 2 2
+tensor Y 1 6 2 2
+onnx Conv 1 2 Y X V group=i:2
+output Y
+emit dY
+want X V

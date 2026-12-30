@@ -1,0 +1,10 @@
+prefix bw_proved_1_
+fresh bw_pvin_1_
+tensor A 3 4
+tensor B 5 4
+tensor C 5
+tensor Y 3 5
+onnx Gemm 1 3 Y A B C transB=i:1
+output Y
+emit dY
+want A B C

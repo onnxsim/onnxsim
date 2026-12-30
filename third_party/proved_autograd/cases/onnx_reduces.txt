@@ -1,0 +1,22 @@
+# Sums and means over several axes, by attribute and by input, and a division
+prefix bw_proved_1_
+fresh bw_pvin_1_
+tensor X 2 3 4
+ints ax 2 0 2
+tensor A 3
+tensor B 2 1 4
+tensor C 2 3 4
+tensor D 1 1 1
+tensor E 2 3 4
+tensor Y 2 3 4
+onnx ReduceSum 1 2 A X ax keepdims=i:0
+onnx ReduceMean 1 1 B X axes=is:-2
+onnx Div 1 2 C X B
+onnx ReduceMean 1 1 D C
+onnx Sub 1 2 E C D
+onnx Sqrt 1 1 S E
+onnx Exp 1 1 U S
+onnx Log 1 1 Y U
+output Y
+emit dY
+want X

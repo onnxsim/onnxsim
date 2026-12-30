@@ -1,0 +1,31 @@
+init bw_proved_1_e0 f32 | float:0
+node Greater bw_proved_1_e1 N bw_proved_1_e0|
+node Cast bw_proved_1_e2 bw_proved_1_e1|to=1
+node Mul bw_proved_1_h2 N bw_proved_1_e2|
+node Neg bw_proved_1_h3 N|
+node Greater bw_proved_1_e3 bw_proved_1_h3 bw_proved_1_e0|
+node Cast bw_proved_1_e4 bw_proved_1_e3|to=1
+node Mul bw_proved_1_h4 bw_proved_1_h3 bw_proved_1_e4|
+node Neg bw_proved_1_h5 bw_proved_1_h4|
+node Exp bw_proved_1_h6 bw_proved_1_h5|
+init bw_proved_1_e5 f32 | float:0.5
+node Mul bw_proved_1_0 dY bw_proved_1_e5|
+node Mul bw_proved_1_1 bw_proved_1_0 bw_proved_1_h6|
+node Neg bw_proved_1_2 bw_proved_1_1|
+node Greater bw_proved_1_e6 bw_proved_1_h4 bw_proved_1_e0|
+node Cast bw_proved_1_e7 bw_proved_1_e6|to=1
+node Less bw_proved_1_e8 bw_proved_1_h4 bw_proved_1_e0|
+node Cast bw_proved_1_e9 bw_proved_1_e8|to=1
+node Sub bw_proved_1_3 bw_proved_1_e7 bw_proved_1_e9|
+node Mul bw_proved_1_4 bw_proved_1_2 bw_proved_1_3|
+node Neg bw_proved_1_5 bw_proved_1_4|
+node Greater bw_proved_1_e10 bw_proved_1_h2 bw_proved_1_e0|
+node Cast bw_proved_1_e11 bw_proved_1_e10|to=1
+node Less bw_proved_1_e12 bw_proved_1_h2 bw_proved_1_e0|
+node Cast bw_proved_1_e13 bw_proved_1_e12|to=1
+node Sub bw_proved_1_6 bw_proved_1_e11 bw_proved_1_e13|
+node Mul bw_proved_1_7 dY bw_proved_1_6|
+node Add bw_proved_1_8 bw_proved_1_5 bw_proved_1_7|
+node Neg bw_proved_1_9 bw_proved_1_8|
+grad X bw_proved_1_9
+exit 0

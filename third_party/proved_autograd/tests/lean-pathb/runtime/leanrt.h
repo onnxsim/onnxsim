@@ -195,6 +195,7 @@ void leanrt_array_get_bang(LO *dst, LO *argv);
 void leanrt_array_get_opt(LO *dst, LO *argv);
 void leanrt_array_getd(LO *dst, LO *argv);
 void leanrt_array_mk_empty(LO *dst, LO *argv);
+void leanrt_array_mk(LO *dst, LO *argv);
 void leanrt_array_pop(LO *dst, LO *argv);
 void leanrt_array_push(LO *dst, LO *argv);
 void leanrt_array_set(LO *dst, LO *argv);

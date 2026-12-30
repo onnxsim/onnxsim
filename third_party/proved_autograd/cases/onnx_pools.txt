@@ -1,0 +1,17 @@
+# Pools with strides, padding and dilation; the padding counted and not
+prefix bw_proved_1_
+fresh bw_pvin_1_
+tensor X 1 2 5 5
+tensor A 1 2 3 3
+tensor M 1 2 2 3
+tensor G 1 2 1 1
+tensor S 1 2 3 3
+tensor Y 1 2 3 3
+onnx AveragePool 1 1 A X kernel_shape=is:3,3 strides=is:2,2 pads=is:1,1,1,1 count_include_pad=i:1
+onnx MaxPool 1 1 S X kernel_shape=is:2,2 strides=is:2,2 pads=is:1,1,0,0
+onnx GlobalAveragePool 1 1 G X
+onnx Mul 1 2 T A G
+onnx Add 1 2 Y T S
+output Y
+emit dY
+want X

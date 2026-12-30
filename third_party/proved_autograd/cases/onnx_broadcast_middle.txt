@@ -1,0 +1,13 @@
+# Y = A + B with B of shape 3 1 under A of shape 2 3 4: the adjoint of B is summed over the axis it lacks and the
+# axis it has at size 1
+prefix bw_proved_1_
+fresh bw_pvin_1_
+tensor A 2 3 4
+tensor B 3 1
+tensor C 2 3 4
+tensor Y 2 3 4
+onnx Add 1 2 C A B
+onnx Tanh 1 1 Y C
+output Y
+emit dY
+want A B

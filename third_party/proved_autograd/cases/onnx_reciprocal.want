@@ -1,0 +1,8 @@
+node Mul bw_proved_1_0 Y Y|
+node Mul bw_proved_1_1 dY bw_proved_1_0|
+node Neg bw_proved_1_2 bw_proved_1_1|
+node Mul bw_proved_1_3 bw_proved_1_2 W|
+node Mul bw_proved_1_4 bw_proved_1_2 X|
+grad X bw_proved_1_3
+grad W bw_proved_1_4
+exit 0

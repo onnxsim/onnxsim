@@ -1,0 +1,80 @@
+init bw_proved_1_e0 i64 4| 1 2 1 9
+node Reshape bw_proved_1_h18 S bw_proved_1_e0|
+init bw_proved_1_h5 f32 | recip:9
+init bw_proved_1_e1 i64 4| 1 1 1 1
+node Reshape bw_proved_1_e2 bw_proved_1_h5 bw_proved_1_e1|
+init bw_proved_1_e3 ones 1,2,1,9
+node Mul bw_proved_1_h6 bw_proved_1_e2 bw_proved_1_e3|
+init bw_proved_1_e4 i64 3| 1 2 25
+node Reshape bw_proved_1_h9 X bw_proved_1_e4|
+init bw_proved_1_e5 i64 36| 0 0 0 0 6 8 0 16 18 0 0 0 5 7 9 15 17 19 0 1 3 0 11 13 0 21 23 0 2 4 10 12 14 20 22 24
+node Gather bw_proved_1_e6 bw_proved_1_h9 bw_proved_1_e5|axis=-1
+init bw_proved_1_e7 f32 36| 0 0 0 0 1 1 0 1 1 0 0 0 1 1 1 1 1 1 0 1 1 0 1 1 0 1 1 1 1 1 1 1 1 1 1 1
+node Mul bw_proved_1_h10 bw_proved_1_e6 bw_proved_1_e7|
+init bw_proved_1_h11 ones 1,1,25
+init bw_proved_1_e8 i64 36| 0 0 0 0 6 8 0 16 18 0 0 0 5 7 9 15 17 19 0 1 3 0 11 13 0 21 23 0 2 4 10 12 14 20 22 24
+node Gather bw_proved_1_e9 bw_proved_1_h11 bw_proved_1_e8|axis=-1
+init bw_proved_1_e10 f32 36| 0 0 0 0 1 1 0 1 1 0 0 0 1 1 1 1 1 1 0 1 1 0 1 1 0 1 1 1 1 1 1 1 1 1 1 1
+node Mul bw_proved_1_h12 bw_proved_1_e9 bw_proved_1_e10|
+init bw_proved_1_e11 f32 | float:-1
+node Add bw_proved_1_h13 bw_proved_1_h12 bw_proved_1_e11|
+init bw_proved_1_e12 f32 | float:3.4028234663852886e+38
+node Mul bw_proved_1_h14 bw_proved_1_h13 bw_proved_1_e12|
+init bw_proved_1_e13 ones 1,2,1
+node Mul bw_proved_1_h15 bw_proved_1_h14 bw_proved_1_e13|
+node Add bw_proved_1_h16 bw_proved_1_h10 bw_proved_1_h15|
+init bw_proved_1_e14 i64 4| 1 2 4 9
+node Reshape bw_proved_1_h17 bw_proved_1_h16 bw_proved_1_e14|
+init bw_proved_1_h21 f32 | recip:25
+init bw_proved_1_e15 i64 4| 1 1 1 1
+node Reshape bw_proved_1_e16 bw_proved_1_h21 bw_proved_1_e15|
+init bw_proved_1_e17 ones 1,2,1,1
+node Mul bw_proved_1_h22 bw_proved_1_e16 bw_proved_1_e17|
+init bw_proved_1_e18 ones 1,1,3,3
+node Mul bw_proved_1_h24 G bw_proved_1_e18|
+node Mul bw_proved_1_0 dY bw_proved_1_h24|
+node Mul bw_proved_1_1 dY A|
+init bw_proved_1_e19 i64 2| 2 3
+node ReduceSum bw_proved_1_2 bw_proved_1_1 bw_proved_1_e19|keepdims=1
+node Mul bw_proved_1_3 bw_proved_1_2 bw_proved_1_h22|
+init bw_proved_1_e20 ones 1,1,5,5
+node Mul bw_proved_1_6 bw_proved_1_3 bw_proved_1_e20|
+init bw_proved_1_e21 i64 4| 1 2 1 9
+node Reshape bw_proved_1_7 dY bw_proved_1_e21|
+node Less bw_proved_1_e22 bw_proved_1_h17 bw_proved_1_h18|
+node Cast bw_proved_1_e23 bw_proved_1_e22|to=1
+init bw_proved_1_e24 f32 | float:1
+node Sub bw_proved_1_e25 bw_proved_1_e24 bw_proved_1_e23|
+init bw_proved_1_e26 i64 1| 2
+node ReduceSum bw_proved_1_e27 bw_proved_1_e25 bw_proved_1_e26|keepdims=1
+node Div bw_proved_1_8 bw_proved_1_e25 bw_proved_1_e27|
+init bw_proved_1_e28 ones 1,1,4,1
+node Mul bw_proved_1_9 bw_proved_1_7 bw_proved_1_e28|
+node Mul bw_proved_1_10 bw_proved_1_9 bw_proved_1_8|
+init bw_proved_1_e29 i64 3| 1 2 36
+node Reshape bw_proved_1_11 bw_proved_1_10 bw_proved_1_e29|
+init bw_proved_1_e30 i64 25,1| 27 19 28 20 29 12 4 13 5 14 30 22 31 23 32 15 7 16 8 17 33 25 34 26 35
+node Gather bw_proved_1_e31 bw_proved_1_11 bw_proved_1_e30|axis=-1
+init bw_proved_1_e32 i64 1| -1
+node ReduceSum bw_proved_1_15 bw_proved_1_e31 bw_proved_1_e32|keepdims=0
+init bw_proved_1_e33 i64 4| 1 2 5 5
+node Reshape bw_proved_1_16 bw_proved_1_15 bw_proved_1_e33|
+node Add bw_proved_1_17 bw_proved_1_6 bw_proved_1_16|
+init bw_proved_1_e34 i64 4| 1 2 1 9
+node Reshape bw_proved_1_18 bw_proved_1_0 bw_proved_1_e34|
+node Mul bw_proved_1_19 bw_proved_1_18 bw_proved_1_h6|
+init bw_proved_1_e35 ones 1,1,9,1
+node Mul bw_proved_1_22 bw_proved_1_19 bw_proved_1_e35|
+init bw_proved_1_e36 i64 3| 1 2 81
+node Reshape bw_proved_1_23 bw_proved_1_22 bw_proved_1_e36|
+init bw_proved_1_e37 i64 25,4| 36 0 0 0 28 45 0 0 37 0 0 0 29 46 0 0 38 0 0 0 12 63 0 0 4 21 55 72 13 64 0 0 5 22 56 73 14 65 0 0 39 0 0 0 31 48 0 0 40 0 0 0 32 49 0 0 41 0 0 0 15 66 0 0 7 24 58 75 16 67 0 0 8 25 59 76 17 68 0 0 42 0 0 0 34 51 0 0 43 0 0 0 35 52 0 0 44 0 0 0
+node Gather bw_proved_1_e38 bw_proved_1_23 bw_proved_1_e37|axis=-1
+init bw_proved_1_e39 f32 25,4| 1 0 0 0 1 1 0 0 1 0 0 0 1 1 0 0 1 0 0 0 1 1 0 0 1 1 1 1 1 1 0 0 1 1 1 1 1 1 0 0 1 0 0 0 1 1 0 0 1 0 0 0 1 1 0 0 1 0 0 0 1 1 0 0 1 1 1 1 1 1 0 0 1 1 1 1 1 1 0 0 1 0 0 0 1 1 0 0 1 0 0 0 1 1 0 0 1 0 0 0
+node Mul bw_proved_1_e40 bw_proved_1_e38 bw_proved_1_e39|
+init bw_proved_1_e41 i64 1| -1
+node ReduceSum bw_proved_1_24 bw_proved_1_e40 bw_proved_1_e41|keepdims=0
+init bw_proved_1_e42 i64 4| 1 2 5 5
+node Reshape bw_proved_1_25 bw_proved_1_24 bw_proved_1_e42|
+node Add bw_proved_1_26 bw_proved_1_17 bw_proved_1_25|
+grad X bw_proved_1_26
+exit 0

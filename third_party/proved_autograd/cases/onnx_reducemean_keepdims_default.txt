@@ -1,0 +1,8 @@
+prefix bw_proved_1_
+fresh bw_pvin_1_
+tensor X 3 4
+tensor Y 3 1
+onnx ReduceMean 1 1 Y X axes=is:1
+output Y
+emit dY
+want X
