@@ -1,0 +1,12 @@
+# Y = 1 / (X * W): the adjoint of X reads the reciprocal again
+prefix bw_proved_1_
+fresh bw_pvin_1_
+tensor X 2 3
+tensor W 2 3
+tensor P 2 3
+tensor Y 2 3
+onnx Mul 1 2 P X W
+onnx Reciprocal 1 1 Y P
+output Y
+emit dY
+want X W

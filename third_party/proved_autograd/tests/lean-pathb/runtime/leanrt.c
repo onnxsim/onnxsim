@@ -939,7 +939,12 @@ void leanrt_string_get(LO *dst, LO *argv) {
   if (!is_kind(argv[0], LEANRT_STRING)) leanrt_panic("String.get of a non-String value");
   int64_t p = 0;
   uint32_t cp = 'A';
-  if (small_nat(&argv[1], &p)) utf8_len_at(str_chars(argv[0]), str_len(argv[0]), p, &cp);
+  if (small_nat(&argv[1], &p)) {
+    const char *c = str_chars(argv[0]);
+    int64_t n = str_len(argv[0]);
+    if (p < n && (unsigned char)c[p] < 0x80) cp = (unsigned char)c[p];  /* ASCII: its own character, and a boundary */
+    else utf8_len_at(c, n, p, &cp);
+  }
   set_small(dst, (int64_t)cp);
 }
 
@@ -948,7 +953,10 @@ void leanrt_string_next(LO *dst, LO *argv) {
   int64_t p = 0;
   uint32_t cp;
   if (!small_nat(&argv[1], &p)) leanrt_panic("String.next at a non-Nat position");
-  set_small(dst, p + utf8_len_at(str_chars(argv[0]), str_len(argv[0]), p, &cp));
+  const char *c = str_chars(argv[0]);
+  int64_t n = str_len(argv[0]);
+  if (p < n && (unsigned char)c[p] < 0x80) { set_small(dst, p + 1); return; }  /* ASCII: one byte */
+  set_small(dst, p + utf8_len_at(c, n, p, &cp));
 }
 
 void leanrt_string_prev(LO *dst, LO *argv) {
@@ -1151,6 +1159,20 @@ void leanrt_array_mk_empty(LO *dst, LO *argv) {
    * costs a few hundred instructions (most arrays here stay short). */
   if (cap < 8) cap = 8;
   *dst = (LO)(uintptr_t)arr_new(cap);
+}
+
+/* mkArray n v: n slots that all hold v, in one allocation. v comes owned (one reference): the slots share it, so
+ * it gets n - 1 more, or is released when n is 0. */
+void leanrt_array_mk(LO *dst, LO *argv) {
+  lrt_word n = arr_index(argv[0]);
+  if (n < 0 || (uint64_t)n > (SIZE_MAX - sizeof(Arr)) / sizeof(LO)) leanrt_panic("mkArray: the size is too large");
+  LO v = argv[1];
+  Arr *a = arr_new(n < 8 ? 8 : n);
+  for (lrt_word i = 0; i < n; i++) a->data[i] = v;
+  a->size = n;
+  if (n == 0) leanrt_dec(&v);
+  else if (LEANRT_IS_HEAP(v)) hdr_of(v)->rc += n - 1;
+  *dst = (LO)(uintptr_t)a;
 }
 
 /* Fin.instOfNat bound value (argv): the Nat value modulo the bound (a Fin is its value). */
@@ -1385,11 +1407,10 @@ void leanrt_io_print(LO *dst, LO *argv) {
   make_ok(dst, &unit, &world);
 }
 
-/* IO.println for String messages: prints + newline, returns `EStateM.Result.ok ((), world)` so `bind` sees
- * success and threads the same world token through. Non-String messages are refused loudly. */
-/* Print a value the way Lean's toString shows it, for the shapes the runtime has: numbers (small and big), strings
- * (unquoted), arrays as #[a, b, c], constructors as (tag field ...) (no Repr instance is followed), and closures
- * as <closure>. Scalars are numbers: Bool and Unit print as 0 and 1, since the runtime does not know their type. */
+/* Print a value by its shape, for the driver's `result` line and for debugging only: numbers (small and big),
+ * strings (unquoted), arrays as #[a, b, c], constructors as (tag field ...), and closures as <closure>. Scalars are
+ * numbers: Bool and Unit print as 0 and 1, since the runtime does not know their type. This is NOT what Lean's
+ * toString gives, so no IO action of a program goes through it (see io_write_line). */
 void leanrt_print_value(LO v) {
   if (LEANRT_IS_SCALAR(v)) {
     printf("%lld", (long long)LEANRT_UNBOX(v));
@@ -1440,25 +1461,23 @@ void leanrt_print_value(LO v) {
   }
 }
 
-void leanrt_io_println(LO *dst, LO *argv) {
+/* IO.println and IO.eprintln: the exporter applies the message's ToString instance, so the message is a String here.
+ * Anything else is refused: the runtime cannot tell a Bool from a Nat, and printing a guess would be a wrong answer. */
+static void io_write_line(LO *dst, LO *argv, FILE *to, const char *what) {
   LO msg = argv[0], world = argv[1];
-  leanrt_print_value(msg);
-  fputc('\n', stdout);
+  if (!is_kind(msg, LEANRT_STRING)) leanrt_panic(what);
+  fwrite(str_chars(msg), 1, (size_t)str_len(msg), to);
+  fputc('\n', to);
   LO unit = LEANRT_BOX(0);
   make_ok(dst, &unit, &world);
 }
 
+void leanrt_io_println(LO *dst, LO *argv) {
+  io_write_line(dst, argv, stdout, "println of a non-String value (its ToString instance was not applied)");
+}
+
 void leanrt_io_eprintln(LO *dst, LO *argv) {
-  LO msg = argv[0], world = argv[1];
-  if (is_kind(msg, LEANRT_STRING)) {
-    fwrite(str_chars(msg), 1, (size_t)str_len(msg), stderr);
-    fputc('\n', stderr);
-  } else {
-    leanrt_print_value(msg);
-    fputc('\n', stdout);
-  }
-  LO unit = LEANRT_BOX(0);
-  make_ok(dst, &unit, &world);
+  io_write_line(dst, argv, stderr, "eprintln of a non-String value (its ToString instance was not applied)");
 }
 
 static int g_tier_enabled_cache = -1; /* tier_enabled(): -1 until LEANTIER is read */
@@ -2651,18 +2670,49 @@ static void int_natabs(LO *dst, const LO *a) {
   mpz_clear(p);
 }
 
-void leanrt_int_add(LO *dst, LO *argv) { int_binop(dst, &argv[0], &argv[1], '+'); }
-void leanrt_int_sub(LO *dst, LO *argv) { int_binop(dst, &argv[0], &argv[1], '-'); }
-void leanrt_int_mul(LO *dst, LO *argv) { int_binop(dst, &argv[0], &argv[1], '*'); }
+/* Two scalars are two non-negative values below 2^63 (a negative Int is never a scalar): their sum, difference
+ * and product are taken directly when the result is such a value again, which is the word int_binop gives for it.
+ * Everything else (a bignum operand, a negative or larger result, a non-Int) goes to int_binop. */
+void leanrt_int_add(LO *dst, LO *argv) {
+  if (LEANRT_IS_SCALAR(argv[0] & argv[1])) {
+    uint64_t r = (uint64_t)LEANRT_UNBOX(argv[0]) + (uint64_t)LEANRT_UNBOX(argv[1]);
+    if (r <= (uint64_t)INT64_MAX) { *dst = LEANRT_BOX(r); return; }
+  }
+  int_binop(dst, &argv[0], &argv[1], '+');
+}
+void leanrt_int_sub(LO *dst, LO *argv) {
+  if (LEANRT_IS_SCALAR(argv[0] & argv[1]) && (LO)argv[0] >= (LO)argv[1]) {
+    *dst = LEANRT_BOX((uint64_t)LEANRT_UNBOX(argv[0]) - (uint64_t)LEANRT_UNBOX(argv[1]));
+    return;
+  }
+  int_binop(dst, &argv[0], &argv[1], '-');
+}
+void leanrt_int_mul(LO *dst, LO *argv) {
+  if (LEANRT_IS_SCALAR(argv[0] & argv[1])) {
+    int64_t r;
+    if (!__builtin_mul_overflow(LEANRT_UNBOX(argv[0]), LEANRT_UNBOX(argv[1]), &r)) { *dst = LEANRT_BOX(r); return; }
+  }
+  int_binop(dst, &argv[0], &argv[1], '*');
+}
 
 void leanrt_int_neg(LO *dst, LO *argv) {
   LO zero = LEANRT_BOX(0);
   int_binop(dst, &zero, &argv[0], '-');
 }
 
-void leanrt_int_lt(LO *dst, LO *argv) { set_small(dst, int_cmp(&argv[0], &argv[1]) < 0); }
-void leanrt_int_le(LO *dst, LO *argv) { set_small(dst, int_cmp(&argv[0], &argv[1]) <= 0); }
-void leanrt_int_eq(LO *dst, LO *argv) { set_small(dst, int_cmp(&argv[0], &argv[1]) == 0); }
+/* Two scalars compare as their words do (the tag bit is the same in both). */
+void leanrt_int_lt(LO *dst, LO *argv) {
+  if (LEANRT_IS_SCALAR(argv[0] & argv[1])) { set_small(dst, (LO)argv[0] < (LO)argv[1]); return; }
+  set_small(dst, int_cmp(&argv[0], &argv[1]) < 0);
+}
+void leanrt_int_le(LO *dst, LO *argv) {
+  if (LEANRT_IS_SCALAR(argv[0] & argv[1])) { set_small(dst, (LO)argv[0] <= (LO)argv[1]); return; }
+  set_small(dst, int_cmp(&argv[0], &argv[1]) <= 0);
+}
+void leanrt_int_eq(LO *dst, LO *argv) {
+  if (LEANRT_IS_SCALAR(argv[0] & argv[1])) { set_small(dst, argv[0] == argv[1]); return; }
+  set_small(dst, int_cmp(&argv[0], &argv[1]) == 0);
+}
 
 /* Nat bitwise & gcd helpers: small-Nat fast path, else bignums. */
 static void nat_bitop(LO *dst, const LO *a, const LO *b, char op) {
@@ -2726,21 +2776,22 @@ void leanrt_nat_pow(LO *dst, LO *argv) {
     if (b == 0) { set_small(dst, 1); return; }
     if (a == 0) { set_small(dst, 0); return; }
     if (a == 1) { set_small(dst, 1); return; }
-    __int128 res = 1, base = a;
+    /* 64 bits are enough: res stays at most LEANRT_SMALL_MAX, and base is only squared when the square is. */
+    uint64_t res = 1, base = (uint64_t)a;
     int64_t exp = b;
     int ok = 1;
     while (exp > 0) {
       if (exp & 1) {
-        if (res > LEANRT_SMALL_MAX / base) { ok = 0; break; }
+        if (res > (uint64_t)LEANRT_SMALL_MAX / base) { ok = 0; break; }
         res *= base;
       }
       exp >>= 1;
       if (exp > 0) {
-        if (base > LEANRT_SMALL_MAX / base) { ok = 0; break; }
+        if (base > (uint64_t)LEANRT_SMALL_MAX / base) { ok = 0; break; }
         base *= base;
       }
     }
-    if (ok && res <= LEANRT_SMALL_MAX) { set_small(dst, (int64_t)res); return; }
+    if (ok) { set_small(dst, (int64_t)res); return; }
   }
   int64_t eb = 0;
   if (!small_nat(&argv[1], &eb)) leanrt_panic("Nat.pow exponent too large");
@@ -2811,8 +2862,21 @@ DEFINE_UINT_HELPERS(u16, 0xffffULL)
 DEFINE_UINT_HELPERS(u32, 0xffffffffULL)
 #undef DEFINE_UINT_HELPERS
 void leanrt_int_isneg(LO *dst, LO *argv) { set_small(dst, int_negative(&argv[0])); }
-void leanrt_int_ediv(LO *dst, LO *argv) { int_divmod(dst, &argv[0], &argv[1], 0); }
-void leanrt_int_emod(LO *dst, LO *argv) { int_divmod(dst, &argv[0], &argv[1], 1); }
+/* Two scalars, the divisor not 0: both are non-negative, so the Euclidean quotient and remainder are C's. */
+void leanrt_int_ediv(LO *dst, LO *argv) {
+  if (LEANRT_IS_SCALAR(argv[0] & argv[1]) && argv[1] != LEANRT_BOX(0)) {
+    *dst = LEANRT_BOX((uint64_t)LEANRT_UNBOX(argv[0]) / (uint64_t)LEANRT_UNBOX(argv[1]));
+    return;
+  }
+  int_divmod(dst, &argv[0], &argv[1], 0);
+}
+void leanrt_int_emod(LO *dst, LO *argv) {
+  if (LEANRT_IS_SCALAR(argv[0] & argv[1]) && argv[1] != LEANRT_BOX(0)) {
+    *dst = LEANRT_BOX((uint64_t)LEANRT_UNBOX(argv[0]) % (uint64_t)LEANRT_UNBOX(argv[1]));
+    return;
+  }
+  int_divmod(dst, &argv[0], &argv[1], 1);
+}
 void leanrt_int_tonat(LO *dst, LO *argv) { int_tonat(dst, &argv[0]); }
 void leanrt_int_natabs(LO *dst, LO *argv) { int_natabs(dst, &argv[0]); }
 
@@ -2868,9 +2932,16 @@ void leanrt_float_ofscientific(LO *dst, LO *argv) {
 void leanrt_float_beq(LO *dst, LO *argv) { set_small(dst, flt_of_lo(argv[0]) == flt_of_lo(argv[1])); }
 void leanrt_float_lt(LO *dst, LO *argv) { set_small(dst, flt_of_lo(argv[0]) < flt_of_lo(argv[1])); }
 void leanrt_float_le(LO *dst, LO *argv) { set_small(dst, flt_of_lo(argv[0]) <= flt_of_lo(argv[1])); }
+/* Float.toString, as Lean's runtime writes it (lean_float_to_string): "NaN" whatever the sign and payload, "inf" or
+ * "-inf", and otherwise std::to_string, which is "%f": six digits after the point and every digit before it, so the
+ * largest double takes 309 digits, a sign and ".000000". */
 void leanrt_float_tostring(LO *dst, LO *argv) {
-  char buf[64];
-  int n = snprintf(buf, sizeof buf, "%g", flt_of_lo(argv[0]));
+  char buf[352];
+  double v = flt_of_lo(argv[0]);
+  int n;
+  if (v != v) n = snprintf(buf, sizeof buf, "NaN");
+  else if (v - v != 0) n = snprintf(buf, sizeof buf, v > 0 ? "inf" : "-inf");
+  else n = snprintf(buf, sizeof buf, "%f", v);
   *dst = new_str(buf, n < 0 ? 0 : (n >= (int)sizeof buf ? (int)sizeof buf - 1 : n), "", 0);
 }
 

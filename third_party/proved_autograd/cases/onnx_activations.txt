@@ -1,0 +1,24 @@
+# Activations the reader rewrites into comparisons and products
+prefix bw_proved_1_
+fresh bw_pvin_1_
+tensor X 3 4
+tensor P 4
+tensor lo
+tensor hi
+tensor A 3 4
+tensor B 3 4
+tensor C 3 4
+tensor D 3 4
+tensor E 3 4
+tensor F 3 4
+tensor Y 3 4
+onnx LeakyRelu 1 1 A X alpha=f:0.2
+onnx PRelu 1 2 B A P
+onnx Relu 1 1 C B
+onnx Abs 1 1 D X
+onnx Sub 1 2 E C D
+onnx Softmax 1 1 F E axis=i:0
+onnx LogSoftmax 1 1 Y F
+output Y
+emit dY
+want X P

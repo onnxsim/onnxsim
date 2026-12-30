@@ -1,0 +1,10 @@
+node Mul bw_proved_1_0 Y Y|
+node Mul bw_proved_1_1 dY bw_proved_1_0|
+node Sub bw_proved_1_2 dY bw_proved_1_1|
+init bw_proved_1_e0 i64 2| 0 2
+node ReduceSum bw_proved_1_e1 bw_proved_1_2 bw_proved_1_e0|keepdims=1
+init bw_proved_1_e2 i64 2| 3 1
+node Reshape bw_proved_1_3 bw_proved_1_e1 bw_proved_1_e2|
+grad A bw_proved_1_2
+grad B bw_proved_1_3
+exit 0

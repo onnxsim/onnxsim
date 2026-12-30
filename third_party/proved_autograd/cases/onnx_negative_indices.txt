@@ -1,0 +1,15 @@
+# A slice and a gather that count from the end
+prefix bw_proved_1_
+fresh bw_pvin_1_
+tensor X 3 6
+ints s 1 -4
+ints e 1 -1
+ints ax 1 -1
+ints picks 2 -2 -3
+tensor S 3 3
+tensor Y 3 2
+onnx Slice 1 4 S X s e ax
+onnx Gather 1 2 Y S picks axis=i:1
+output Y
+emit dY
+want X

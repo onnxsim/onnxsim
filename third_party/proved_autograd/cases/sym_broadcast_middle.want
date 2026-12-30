@@ -1,0 +1,10 @@
+node Mul g_0 Y Y|
+node Mul g_1 dY g_0|
+node Sub g_2 dY g_1|
+init g_e0 i64 1| 2
+node ReduceSum g_e1 g_2 g_e0|keepdims=1
+init g_e2 i64 1| 0
+node ReduceSum g_3 g_e1 g_e2|keepdims=0
+grad A g_2
+grad B g_3
+exit 0

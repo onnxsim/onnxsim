@@ -1,0 +1,11 @@
+# Elu, with its own alpha, of a negation
+prefix bw_proved_1_
+fresh bw_pvin_1_
+tensor X 3 4
+tensor N 3 4
+tensor Y 3 4
+onnx Neg 1 1 N X
+onnx Elu 1 1 Y N alpha=f:0.5
+output Y
+emit dY
+want X

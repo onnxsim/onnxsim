@@ -1,0 +1,33 @@
+init bw_proved_1_e0 i64 3| 1 4 9
+node Reshape bw_proved_1_h2 X bw_proved_1_e0|
+init bw_proved_1_e1 i64 16| 0 1 3 4 1 2 4 5 3 4 6 7 4 5 7 8
+node Gather bw_proved_1_h3 bw_proved_1_h2 bw_proved_1_e1|axis=-1
+init bw_proved_1_e2 i64 4| 1 2 8 4
+node Reshape bw_proved_1_h4 bw_proved_1_h3 bw_proved_1_e2|
+init bw_proved_1_e3 i64 3| 2 3 8
+node Reshape bw_proved_1_h5 V bw_proved_1_e3|
+init bw_proved_1_e4 i64 4| 1 2 3 4
+node Reshape bw_proved_1_0 dY bw_proved_1_e4|
+node Transpose bw_proved_1_1 bw_proved_1_h4|perm=0,1,3,2
+node MatMul bw_proved_1_2 bw_proved_1_0 bw_proved_1_1|
+node Transpose bw_proved_1_3 bw_proved_1_h5|perm=0,2,1
+node MatMul bw_proved_1_4 bw_proved_1_3 bw_proved_1_0|
+init bw_proved_1_e5 i64 1| 0
+node ReduceSum bw_proved_1_e6 bw_proved_1_2 bw_proved_1_e5|keepdims=1
+init bw_proved_1_e7 i64 3| 2 3 8
+node Reshape bw_proved_1_5 bw_proved_1_e6 bw_proved_1_e7|
+init bw_proved_1_e8 i64 4| 6 2 2 2
+node Reshape bw_proved_1_6 bw_proved_1_5 bw_proved_1_e8|
+init bw_proved_1_e9 i64 3| 1 4 16
+node Reshape bw_proved_1_7 bw_proved_1_4 bw_proved_1_e9|
+init bw_proved_1_e10 i64 9,4| 0 0 0 0 1 4 0 0 5 0 0 0 2 8 0 0 3 6 9 12 7 13 0 0 10 0 0 0 11 14 0 0 15 0 0 0
+node Gather bw_proved_1_e11 bw_proved_1_7 bw_proved_1_e10|axis=-1
+init bw_proved_1_e12 f32 9,4| 1 0 0 0 1 1 0 0 1 0 0 0 1 1 0 0 1 1 1 1 1 1 0 0 1 0 0 0 1 1 0 0 1 0 0 0
+node Mul bw_proved_1_e13 bw_proved_1_e11 bw_proved_1_e12|
+init bw_proved_1_e14 i64 1| -1
+node ReduceSum bw_proved_1_8 bw_proved_1_e13 bw_proved_1_e14|keepdims=0
+init bw_proved_1_e15 i64 4| 1 4 3 3
+node Reshape bw_proved_1_9 bw_proved_1_8 bw_proved_1_e15|
+grad X bw_proved_1_9
+grad V bw_proved_1_6
+exit 0

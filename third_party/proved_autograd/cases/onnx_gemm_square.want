@@ -1,0 +1,21 @@
+node Transpose bw_proved_1_h3 B|perm=1,0
+node Transpose bw_proved_1_h7 H|perm=1,0
+node Transpose bw_proved_1_0 B|perm=1,0
+node MatMul bw_proved_1_1 dY bw_proved_1_0|
+node Transpose bw_proved_1_2 bw_proved_1_h7|perm=1,0
+node MatMul bw_proved_1_3 bw_proved_1_2 dY|
+node Transpose bw_proved_1_4 bw_proved_1_1|perm=1,0
+init bw_proved_1_e0 i64 1| 0
+node ReduceSum bw_proved_1_e1 bw_proved_1_4 bw_proved_1_e0|keepdims=1
+init bw_proved_1_e2 i64 1| 3
+node Reshape bw_proved_1_5 bw_proved_1_e1 bw_proved_1_e2|
+node Transpose bw_proved_1_6 bw_proved_1_h3|perm=1,0
+node MatMul bw_proved_1_7 bw_proved_1_4 bw_proved_1_6|
+node Transpose bw_proved_1_8 A|perm=1,0
+node MatMul bw_proved_1_9 bw_proved_1_8 bw_proved_1_4|
+node Transpose bw_proved_1_10 bw_proved_1_9|perm=1,0
+node Add bw_proved_1_11 bw_proved_1_3 bw_proved_1_10|
+grad A bw_proved_1_7
+grad B bw_proved_1_11
+grad C bw_proved_1_5
+exit 0

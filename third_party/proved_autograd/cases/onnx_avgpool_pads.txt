@@ -1,0 +1,9 @@
+# An average over windows that reach into the padding, each divided by the count of its own real entries
+prefix bw_proved_1_
+fresh bw_pvin_1_
+tensor X 1 2 3 3
+tensor Y 1 2 2 2
+onnx AveragePool 1 1 Y X kernel_shape=is:2,2 pads=is:1,1,0,0 strides=is:2,2
+output Y
+emit dY
+want X
