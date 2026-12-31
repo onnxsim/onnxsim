@@ -1056,6 +1056,141 @@ void leanrt_string_drop(LO *dst, LO *argv) {
   *dst = new_str(p + i, n - i, "", 0);
 }
 
+/* The library's own string functions (String.Internal.*: `lean_string_isempty` and the others of Lean's runtime).
+ * All borrow. A position is a byte offset; one past the end counts as the end. */
+void leanrt_string_isempty(LO *dst, LO *argv) {
+  if (!is_kind(argv[0], LEANRT_STRING)) leanrt_panic("String.isEmpty of a non-String value");
+  set_small(dst, str_len(argv[0]) == 0);
+}
+
+/* String.pushn s c n: s followed by n times c. */
+void leanrt_string_pushn(LO *dst, LO *argv) {
+  if (!is_kind(argv[0], LEANRT_STRING)) leanrt_panic("String.pushn onto a non-String value");
+  int64_t n = 0;
+  if (!small_nat(&argv[2], &n)) leanrt_panic("String.pushn of a count that is no small Nat");
+  LO acc = new_str(str_chars(argv[0]), str_len(argv[0]), "", 0);
+  for (int64_t i = 0; i < n; i++) {
+    LO args[2] = { acc, argv[1] };
+    leanrt_string_push(&acc, args);  /* takes acc */
+  }
+  *dst = acc;
+}
+
+/* String.posOf s c: the position of the first c, or the end. */
+void leanrt_string_posof(LO *dst, LO *argv) {
+  if (!is_kind(argv[0], LEANRT_STRING)) leanrt_panic("String.posOf of a non-String value");
+  const char *p = str_chars(argv[0]);
+  lrt_word n = str_len(argv[0]);
+  int64_t want = LEANRT_IS_SCALAR(argv[1]) ? LEANRT_UNBOX(argv[1]) : -1;
+  lrt_word i = 0;
+  while (i < n) {
+    uint32_t cp = 0;
+    lrt_word adv = utf8_len_at(p, n, i, &cp);
+    if ((int64_t)cp == want) break;
+    i += adv > 0 ? adv : 1;
+  }
+  set_small(dst, i < n ? i : n);
+}
+
+/* String.offsetOfPos s pos: the number of characters before the position. */
+void leanrt_string_offsetofpos(LO *dst, LO *argv) {
+  if (!is_kind(argv[0], LEANRT_STRING)) leanrt_panic("String.offsetOfPos of a non-String value");
+  const char *p = str_chars(argv[0]);
+  lrt_word n = str_len(argv[0]);
+  int64_t pos = 0;
+  if (!small_nat(&argv[1], &pos) || pos > n) pos = n;
+  lrt_word i = 0, count = 0;
+  while (i < pos) {
+    uint32_t cp = 0;
+    lrt_word adv = utf8_len_at(p, n, i, &cp);
+    i += adv > 0 ? adv : 1;
+    count++;
+  }
+  set_small(dst, count);
+}
+
+/* String.any s p: some character satisfies p. */
+void leanrt_string_any(LO *dst, LO *argv) {
+  if (!is_kind(argv[0], LEANRT_STRING)) leanrt_panic("String.any of a non-String value");
+  const char *p = str_chars(argv[0]);
+  lrt_word n = str_len(argv[0]);
+  lrt_word i = 0;
+  while (i < n) {
+    uint32_t cp = 0;
+    lrt_word adv = utf8_len_at(p, n, i, &cp);
+    LO c = LEANRT_BOX((int64_t)cp), b = 0;
+    leanrt_apply(&b, &argv[1], 1, &c);
+    if (LEANRT_IS_SCALAR(b) && LEANRT_UNBOX(b) != 0) { *dst = LEANRT_BOX(1); return; }
+    i += adv > 0 ? adv : 1;
+  }
+  *dst = LEANRT_BOX(0);
+}
+
+/* String.contains s c. */
+void leanrt_string_contains(LO *dst, LO *argv) {
+  LO pos = 0;
+  leanrt_string_posof(&pos, argv);
+  set_small(dst, LEANRT_UNBOX(pos) < str_len(argv[0]));
+}
+
+/* String.foldl f init s: f applied to the result so far and each character. */
+void leanrt_string_foldl(LO *dst, LO *argv) {
+  if (!is_kind(argv[2], LEANRT_STRING)) leanrt_panic("String.foldl of a non-String value");
+  const char *p = str_chars(argv[2]);
+  lrt_word n = str_len(argv[2]);
+  LO acc = argv[1];
+  leanrt_inc(&acc);
+  lrt_word i = 0;
+  while (i < n) {
+    uint32_t cp = 0;
+    lrt_word adv = utf8_len_at(p, n, i, &cp);
+    LO args[2] = { acc, LEANRT_BOX((int64_t)cp) }, next = 0;
+    leanrt_apply(&next, &argv[0], 2, args);
+    leanrt_dec(&acc);
+    acc = next;
+    i += adv > 0 ? adv : 1;
+  }
+  *dst = acc;
+}
+
+/* String.ofList cs: the characters of the list. */
+void leanrt_string_oflist(LO *dst, LO *argv) {
+  LO acc = new_str("", 0, "", 0);
+  LO xs = argv[0];
+  while (is_kind(xs, LEANRT_CTOR)) {
+    Ctor *node = (Ctor *)(uintptr_t)xs;
+    if (node->h.tag != 1 || node->h.nfields != 2) break;
+    LO args[2] = { acc, node->fields[0] };
+    leanrt_string_push(&acc, args);  /* takes acc */
+    xs = node->fields[1];
+  }
+  *dst = acc;
+}
+
+/* String.Slice.Pattern.Internal.memcmpStr lhs rhs lstart rstart len: the len bytes from each offset are the same
+ * (`lean_string_memcmp`; the caller proved both ranges inside their strings, checked here all the same). */
+void leanrt_string_memcmp(LO *dst, LO *argv) {
+  if (!is_kind(argv[0], LEANRT_STRING) || !is_kind(argv[1], LEANRT_STRING))
+    leanrt_panic("String memcmp of a non-String value");
+  int64_t l = 0, r = 0, len = 0;
+  if (!small_nat(&argv[2], &l) || !small_nat(&argv[3], &r) || !small_nat(&argv[4], &len) ||
+      l + len > (int64_t)str_len(argv[0]) || r + len > (int64_t)str_len(argv[1]))
+    leanrt_panic("String memcmp outside its strings");
+  set_small(dst, memcmp(str_chars(argv[0]) + l, str_chars(argv[1]) + r, (size_t)len) == 0);
+}
+
+/* String.getUTF8Byte s p: the byte at a byte offset inside the string (`lean_string_get_byte_fast`). */
+void leanrt_string_getbyte(LO *dst, LO *argv) {
+  if (!is_kind(argv[0], LEANRT_STRING)) leanrt_panic("String.getUTF8Byte of a non-String value");
+  int64_t i = 0;
+  if (!small_nat(&argv[1], &i) || i >= (int64_t)str_len(argv[0])) leanrt_panic("String.getUTF8Byte outside its string");
+  set_small(dst, (unsigned char)str_chars(argv[0])[i]);
+}
+
+void leanrt_u8_land(LO *dst, LO *argv) {
+  set_small(dst, LEANRT_UNBOX(argv[0]) & LEANRT_UNBOX(argv[1]) & 0xff);
+}
+
 void leanrt_list_reverse(LO *dst, LO *argv) {
   LO xs = argv[0], cur = LEANRT_BOX(0);
   while (is_kind(xs, LEANRT_CTOR)) {
