@@ -166,6 +166,26 @@ def test_attach_istft_function_is_idempotent_and_follows_the_model_opset(tmp_pat
     assert not et.attach_istft_function(plain).functions
 
 
+def test_attach_istft_function_raises_an_older_model_to_the_function_opset():
+    """A model below opset 18 that uses ISTFT gets its default opset raised to 18.
+
+    The function is written against 18; the inlined body needs it too (ScatterElements'
+    `reduction` attribute is opset 16+), and ONNX requires the two to match.
+    """
+    model = onnx.parser.parse_model(
+        """<ir_version: 8, opset_import: ["" : 13, "ai.onnxsim" : 1]>
+        g (float[1,5,6,2] spec, float[8] window) => (float[1,20] y)
+        {
+          y = ai.onnxsim.ISTFT<n_fft=8, hop_length=4, normalized=0, center=1>(spec, window)
+        }"""
+    )
+    et.attach_istft_function(model)
+    assert {o.domain: o.version for o in model.opset_import}[""] == 18
+    fn_opset = {o.domain: o.version for o in model.functions[0].opset_import}[""]
+    assert fn_opset == 18
+    onnx.checker.check_model(model, full_check=True)
+
+
 # --- scaled_dot_product_attention ----------------------------------------
 
 

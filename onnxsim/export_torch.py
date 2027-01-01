@@ -303,13 +303,17 @@ def attach_istft_function(model):
     if not any(o.domain == _f.DOMAIN for o in model.opset_import):
         model.opset_import.append(helper.make_opsetid(_f.DOMAIN, 1))
     if not any(fn.name == "ISTFT" and fn.domain == _f.DOMAIN for fn in model.functions):
-        model_opset = next(
-            (o.version for o in model.opset_import if o.domain in ("", "ai.onnx")),
-            _f.OPSET,
+        default = next(
+            (o for o in model.opset_import if o.domain in ("", "ai.onnx")), None
         )
-        model.functions.append(
-            _f.istft_function(has_window=True, opset=max(_f.OPSET, model_opset))
-        )
+        model_opset = default.version if default is not None else _f.OPSET
+        fn_opset = max(_f.OPSET, model_opset)
+        if default is not None and model_opset < fn_opset:
+            # ONNX requires a function's default-domain opset to equal the model's,
+            # and runtimes (onnxruntime) reject the inlined body otherwise: its
+            # ScatterElements uses the opset-16 `reduction` attribute. Raise the model.
+            default.version = fn_opset
+        model.functions.append(_f.istft_function(has_window=True, opset=fn_opset))
     return model
 
 
