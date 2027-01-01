@@ -113,3 +113,30 @@ def test_known_domains_default_is_the_frontend_enum_or_fallback():
 def test_model_without_custom_domains_is_unchanged(domains):
     model = _model("g (float[2,3] x) => (float[2,3] y) { y = Relu(x) }")
     assert tinygrad_loadable_model(model, known_domains=domains) is model
+
+
+def test_function_opset_raises_the_graph_default_opset():
+    """A function written against a newer ai.onnx opset than the graph must set the graph's.
+
+    ``attach_istft_function`` imports opset max(18, model's): a model at opset 13 gets a
+    function at 18. The inlined body runs under the graph's version, so the rewrite raises it.
+    """
+    model = parser.parse_model(
+        """
+        <ir_version: 9, opset_import: ["" : 13, "ai.onnxsim" : 1]>
+        agraph (float[2,3] x) => (float[2,3] y)
+        {
+          y = ai.onnxsim.relu_copy(x)
+        }
+        <domain: "ai.onnxsim", opset_import: ["" : 18]>
+        relu_copy (x) => (z)
+        {
+          z = Relu(x)
+        }
+        """
+    )
+    out = tinygrad_loadable_model(model, known_domains=_KNOWN)
+    assert {o.domain: o.version for o in out.opset_import} == {"": 18}
+    assert len(out.functions) == 0
+    assert [n.op_type for n in out.graph.node] == ["Relu"]
+    onnx.checker.check_model(out)

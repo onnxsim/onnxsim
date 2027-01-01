@@ -294,3 +294,51 @@ def test_custom_domain_local_function_runs_on_tinygrad():
     reference_out = ReferenceEvaluator(model).run(None, feeds)
     for ref, cand in zip(reference_out, tinygrad_out):
         np.testing.assert_allclose(ref, cand, rtol=1e-3, atol=1e-4)
+
+
+def test_attached_istft_function_runs_on_tinygrad():
+    """A real onnxsim exporter output: ``attach_istft_function`` on an opset-13 model.
+
+    The function is imported at opset 18 (``max(18, model's)``), so the graph must be raised to
+    18 before inlining. The result must match onnx's reference evaluator on tinygrad.
+    """
+    from onnx import helper
+    from onnx.reference import ReferenceEvaluator
+
+    from onnxsim.export_torch import attach_istft_function
+    from onnxsim.tinygrad_domain import tinygrad_loadable_model
+
+    spec_frames, freq = 6, 5
+    node = helper.make_node(
+        "ISTFT",
+        ["spec", "window"],
+        ["y"],
+        domain="ai.onnxsim",
+        n_fft=8,
+        hop_length=4,
+        normalized=0,
+        center=1,
+    )
+    model = helper.make_model(
+        helper.make_graph(
+            [node],
+            "istft",
+            [
+                helper.make_tensor_value_info(
+                    "spec", onnx.TensorProto.FLOAT, [1, freq, spec_frames, 2]
+                ),
+                helper.make_tensor_value_info("window", onnx.TensorProto.FLOAT, [8]),
+            ],
+            [helper.make_tensor_value_info("y", onnx.TensorProto.FLOAT, None)],
+        ),
+        opset_imports=[helper.make_opsetid("", 13)],
+        ir_version=8,
+    )
+    model = attach_istft_function(model)
+    feeds = {
+        "spec": _rand(1, freq, spec_frames, 2, seed=6),
+        "window": np.hanning(8).astype(np.float32),
+    }
+    reference = ReferenceEvaluator(model).run(None, feeds)[0]
+    tinygrad_out = _run_with_tinygrad(tinygrad_loadable_model(model), feeds)[0]
+    np.testing.assert_allclose(tinygrad_out, reference, rtol=1e-3, atol=1e-4)

@@ -17,7 +17,33 @@ import sys
 import time
 
 
+def _tinygrad_loadable_path(model_path, work_dir):
+    """Path tinygrad should load: ``model_path`` itself, or a rewritten copy in ``work_dir``.
+
+    tinygrad's frontend rejects custom opset domains and local functions; the rewrite in
+    ``onnxsim/tinygrad_domain.py`` resolves both. It is loaded by file path so this script still
+    runs without an onnxsim build.
+    """
+    import importlib.util
+
+    import onnx
+
+    helper_path = Path(__file__).resolve().parents[2] / "onnxsim" / "tinygrad_domain.py"
+    spec = importlib.util.spec_from_file_location("tinygrad_domain", helper_path)
+    helper = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(helper)
+    model = onnx.load(model_path)
+    loadable = helper.tinygrad_loadable_model(model)
+    if loadable is model:
+        return model_path
+    path = os.path.join(work_dir, "tinygrad_loadable.onnx")
+    onnx.save(loadable, path)
+    return path
+
+
 def worker(args):
+    import tempfile
+
     import numpy as np
     import onnxruntime as ort
     from tinygrad import Device, Tensor, TinyJit
@@ -36,7 +62,8 @@ def worker(args):
                 raise ValueError(f"requires static float32 inputs: {inp.name} {inp.type} {inp.shape}")
             feed[inp.name] = rng.normal(size=inp.shape).astype(np.float32)
         feeds.append(feed)
-    runner = OnnxRunner(args.model)
+    with tempfile.TemporaryDirectory() as work_dir:
+        runner = OnnxRunner(_tinygrad_loadable_path(args.model, work_dir))
     names = [o.name for o in session.get_outputs()]
 
     @TinyJit

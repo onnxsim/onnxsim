@@ -21,7 +21,7 @@ rejects it, with the domain in the message.
 from typing import Iterable, Optional
 
 import onnx
-from onnx import inliner
+from onnx import helper, inliner
 
 # Used when tinygrad is not importable. Matches tinygrad 0.15's ``Domain`` enum.
 _FALLBACK_KNOWN_DOMAINS = frozenset(
@@ -86,8 +86,26 @@ def tinygrad_loadable_model(
     if all(o.domain in known for o in model.opset_import) and not model.functions:
         return model
 
+    # A function may be written against a newer version of a domain than the graph
+    # declares. Once inlined, its body runs under the graph's version, and tinygrad
+    # picks each versioned op implementation from that number, so raise it to the
+    # highest version any function imports.
+    required = {}
+    for fn in model.functions:
+        for o in fn.opset_import:
+            required[o.domain] = max(required.get(o.domain, 0), o.version)
+
     rewritten = onnx.ModelProto()
     rewritten.CopyFrom(model)
+    # Raise the versions before inlining: the inliner won't inline a function whose
+    # opset disagrees with the model's.
+    versions = {o.domain: o.version for o in rewritten.opset_import}
+    for domain, version in required.items():
+        versions[domain] = max(versions.get(domain, 0), version)
+    del rewritten.opset_import[:]
+    rewritten.opset_import.extend(
+        helper.make_opsetid(domain, version) for domain, version in versions.items()
+    )
     if rewritten.functions:
         rewritten = inliner.inline_local_functions(rewritten)
         del rewritten.functions[:]
