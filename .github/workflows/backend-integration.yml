@@ -474,7 +474,10 @@ jobs:
       - name: Install onnxsim wheel + jax2onnx + transformers (Flax models) + gemma
         run: |
           python -m pip install --upgrade pip
-          python -m pip install pytest jax2onnx "transformers<5" "gemma==3.3.0" "jax<0.11" "jaxlib<0.11" "sentencepiece<0.2.3"
+          # numpy 2.6.0 makes np.issubdtype a builtin, which TensorFlow's tf_export (imported
+          # via gemma -> kauldron) cannot decorate: AttributeError '_tf_api_names'. Keep numpy
+          # below 2.6, the same pin as the TVM job.
+          python -m pip install pytest jax2onnx "transformers<5" "gemma==3.3.0" "jax<0.11" "jaxlib<0.11" "sentencepiece<0.2.3" "numpy<2.6"
           python -m pip install wheelhouse/*.whl
       - name: Verify the installed wheel is used (not the source tree)
         working-directory: ${{ runner.temp }}
