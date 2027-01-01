@@ -241,6 +241,29 @@ def test_tinygrad_runtime_matches_numpy_and_reports_kernel_stats(server):
 
 
 @tinygrad_available
+def test_tinygrad_runtime_loads_a_local_function_in_a_custom_domain(server):
+    """tinygrad refuses the private domain and has no local functions; the runtime resolves both."""
+    model = parser.parse_model(
+        """
+        <ir_version: 8, opset_import: ["ai.onnxsim" : 1, "" : 13]>
+        agraph (float[2,3] x, float[2,3] y) => (float[2,3] z) {
+          z = ai.onnxsim.add_relu(x, y)
+        }
+        <domain: "ai.onnxsim", opset_import: ["" : 13]>
+        add_relu (a, b) => (c) {
+          s = Add(a, b)
+          c = Relu(s)
+        }
+        """
+    )
+    x = np.random.default_rng(5).normal(size=(2, 3)).astype("float32")
+    y = np.random.default_rng(6).normal(size=(2, 3)).astype("float32")
+    with _connect(server) as session:
+        out = session.run(model, {"x": x, "y": y}, runtime="tinygrad", device="PYTHON")
+    np.testing.assert_allclose(out["z"], np.maximum(x + y, 0), rtol=1e-6)
+
+
+@tinygrad_available
 def test_tinygrad_runtime_one_shot_and_codegen_options(server):
     x = np.ones((2, 3), dtype="float32")
     with _connect(server) as session:

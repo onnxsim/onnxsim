@@ -195,10 +195,16 @@ class _TinygradRunner:
         self._Tensor, self._Device = Tensor, Device
         model = model_bytes_to_proto(model_bytes)
         self.output_names = [o.name for o in model.graph.output]
+        # tinygrad's frontend rejects any opset domain it does not enumerate, and local functions
+        # are not supported at all: hand it the model with both resolved when needed.
+        from onnxsim.tinygrad_domain import tinygrad_loadable_model
+
+        loadable = tinygrad_loadable_model(model)
+        payload = model_bytes if loadable is model else loadable.SerializeToString()
         handle, path = tempfile.mkstemp(suffix=".onnx", dir=work_dir)
         try:
             with os.fdopen(handle, "wb") as f:
-                f.write(model_bytes)
+                f.write(payload)
             # Weights are created on tinygrad's default device: scope it to the requested one.
             with self._scope():
                 self.runner = OnnxRunner(path)
