@@ -278,6 +278,19 @@ void leanrt_string_prev(LO *dst, LO *argv);
 void leanrt_string_startswith(LO *dst, LO *argv);
 void leanrt_string_toint(LO *dst, LO *argv);
 void leanrt_string_tonat(LO *dst, LO *argv);
+/* The C functions of Lean's own runtime that its library calls by name (String.Internal.*, String.ofList): all
+ * borrow their arguments. */
+void leanrt_string_isempty(LO *dst, LO *argv);
+void leanrt_string_pushn(LO *dst, LO *argv);
+void leanrt_string_posof(LO *dst, LO *argv);
+void leanrt_string_offsetofpos(LO *dst, LO *argv);
+void leanrt_string_any(LO *dst, LO *argv);
+void leanrt_string_foldl(LO *dst, LO *argv);
+void leanrt_string_contains(LO *dst, LO *argv);
+void leanrt_string_oflist(LO *dst, LO *argv);
+void leanrt_string_memcmp(LO *dst, LO *argv);
+void leanrt_string_getbyte(LO *dst, LO *argv);
+void leanrt_u8_land(LO *dst, LO *argv);
 void leanrt_usize_repr(LO *dst, LO *argv);
 
 void leanrt_beq_via(LO *dst, LO *argv);
