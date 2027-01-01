@@ -90,7 +90,7 @@ def tinygrad_loadable_model(
     # declares. Once inlined, its body runs under the graph's version, and tinygrad
     # picks each versioned op implementation from that number, so raise it to the
     # highest version any function imports.
-    required = {}
+    required: dict[str, int] = {}
     for fn in model.functions:
         for o in fn.opset_import:
             required[o.domain] = max(required.get(o.domain, 0), o.version)
