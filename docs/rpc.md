@@ -228,7 +228,11 @@ Codegen `options` are allow-listed (`BEAM`, `NOOPT`). Each loaded tinygrad model
 worker process, so every `(device, options)` pair starts from clean kernel/schedule caches -- a
 `BEAM` setting really applies instead of reusing kernels compiled earlier under another setting --
 and tinygrad's thread-bound state and GPU faults stay out of the server. tinygrad's ONNX frontend
-caches Python constants between calls, so this suits static-shape models. `scripts/tinygrad/`
+caches Python constants between calls, so this suits static-shape models. Before tinygrad loads a
+model, the server inlines its local functions and drops `opset_import` entries for domains that
+tinygrad does not enumerate (for example `ai.onnxsim` or `com.amd.quark`) when no node uses them,
+because tinygrad 0.14 and 0.15 reject such an import outright. A node that still needs a custom
+domain after that, with no inlined body, fails as before. See `onnxsim/tinygrad_domain.py`. `scripts/tinygrad/`
 has a benchmark built on this; a server started with `MOCKDSP=1` also exposes tinygrad's Hexagon
 renderer (kernels executed under `qemu-hexagon-static`, where "time" is an instruction count).
 

@@ -257,3 +257,40 @@ def test_simplify_constant_folds_shape_reshape_chain():
     original_out = _run_with_tinygrad(model, feeds)
     for orig, simp in zip(original_out, simplified_out):
         np.testing.assert_allclose(orig, simp, rtol=1e-3, atol=1e-4)
+
+
+def test_custom_domain_local_function_runs_on_tinygrad():
+    """A model whose only non-standard content is a local function in a private domain.
+
+    tinygrad's frontend rejects the ``ai.onnxsim`` opset import and has no local
+    function support, so the unmodified model does not load. Inlining the
+    function and dropping the unused domain (``tinygrad_loadable_model``, which
+    the RPC tinygrad runtime applies) gives a model tinygrad runs, with the same
+    result as onnx's reference evaluator on the original.
+    """
+    from onnx.reference import ReferenceEvaluator
+
+    from onnxsim.tinygrad_domain import tinygrad_loadable_model
+
+    model = parser.parse_model(
+        """
+        <ir_version: 9, opset_import: ["ai.onnxsim" : 1, "" : 17]>
+        agraph (float[2,3] x) => (float[2,3] y)
+        {
+          y = ai.onnxsim.scaled_relu(x)
+        }
+        <domain: "ai.onnxsim", opset_import: ["" : 17]>
+        scaled_relu (x) => (z)
+        {
+          r = Relu(x)
+          two = Constant<value_float=2.0>()
+          z = Mul(r, two)
+        }
+        """
+    )
+    feeds = _random_feeds(model, seed=4)
+    loadable = tinygrad_loadable_model(model)
+    tinygrad_out = _run_with_tinygrad(loadable, feeds)
+    reference_out = ReferenceEvaluator(model).run(None, feeds)
+    for ref, cand in zip(reference_out, tinygrad_out):
+        np.testing.assert_allclose(ref, cand, rtol=1e-3, atol=1e-4)
